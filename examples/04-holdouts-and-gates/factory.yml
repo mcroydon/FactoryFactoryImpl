@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 04-holdouts-and-gates
+description: Hidden holdout scenarios (StrongDM pattern), mechanical policy guardrails, and Level 4 <-> Level 5 human gate.
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet
+    context:
+      agents_md: true
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+  holdouts:
+    plugin: holdout-suite
+    path: ./holdouts
+    hidden_from_workers: true
+  guardrails:
+    plugin: policy
+    max_diff_lines: 120
+    protected_paths:
+      - holdouts/**
+      - factory.yml
+    max_tokens_per_issue: 25000
+  approval:
+    plugin: human
+    mode: required # Flip to `auto` for Level 5 Dark Factory, or run with `--approve`
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [unit-tests, holdouts, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 3
+      feedback: true
+  - stage: approve
+    gate: approval
+  - stage: release
+    target: default

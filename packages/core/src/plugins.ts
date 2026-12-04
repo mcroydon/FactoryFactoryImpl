@@ -1,0 +1,323 @@
+import {
+  BacklogConfig,
+  GateConfig,
+  McpServerConfig,
+  ProbeConfig,
+  RepoConfig,
+  SandboxConfig,
+  TargetConfig,
+  TwinConfig,
+  WorkerConfig,
+} from "./schema.js";
+import { StateStore } from "./state.js";
+
+/**
+ * Narrow, Tool-Agnostic Provider Interfaces
+ *
+ * Inspired by Terraform's provider model: Core knows NOTHING about GitHub,
+ * Linear, Anthropic, Docker, or the local filesystem. It speaks solely through
+ * these six provider contracts.
+ */
+
+export type IssueStatus = "todo" | "in_progress" | "in_review" | "done" | "blocked";
+
+export interface Issue {
+  id: string;
+  title: string;
+  description: string;
+  status: IssueStatus;
+  labels?: string[];
+  priority?: "low" | "medium" | "high" | "critical";
+  parentId?: string;
+  spec?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+export interface FileChange {
+  path: string;
+  content: string;
+  previousContent?: string;
+  linesAdded: number;
+  linesRemoved: number;
+}
+
+export interface WorkspaceHandle {
+  id: string;
+  branch: string;
+  /** Absolute directory on disk (local plugins) or virtual root (browser/in-memory plugins) */
+  path: string;
+  isolated: boolean;
+  /** Optional snapshot of modified files in this sandbox */
+  changes: FileChange[];
+  /** Repo context loaded from AGENTS.md / catalog-info.yaml */
+  agentsMd?: string;
+  catalogInfo?: string;
+  /** Active sandbox configuration (e.g. docker image/network) passed to workers & gates */
+  sandbox?: SandboxConfig;
+}
+
+export interface SkillDocument {
+  path: string;
+  name: string;
+  description?: string;
+  body: string;
+}
+
+export interface FeedbackItem {
+  gateId: string;
+  reason: string;
+  details: string;
+}
+
+export interface WorkerInput {
+  issue: Issue;
+  workspace: WorkspaceHandle;
+  attempt: number;
+  feedback: FeedbackItem[];
+  skills: SkillDocument[];
+  priorNotes?: string[];
+  workerId: string;
+  config: WorkerConfig;
+}
+
+export interface WorkerResult {
+  summary: string;
+  changes: FileChange[];
+  /** Optional sub-issues created when a planner decomposes an epic */
+  subIssues?: Array<Pick<Issue, "title" | "description" | "labels" | "priority" | "spec">>;
+  /** Optional review verdict when acting as an evaluator/reviewer */
+  approved?: boolean;
+  reviewNotes?: string;
+  tokensUsed: {
+    input: number;
+    output: number;
+  };
+  model?: string;
+  toolCalls?: Array<{ tool: string; summary: string }>;
+}
+
+export interface GateInput {
+  gateId: string;
+  config: GateConfig;
+  issue: Issue;
+  workspace: WorkspaceHandle;
+  attempt: number;
+  tokensSpentOnIssue: number;
+  /** Optional evaluator worker callback for AI reviewer gates */
+  invokeWorker?: (workerId: string) => Promise<WorkerResult>;
+}
+
+export interface GateResult {
+  passed: boolean;
+  reason: string;
+  details?: string;
+  needsHuman?: boolean;
+  metrics?: Record<string, number | string | boolean>;
+}
+
+export interface ReleaseArtifact {
+  releaseId: string;
+  issueId: string;
+  branch: string;
+  commitSha?: string;
+  environment: string;
+  location: string;
+  deployedAt: string;
+  summary: string;
+}
+
+export interface ProbeResult {
+  healthy: boolean;
+  summary: string;
+  details?: string;
+  suggestedIssue?: {
+    title: string;
+    description: string;
+  };
+}
+
+export interface PluginContext {
+  baseDir: string;
+  factoryName: string;
+  /** Top-level MCP server definitions declared in factory.yml */
+  mcpServers?: Record<string, McpServerConfig>;
+  /** Environment variables exported by running Digital Twins */
+  twinEnv?: Record<string, string>;
+  /** Optional durable StateStore for leases & async approvals */
+  stateStore?: StateStore;
+  /** Optional interactive human approval hook (defaults to blocking unless auto-approved) */
+  humanApproval?: (gateId: string, issue: Issue, workspace: WorkspaceHandle) => Promise<boolean>;
+}
+
+export interface TwinHandle {
+  name: string;
+  plugin: string;
+  url?: string;
+  env: Record<string, string>;
+  stop: () => Promise<void>;
+}
+
+export interface TwinPlugin {
+  readonly name: string;
+  start(name: string, config: TwinConfig, ctx: PluginContext): Promise<TwinHandle>;
+}
+
+export interface BacklogPlugin {
+  readonly name: string;
+  list(config: BacklogConfig, ctx: PluginContext): Promise<Issue[]>;
+  updateStatus(
+    config: BacklogConfig,
+    ctx: PluginContext,
+    issueId: string,
+    status: IssueStatus,
+    note?: string
+  ): Promise<Issue>;
+  create(
+    config: BacklogConfig,
+    ctx: PluginContext,
+    issue: Omit<Issue, "id" | "status"> & { id?: string; status?: IssueStatus }
+  ): Promise<Issue>;
+}
+
+export interface RepoPlugin {
+  readonly name: string;
+  readContext(config: RepoConfig, ctx: PluginContext): Promise<{ agentsMd?: string; catalogInfo?: string }>;
+  createWorkspace(
+    repoConfig: RepoConfig,
+    sandboxConfig: SandboxConfig | undefined,
+    ctx: PluginContext,
+    issue: Issue
+  ): Promise<WorkspaceHandle>;
+  applyChanges(
+    repoConfig: RepoConfig,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle,
+    changes: FileChange[]
+  ): Promise<WorkspaceHandle>;
+  mergeWorkspace(
+    repoConfig: RepoConfig,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle,
+    issue: Issue
+  ): Promise<{ commitSha: string }>;
+  cleanupWorkspace(
+    repoConfig: RepoConfig,
+    sandboxConfig: SandboxConfig | undefined,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle
+  ): Promise<void>;
+  readSkill?(ctx: PluginContext, skillPath: string): Promise<SkillDocument | undefined>;
+}
+
+export interface WorkerPlugin {
+  readonly name: string;
+  execute(input: WorkerInput, ctx: PluginContext): Promise<WorkerResult>;
+}
+
+export interface GatePlugin {
+  readonly name: string;
+  evaluate(input: GateInput, ctx: PluginContext): Promise<GateResult>;
+}
+
+export interface TargetPlugin {
+  readonly name: string;
+  deploy(
+    config: TargetConfig,
+    ctx: PluginContext,
+    issue: Issue,
+    workspace: WorkspaceHandle,
+    commitSha?: string
+  ): Promise<ReleaseArtifact>;
+}
+
+export interface ProbePlugin {
+  readonly name: string;
+  check(config: ProbeConfig, ctx: PluginContext, release: ReleaseArtifact): Promise<ProbeResult>;
+}
+
+export class PluginRegistry {
+  private readonly backlogs = new Map<string, BacklogPlugin>();
+  private readonly repos = new Map<string, RepoPlugin>();
+  private readonly workers = new Map<string, WorkerPlugin>();
+  private readonly gates = new Map<string, GatePlugin>();
+  private readonly targets = new Map<string, TargetPlugin>();
+  private readonly probes = new Map<string, ProbePlugin>();
+  private readonly twins = new Map<string, TwinPlugin>();
+
+  registerBacklog(plugin: BacklogPlugin): this {
+    this.backlogs.set(plugin.name, plugin);
+    return this;
+  }
+  registerRepo(plugin: RepoPlugin): this {
+    this.repos.set(plugin.name, plugin);
+    return this;
+  }
+  registerWorker(plugin: WorkerPlugin): this {
+    this.workers.set(plugin.name, plugin);
+    return this;
+  }
+  registerGate(plugin: GatePlugin): this {
+    this.gates.set(plugin.name, plugin);
+    return this;
+  }
+  registerTarget(plugin: TargetPlugin): this {
+    this.targets.set(plugin.name, plugin);
+    return this;
+  }
+  registerProbe(plugin: ProbePlugin): this {
+    this.probes.set(plugin.name, plugin);
+    return this;
+  }
+  registerTwin(plugin: TwinPlugin): this {
+    this.twins.set(plugin.name, plugin);
+    return this;
+  }
+
+  getBacklog(name: string): BacklogPlugin {
+    const p = this.backlogs.get(name);
+    if (!p) throw new Error(`Unknown backlog plugin "${name}". Registered: ${[...this.backlogs.keys()].join(", ")}`);
+    return p;
+  }
+  getRepo(name: string): RepoPlugin {
+    const p = this.repos.get(name);
+    if (!p) throw new Error(`Unknown repo plugin "${name}". Registered: ${[...this.repos.keys()].join(", ")}`);
+    return p;
+  }
+  getWorker(name: string): WorkerPlugin {
+    const p = this.workers.get(name);
+    if (!p) throw new Error(`Unknown worker plugin "${name}". Registered: ${[...this.workers.keys()].join(", ")}`);
+    return p;
+  }
+  getGate(name: string): GatePlugin {
+    const p = this.gates.get(name);
+    if (!p) throw new Error(`Unknown gate plugin "${name}". Registered: ${[...this.gates.keys()].join(", ")}`);
+    return p;
+  }
+  getTarget(name: string): TargetPlugin {
+    const p = this.targets.get(name);
+    if (!p) throw new Error(`Unknown target plugin "${name}". Registered: ${[...this.targets.keys()].join(", ")}`);
+    return p;
+  }
+  getProbe(name: string): ProbePlugin {
+    const p = this.probes.get(name);
+    if (!p) throw new Error(`Unknown probe plugin "${name}". Registered: ${[...this.probes.keys()].join(", ")}`);
+    return p;
+  }
+  getTwin(name: string): TwinPlugin {
+    const p = this.twins.get(name);
+    if (!p) throw new Error(`Unknown twin plugin "${name}". Registered: ${[...this.twins.keys()].join(", ")}`);
+    return p;
+  }
+
+  listPlugins(): Record<string, string[]> {
+    return {
+      backlog: [...this.backlogs.keys()],
+      repo: [...this.repos.keys()],
+      worker: [...this.workers.keys()],
+      gate: [...this.gates.keys()],
+      target: [...this.targets.keys()],
+      probe: [...this.probes.keys()],
+      twin: [...this.twins.keys()],
+    };
+  }
+}

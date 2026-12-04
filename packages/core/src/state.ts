@@ -1,0 +1,139 @@
+/**
+ * Durable Factory State & Issue Leasing (OpenAI Symphony & Gas City pattern)
+ *
+ * Keeps crash-safe execution state outside agent context windows:
+ *   - Per-issue leases with TTL prevent duplicate claims across restarts or parallel daemons
+ *   - Async human approval records let `ffimpl approve <id>` resume paused Level 4 runs
+ *   - Run history & cumulative totals track throughput, retries, tokens, and USD cost
+ */
+
+export interface IssueLease {
+  issueId: string;
+  ownerId: string;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface ApprovalRecord {
+  issueId: string;
+  gateId: string;
+  approvedBy: string;
+  approvedAt: string;
+  note?: string;
+}
+
+export interface HistoricalOutcome {
+  issueId: string;
+  title: string;
+  finalStatus: string;
+  attempts: number;
+  tokensUsed: number;
+  costUsd: number;
+  releaseId?: string;
+  completedAt: string;
+}
+
+export interface FactoryState {
+  version: 1;
+  factoryName: string;
+  updatedAt: string;
+  leases: Record<string, IssueLease>;
+  approvals: ApprovalRecord[];
+  history: HistoricalOutcome[];
+  totals: {
+    issuesProcessed: number;
+    issuesSucceeded: number;
+    tokensUsed: number;
+    costUsd: number;
+  };
+}
+
+export interface StateStore {
+  load(factoryName: string): Promise<FactoryState>;
+  acquireLease(factoryName: string, issueId: string, ownerId: string, ttlMs: number): Promise<boolean>;
+  releaseLease(factoryName: string, issueId: string, ownerId: string): Promise<void>;
+  recordApproval(factoryName: string, record: ApprovalRecord): Promise<void>;
+  hasApproval(factoryName: string, issueId: string, gateId?: string): Promise<boolean>;
+  recordOutcome(factoryName: string, outcome: HistoricalOutcome): Promise<void>;
+}
+
+export function createEmptyState(factoryName: string): FactoryState {
+  return {
+    version: 1,
+    factoryName,
+    updatedAt: new Date().toISOString(),
+    leases: {},
+    approvals: [],
+    history: [],
+    totals: {
+      issuesProcessed: 0,
+      issuesSucceeded: 0,
+      tokensUsed: 0,
+      costUsd: 0,
+    },
+  };
+}
+
+/**
+ * Browser-safe & test-safe in-memory StateStore implementation.
+ */
+export class MemoryStateStore implements StateStore {
+  private state?: FactoryState;
+
+  async load(factoryName: string): Promise<FactoryState> {
+    if (!this.state) {
+      this.state = createEmptyState(factoryName);
+    }
+    return this.state;
+  }
+
+  async acquireLease(factoryName: string, issueId: string, ownerId: string, ttlMs: number): Promise<boolean> {
+    const st = await this.load(factoryName);
+    const now = Date.now();
+    const existing = st.leases[issueId];
+    if (existing && existing.ownerId !== ownerId && Date.parse(existing.expiresAt) > now) {
+      return false;
+    }
+    st.leases[issueId] = {
+      issueId,
+      ownerId,
+      acquiredAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlMs).toISOString(),
+    };
+    st.updatedAt = new Date(now).toISOString();
+    return true;
+  }
+
+  async releaseLease(factoryName: string, issueId: string, ownerId: string): Promise<void> {
+    const st = await this.load(factoryName);
+    const existing = st.leases[issueId];
+    if (existing && existing.ownerId === ownerId) {
+      delete st.leases[issueId];
+      st.updatedAt = new Date().toISOString();
+    }
+  }
+
+  async recordApproval(factoryName: string, record: ApprovalRecord): Promise<void> {
+    const st = await this.load(factoryName);
+    st.approvals.push(record);
+    st.updatedAt = new Date().toISOString();
+  }
+
+  async hasApproval(factoryName: string, issueId: string, gateId?: string): Promise<boolean> {
+    const st = await this.load(factoryName);
+    return st.approvals.some(
+      (a) => a.issueId === issueId && (!gateId || a.gateId === "*" || a.gateId === gateId)
+    );
+  }
+
+  async recordOutcome(factoryName: string, outcome: HistoricalOutcome): Promise<void> {
+    const st = await this.load(factoryName);
+    st.history.push(outcome);
+    if (st.history.length > 200) st.history = st.history.slice(-200);
+    st.totals.issuesProcessed += 1;
+    if (outcome.finalStatus === "done") st.totals.issuesSucceeded += 1;
+    st.totals.tokensUsed += outcome.tokensUsed;
+    st.totals.costUsd = Number((st.totals.costUsd + outcome.costUsd).toFixed(6));
+    st.updatedAt = new Date().toISOString();
+  }
+}

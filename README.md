@@ -1,0 +1,83 @@
+# FactoryFactoryImpl
+
+A **first-principles, tool-agnostic software factory** built to help engineers understand how modern autonomous software factories ("neo-factories") work from the ground up — and how every primitive evolves directly from classic DevOps.
+
+## Core Idea
+
+```text
+factory.yml  (declarative, diffable, 90% of use cases)  ──┐
+factory.ts   (optional CDK-style defineFactory(...))    ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / state / CloudEvents) ──▶ Plugins
+```
+
+- **Terraform-inspired architecture without HCL lock-in:** strict separation between Core Engine (`plan`, `run`, implicit DAG, budgets, state) and pluggable Providers (`backlog`, `repo`, `sandbox`, `worker`, `gate`, `target`, `probe`).
+- **Open standards reused:** JSON Schema (Draft 2020-12), Linux Foundation AAIF **`AGENTS.md`** & **`SKILL.md`**, CNCF **CloudEvents 1.0**, **OpenTelemetry GenAI** attributes, Graphviz **DOT** export, and **MCP-inspired stdio JSON-RPC 2.0** external plugins.
+- **Local-first & zero API keys required:** runs real `git`, real `git worktree` sandboxes, real `backlog.jsonl` ledgers, real `node --test` CI gates, real hidden holdout suites, and real `./releases/` snapshots out of the box — with drop-in plugins for GitHub Issues, OpenAI/Anthropic/Gemini APIs, HTTP health probes, or any out-of-process RPC plugin.
+- **One engine everywhere:** `@ffimpl/core` runs identically in the CLI *and* live inside the browser for the interactive side-by-side story.
+
+## Quickstart
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+### Run the Interactive Side-by-Side Web Story
+
+```bash
+npm run story:dev
+```
+
+Open the local URL to step through the full story arc (`00 Foundations` → `01–06` live side-by-side growing `factory.yml` + real engine → `07 DevOps Bridge` summary).
+
+### Run the CLI Against Real Local Chapters
+
+```bash
+# 1. Preview plan & resolved plugins (zero mutations)
+npm run ffimpl -- plan examples/01-workshop
+
+# 2. Export implicit topology graph (Mermaid or Graphviz DOT)
+npm run ffimpl -- graph examples/06-closed-loop --format dot
+
+# 3. Execute a chapter locally (real git worktrees, tests, holdouts, releases)
+npm run ffimpl -- run examples/03-verification-loop
+
+# 4. Try CDK-style TypeScript config (compiles to the exact same IR!)
+npm run ffimpl -- plan examples/cdk-example
+```
+
+## The Growing Factory Story (`examples/`)
+
+| Chapter | Folder | What Grows in `factory.yml` | DevOps → Neo-Factory Bridge |
+| :--- | :--- | :--- | :--- |
+| **01** | `examples/01-workshop` | `backlog`, `repo`, `shell` worker/gate, `local-release` | Classic DevOps baseline (zero AI yet) |
+| **02** | `examples/02-first-apprentice` | `+ sandbox: git-worktree`, `+ coding-agent`, `AGENTS.md` | Git branching → isolated agent sandboxes + harness context |
+| **03** | `examples/03-verification-loop` | `+ on_fail: { goto, max_retries, feedback }` | CI gate → bounded inner self-healing feedback sensor |
+| **04** | `examples/04-holdouts-and-gates` | `+ holdout-suite`, `+ policy`, `+ human (required/auto)` | Policy-as-code → guardrails, hidden evals & L4↔L5 lever |
+| **05** | `examples/05-assembly-line` | `+ concurrency: 2`, `+ teams`, `SKILL.md`, MCP tools, `catalog-info.yaml` | Backstage IDP catalog → agent semantic map + specialist fleet |
+| **06** | `examples/06-closed-loop` | `+ budgets`, `+ probes (open-issue)`, swappable plugins | Observability alerts → self-healing backlog feedback loop |
+| **07** | Web Story (`07 DevOps Bridge`) | Synthesis & Autonomy Ladder | Summary of how all classic DevOps primitives evolved |
+| **Bonus 08** | `examples/08-github-and-llms` | `github-issues`, `github` repo, `github-pr`, Claude/OpenAI/Codex | Real GitHub PR workflow with live LLMs or CLI coding agents |
+| **Bonus 09** | `examples/09-linear-docker-mcp` | `linear`, `sandbox: docker`, `mcp_servers`, `agent_loop: tool-loop` | Symphony/Minions stack: Linear + Docker + real stdio MCP loop |
+| **Bonus 10** | `examples/10-dark-factory-twins` | `twins:`, `llm-judge`, async `ffimpl approve`, OTLP traces | StrongDM Dark Factory: Digital Twins + probabilistic satisfaction |
+| **Bonus 11** | `examples/11-external-plugins` | `plugins:` (`module:` ESM/npm + `command:` Python JSON-RPC 2.0) | Extending any of the 7 primitives without modifying core |
+| **Bonus CDK** | `examples/cdk-example` | `factory.ts` (`defineFactory(...)`) | CDK-style TypeScript authoring compiling to the same IR |
+
+## Monorepo Layout
+
+- `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
+- `packages/plugins` — Real local `git` / `git worktree`, `backlog.jsonl`, shell & live LLM workers, shell/holdout/policy/human gates, local releases, health probes, GitHub Issues adapter, and stdio JSON-RPC 2.0 plugin bridge.
+- `packages/cli` — `factory` CLI (`plan`, `run`, `tick`, `graph`, `status`, `schema`).
+- `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
+- `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
+
+## Hosting the Interactive Story
+
+`apps/story` bundles `@ffimpl/core` directly into static HTML/JS/CSS with zero backend required (`base: "./"` in `vite.config.ts`), so it deploys cleanly anywhere static files are served:
+
+- **GitHub Pages (included):** Enable **Settings → Pages → Source: GitHub Actions** and push to `main`. `.github/workflows/deploy-pages.yml` builds and publishes `apps/story/dist` automatically.
+- **Cloudflare Workers Static Assets (optional):** Deploy `apps/story/dist` with Wrangler if you later want custom edge headers, PR preview URLs, or a backend Worker API.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

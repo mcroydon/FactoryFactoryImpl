@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 05-assembly-line
+description: Multi-agent specialists (planner, parallel coders, independent reviewer), AAIF SKILL.md packs, and MCP tools.
+
+concurrency: 2
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  planner:
+    plugin: planner-agent
+    role: planner
+    model: mock-opus
+    skills:
+      - ./skills/decompose/SKILL.md
+  coder:
+    plugin: coding-agent
+    role: coder
+    model: mock-sonnet
+    skills:
+      - ./skills/tdd/SKILL.md
+    tools:
+      - mcp://repo-search
+      - mcp://test-runner
+    context:
+      agents_md: true
+      catalog_info: true
+  reviewer:
+    plugin: reviewer-agent
+    role: reviewer
+    model: mock-opus
+    skills:
+      - ./skills/security-review/SKILL.md
+
+teams:
+  delivery:
+    members: [planner, coder, reviewer]
+    strategy: decompose-parallel-review
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+  guardrails:
+    plugin: policy
+    max_diff_lines: 150
+    protected_paths: [factory.yml, skills/**]
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: build-team
+    team: delivery
+  - stage: verify
+    gates: [unit-tests, guardrails]
+    on_fail:
+      goto: build-team
+      max_retries: 2
+      feedback: true
+  - stage: release
+    target: default

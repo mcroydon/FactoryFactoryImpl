@@ -1,0 +1,58 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 11-external-plugins
+description: Demonstrates loading external ESM/npm plugins and language-agnostic Python JSON-RPC 2.0 plugins with zero edits to FactoryFactoryImpl core.
+
+plugins:
+  # 1. External ESM / npm plugin (can also be a published package like "@acme/factory-plugin-jira")
+  - name: changelog-release
+    module: ./plugins/changelog-target.mjs
+
+  # 2. Language-agnostic out-of-process JSON-RPC 2.0 plugin written in Python
+  - name: license-check
+    kind: gate
+    command: python3 ./plugins/license_gate.py
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet
+    context:
+      agents_md: true
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+  mit-license:
+    plugin: license-check
+    forbidden: ["GPL-3.0", "AGPL"]
+
+target:
+  plugin: changelog-release
+  path: ./CHANGELOG.md
+  environment: production
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [unit-tests, mit-license]
+    on_fail:
+      goto: code
+      max_retries: 2
+      feedback: true
+  - stage: release
+    target: default

@@ -1,0 +1,540 @@
+import { z } from "zod";
+
+/**
+ * Canonical Factory IR (Intermediate Representation)
+ *
+ * Whether authored in `factory.yml`, JSON, or TypeScript (`defineFactory(...)`),
+ * every configuration compiles down to this validated IR before planning or execution.
+ */
+
+export const BacklogConfigSchema = z
+  .object({
+    plugin: z.string().min(1).describe("Backlog provider plugin name (e.g. local-jsonl, github-issues, memory)"),
+    path: z.string().optional().describe("Local file path for file-backed backlogs"),
+    repo: z.string().optional().describe("Remote repository slug (owner/name) for external trackers"),
+    labels: z.array(z.string()).optional().describe("Filter issues by labels"),
+  })
+  .passthrough();
+
+export const RepoConfigSchema = z
+  .object({
+    plugin: z.string().min(1).describe("Repository provider plugin name (e.g. local-git, github, memory)"),
+    path: z.string().optional().describe("Local repository directory path"),
+    default_branch: z.string().default("main").describe("Primary integration branch"),
+    remote: z.string().optional().describe("Optional git remote URL or slug"),
+  })
+  .passthrough();
+
+export const SandboxConfigSchema = z
+  .object({
+    plugin: z.string().min(1).describe("Sandbox isolation provider (e.g. git-worktree, docker, none, memory)"),
+    root: z.string().optional().describe("Directory where ephemeral sandboxes are created"),
+    image: z.string().optional().describe("Container image for docker sandbox (e.g. node:22-alpine)"),
+    network: z.enum(["none", "bridge", "host"]).default("none").describe("Container network mode for docker sandbox"),
+    workdir: z.string().default("/workspace").describe("Working directory inside container sandbox"),
+    cleanup: z.boolean().default(true).describe("Remove sandbox after merge/completion"),
+  })
+  .passthrough();
+
+export const McpServerConfigSchema = z
+  .object({
+    command: z.string().min(1).describe("Executable command to spawn the stdio MCP server"),
+    args: z.array(z.string()).default([]).describe("Command arguments for the MCP server"),
+    env: z.record(z.string(), z.string()).optional().describe("Additional environment variables"),
+  })
+  .passthrough();
+
+export const WorkerContextSchema = z
+  .object({
+    agents_md: z.boolean().default(true).describe("Automatically load AGENTS.md from the repo"),
+    catalog_info: z.boolean().default(false).describe("Load Backstage catalog-info.yaml metadata if present"),
+    extra_files: z.array(z.string()).optional().describe("Additional context files to inject"),
+  })
+  .default({ agents_md: true, catalog_info: false });
+
+export const WorkerConfigSchema = z
+  .object({
+    plugin: z
+      .string()
+      .min(1)
+      .describe("Worker provider (e.g. shell, coding-agent, planner-agent, reviewer-agent, llm-agent, rpc)"),
+    role: z.enum(["deterministic", "planner", "coder", "reviewer", "releaser", "custom"]).optional(),
+    command: z.string().optional().describe("Shell command for deterministic/script workers"),
+    model: z.string().optional().describe("Model identifier (e.g. mock-sonnet, anthropic/claude-sonnet-4, openai/gpt-4.1)"),
+    instructions: z.string().optional().describe("Inline instructions or path to a prompt file"),
+    skills: z.array(z.string()).default([]).describe("Paths to AAIF SKILL.md files attached to this worker"),
+    tools: z.array(z.string()).default([]).describe("MCP tool URIs or built-in tool allowlist"),
+    mcp_servers: z.array(z.string()).default([]).describe("Named MCP servers from top-level mcp_servers attached to this worker"),
+    agent_loop: z
+      .enum(["auto", "single-shot", "tool-loop"])
+      .default("auto")
+      .describe("Execution mode for live LLM workers: single-shot JSON patch or multi-turn tool-calling loop"),
+    max_turns: z.number().int().min(1).max(30).default(8).describe("Maximum tool-calling turns per invocation"),
+    context: WorkerContextSchema.optional(),
+    max_tokens: z.number().int().positive().optional().describe("Per-invocation token cap"),
+  })
+  .passthrough();
+
+export const TeamConfigSchema = z
+  .object({
+    members: z.array(z.string().min(1)).min(1).describe("Worker IDs belonging to this team"),
+    strategy: z
+      .enum(["sequential", "parallel", "decompose-parallel-review"])
+      .default("sequential")
+      .describe("Coordination strategy across team members"),
+  })
+  .passthrough();
+
+export const TwinConfigSchema = z
+  .object({
+    plugin: z.string().min(1).default("process").describe("Digital twin lifecycle provider (e.g. process, docker, mock, or external plugin)"),
+    command: z.string().optional().describe("Shell command to launch a local process twin"),
+    image: z.string().optional().describe("Docker image for a containerized digital twin"),
+    ports: z.array(z.string()).default([]).describe("Host:container port mappings for Docker twins"),
+    ready_url: z.string().optional().describe("HTTP readiness URL polled until 2xx before gates run"),
+    startup_timeout_ms: z.number().int().positive().default(15_000),
+    env: z.record(z.string(), z.string()).default({}).describe("Env vars exported to the twin and downstream gates"),
+  })
+  .passthrough();
+
+export const GateConfigSchema = z
+  .object({
+    plugin: z
+      .string()
+      .min(1)
+      .describe("Gate provider (e.g. shell, holdout-suite, policy, human, reviewer-agent, llm-judge, github-checks, rpc)"),
+    command: z.string().optional().describe("Command for shell-based CI/lint/test gates"),
+    path: z.string().optional().describe("Directory containing holdout scenarios"),
+    hidden_from_workers: z
+      .boolean()
+      .default(false)
+      .describe("When true, coding workers cannot inspect this gate's scenarios (StrongDM holdout pattern)"),
+    max_diff_lines: z.number().int().positive().optional().describe("Policy gate: maximum changed lines"),
+    protected_paths: z.array(z.string()).optional().describe("Policy gate: glob/prefix paths workers cannot modify"),
+    max_tokens_per_issue: z.number().int().positive().optional().describe("Policy gate: token budget per issue"),
+    mode: z.enum(["required", "auto"]).optional().describe("Human gate mode: required (L4) vs auto (L5 dark factory)"),
+    slack_webhook: z.string().optional().describe("Human gate: optional Slack incoming webhook URL for approval alerts"),
+    worker: z.string().optional().describe("Optional evaluator worker ID (for independent AI review gates)"),
+    model: z.string().optional().describe("Model identifier for llm-judge rubric evaluation"),
+    base_url: z.string().optional().describe("Optional custom API base URL for llm-judge"),
+    rubric: z.string().optional().describe("Natural-language rubric for llm-judge"),
+    criteria: z.array(z.string()).optional().describe("Explicit behavioral acceptance criteria scored by llm-judge"),
+    min_score: z.number().min(0).max(1).default(0.85).optional().describe("Minimum satisfaction score (0.0-1.0) for llm-judge"),
+  })
+  .passthrough();
+
+export const TargetConfigSchema = z
+  .object({
+    plugin: z.string().min(1).describe("Deployment target provider (e.g. local-release, preview, github-release, memory)"),
+    path: z.string().optional().describe("Output directory for local release deployments"),
+    environment: z.string().default("local").describe("Logical target environment name"),
+  })
+  .passthrough();
+
+export const ProbeActionSchema = z.object({
+  action: z.enum(["open-issue", "rollback", "notify"]).default("open-issue"),
+  labels: z.array(z.string()).default(["regression", "auto-filed"]),
+  priority: z.enum(["low", "medium", "high", "critical"]).default("high"),
+});
+
+export const ProbeConfigSchema = z
+  .object({
+    plugin: z.string().min(1).describe("Post-deploy probe provider (e.g. local-health, http-health, memory)"),
+    target: z.string().default("default").describe("Target name to verify after deployment"),
+    command: z.string().optional().describe("Optional shell command to verify deployed release"),
+    url: z.string().optional().describe("Optional HTTP health URL"),
+    on_failure: ProbeActionSchema.default({
+      action: "open-issue",
+      labels: ["regression", "auto-filed"],
+      priority: "high",
+    }),
+  })
+  .passthrough();
+
+export const OnFailEdgeSchema = z.object({
+  goto: z.string().min(1).describe("Stage name to loop back to on failure"),
+  max_retries: z.number().int().min(0).max(20).default(2).describe("Mechanical upper bound on retry loops"),
+  feedback: z.boolean().default(true).describe("Feed failure diagnostics back into the target stage's context"),
+});
+
+export const PipelineStageSchema = z
+  .object({
+    stage: z.string().min(1).describe("Unique stage name in the factory pipeline"),
+    worker: z.string().optional().describe("Worker ID executed at this stage"),
+    team: z.string().optional().describe("Team ID executed at this stage"),
+    gate: z.string().optional().describe("Single gate ID checked at this stage"),
+    gates: z.array(z.string().min(1)).optional().describe("Multiple gate IDs checked at this stage"),
+    target: z.string().optional().describe("Deployment target ID ('default' refers to top-level target)"),
+    probe: z.string().optional().describe("Post-deploy telemetry probe ID"),
+    on_fail: OnFailEdgeSchema.optional().describe("Bounded self-healing loop edge on failure"),
+  })
+  .refine(
+    (s) => {
+      const kinds = [
+        Boolean(s.worker),
+        Boolean(s.team),
+        Boolean(s.gate || (s.gates && s.gates.length > 0)),
+        Boolean(s.target),
+        Boolean(s.probe),
+      ].filter(Boolean);
+      return kinds.length === 1;
+    },
+    {
+      message: "Each pipeline stage must specify exactly one of: worker, team, gate(s), target, or probe",
+    }
+  );
+
+export const BudgetsConfigSchema = z
+  .object({
+    max_tokens_per_run: z.number().int().positive().default(100_000),
+    max_issues_per_run: z.number().int().positive().default(10),
+    max_stage_executions: z.number().int().positive().default(50),
+  })
+  .default({
+    max_tokens_per_run: 100_000,
+    max_issues_per_run: 10,
+    max_stage_executions: 50,
+  });
+
+export const PluginKindSchema = z.enum([
+  "backlog",
+  "repo",
+  "worker",
+  "gate",
+  "target",
+  "probe",
+  "twin",
+]);
+
+export const ExternalPluginConfigSchema = z
+  .object({
+    name: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Plugin name exposed to factory.yml (required for command/JSON-RPC plugins)"),
+    module: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Local JS/TS file path or npm package specifier exporting register(registry) or plugin objects"),
+    command: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Executable command for a language-agnostic stdio JSON-RPC 2.0 plugin (Go, Python, Rust, Bash, etc.)"),
+    kind: PluginKindSchema.optional().describe("Primitive kind implemented by a command/JSON-RPC plugin"),
+    env: z.record(z.string(), z.string()).default({}).describe("Extra environment variables passed to the plugin"),
+    timeout_ms: z.number().int().positive().default(30_000).describe("Per-call timeout for JSON-RPC plugins"),
+  })
+  .refine((p) => Boolean(p.module) !== Boolean(p.command), {
+    message: "Each external plugin entry must specify either `module` (ESM/npm) OR `command` (JSON-RPC executable), not both",
+  })
+  .refine((p) => !p.command || (Boolean(p.name) && Boolean(p.kind)), {
+    message: "External `command` (JSON-RPC) plugins must specify both `name` and `kind`",
+  });
+
+export const FactoryConfigSchema = z.object({
+  apiVersion: z.literal("ffimpl/v1alpha1").default("ffimpl/v1alpha1"),
+  name: z.string().min(1).describe("Human-readable factory name"),
+  description: z.string().optional(),
+  concurrency: z.number().int().min(1).max(16).default(1).describe("Maximum issues processed in parallel"),
+  plugins: z.array(ExternalPluginConfigSchema).default([]).describe("External ESM/npm or JSON-RPC 2.0 plugins"),
+  backlog: BacklogConfigSchema,
+  repo: RepoConfigSchema,
+  sandbox: SandboxConfigSchema.optional(),
+  mcp_servers: z.record(z.string(), McpServerConfigSchema).default({}),
+  twins: z.record(z.string(), TwinConfigSchema).default({}),
+  workers: z.record(z.string(), WorkerConfigSchema).default({}),
+  teams: z.record(z.string(), TeamConfigSchema).default({}),
+  gates: z.record(z.string(), GateConfigSchema).default({}),
+  target: TargetConfigSchema.optional(),
+  targets: z.record(z.string(), TargetConfigSchema).default({}),
+  probes: z.record(z.string(), ProbeConfigSchema).default({}),
+  budgets: BudgetsConfigSchema.optional(),
+  pipeline: z.array(PipelineStageSchema).min(1).describe("Ordered pipeline stages with optional bounded retry edges"),
+});
+
+export type BacklogConfig = z.infer<typeof BacklogConfigSchema>;
+export type RepoConfig = z.infer<typeof RepoConfigSchema>;
+export type SandboxConfig = z.infer<typeof SandboxConfigSchema>;
+export type McpServerConfig = z.infer<typeof McpServerConfigSchema>;
+export type TwinConfig = z.infer<typeof TwinConfigSchema>;
+export type WorkerConfig = z.infer<typeof WorkerConfigSchema>;
+export type TeamConfig = z.infer<typeof TeamConfigSchema>;
+export type GateConfig = z.infer<typeof GateConfigSchema>;
+export type TargetConfig = z.infer<typeof TargetConfigSchema>;
+export type ProbeConfig = z.infer<typeof ProbeConfigSchema>;
+export type PipelineStageConfig = z.infer<typeof PipelineStageSchema>;
+export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
+export type PluginKind = z.infer<typeof PluginKindSchema>;
+export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
+export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
+export type FactoryConfigInput = z.input<typeof FactoryConfigSchema>;
+
+/**
+ * CDK-style TypeScript helper!
+ * Allows authoring `factory.ts` with full static typing, loops, and reusable blueprints
+ * that compile directly into the exact same Canonical Factory IR as `factory.yml`.
+ */
+export function defineFactory(config: FactoryConfigInput): FactoryConfig {
+  return FactoryConfigSchema.parse(config);
+}
+
+/**
+ * Canonical JSON Schema (Draft 2020-12) for editor autocomplete and shift-left validation.
+ */
+export function generateFactoryJsonSchema(): Record<string, unknown> {
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: "urn:ffimpl:schema:factory:v1alpha1",
+    title: "Software Factory Configuration (factory.yml)",
+    description:
+      "Declarative, tool-agnostic configuration for a first-principles software factory (ffimpl/v1alpha1).",
+    type: "object",
+    required: ["name", "backlog", "repo", "pipeline"],
+    additionalProperties: false,
+    properties: {
+      apiVersion: {
+        type: "string",
+        const: "ffimpl/v1alpha1",
+        default: "ffimpl/v1alpha1",
+      },
+      name: { type: "string", minLength: 1 },
+      description: { type: "string" },
+      concurrency: { type: "integer", minimum: 1, maximum: 16, default: 1 },
+      plugins: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            module: { type: "string" },
+            command: { type: "string" },
+            kind: {
+              type: "string",
+              enum: ["backlog", "repo", "worker", "gate", "target", "probe", "twin"],
+            },
+            env: { type: "object", additionalProperties: { type: "string" } },
+            timeout_ms: { type: "integer", minimum: 1 },
+          },
+        },
+      },
+      backlog: {
+        type: "object",
+        required: ["plugin"],
+        properties: {
+          plugin: { type: "string" },
+          path: { type: "string" },
+          repo: { type: "string" },
+          labels: { type: "array", items: { type: "string" } },
+        },
+        additionalProperties: true,
+      },
+      repo: {
+        type: "object",
+        required: ["plugin"],
+        properties: {
+          plugin: { type: "string" },
+          path: { type: "string" },
+          repo: { type: "string", description: "GitHub repository slug (owner/name)" },
+          default_branch: { type: "string", default: "main" },
+          remote: { type: "string" },
+          push_branch: { type: "boolean", default: true },
+        },
+        additionalProperties: true,
+      },
+      sandbox: {
+        type: "object",
+        required: ["plugin"],
+        properties: {
+          plugin: { type: "string" },
+          root: { type: "string" },
+          image: { type: "string" },
+          network: { type: "string", enum: ["none", "bridge", "host"], default: "none" },
+          workdir: { type: "string", default: "/workspace" },
+          cleanup: { type: "boolean", default: true },
+        },
+        additionalProperties: true,
+      },
+      mcp_servers: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["command"],
+          properties: {
+            command: { type: "string" },
+            args: { type: "array", items: { type: "string" } },
+            env: { type: "object", additionalProperties: { type: "string" } },
+          },
+          additionalProperties: true,
+        },
+      },
+      twins: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          properties: {
+            plugin: { type: "string", default: "process" },
+            command: { type: "string" },
+            image: { type: "string" },
+            ports: { type: "array", items: { type: "string" } },
+            ready_url: { type: "string" },
+            startup_timeout_ms: { type: "integer", minimum: 1 },
+            env: { type: "object", additionalProperties: { type: "string" } },
+          },
+          additionalProperties: true,
+        },
+      },
+      workers: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["plugin"],
+          properties: {
+            plugin: { type: "string" },
+            role: {
+              type: "string",
+              enum: ["deterministic", "planner", "coder", "reviewer", "releaser", "custom"],
+            },
+            command: { type: "string" },
+            model: { type: "string" },
+            base_url: { type: "string", description: "Optional custom LLM API base URL (Ollama, OpenRouter, LiteLLM)" },
+            instructions: { type: "string" },
+            skills: { type: "array", items: { type: "string" } },
+            tools: { type: "array", items: { type: "string" } },
+            max_context_files: { type: "integer", minimum: 1, default: 20 },
+            context: {
+              type: "object",
+              properties: {
+                agents_md: { type: "boolean", default: true },
+                catalog_info: { type: "boolean", default: false },
+                extra_files: { type: "array", items: { type: "string" } },
+              },
+            },
+            max_tokens: { type: "integer", minimum: 1 },
+          },
+          additionalProperties: true,
+        },
+      },
+      teams: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["members"],
+          properties: {
+            members: { type: "array", items: { type: "string" }, minItems: 1 },
+            strategy: {
+              type: "string",
+              enum: ["sequential", "parallel", "decompose-parallel-review"],
+              default: "sequential",
+            },
+          },
+          additionalProperties: true,
+        },
+      },
+      gates: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["plugin"],
+          properties: {
+            plugin: { type: "string" },
+            command: { type: "string" },
+            path: { type: "string" },
+            hidden_from_workers: { type: "boolean", default: false },
+            max_diff_lines: { type: "integer", minimum: 1 },
+            protected_paths: { type: "array", items: { type: "string" } },
+            max_tokens_per_issue: { type: "integer", minimum: 1 },
+            mode: { type: "string", enum: ["required", "auto"] },
+            worker: { type: "string" },
+          },
+          additionalProperties: true,
+        },
+      },
+      target: {
+        type: "object",
+        required: ["plugin"],
+        properties: {
+          plugin: { type: "string" },
+          path: { type: "string" },
+          repo: { type: "string", description: "GitHub repository slug (owner/name) for github-pr" },
+          base: { type: "string", default: "main", description: "Base branch for github-pr" },
+          draft: { type: "boolean", default: false },
+          auto_merge: { type: "boolean", default: false },
+          environment: { type: "string", default: "local" },
+        },
+        additionalProperties: true,
+      },
+      targets: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["plugin"],
+          properties: {
+            plugin: { type: "string" },
+            path: { type: "string" },
+            environment: { type: "string", default: "local" },
+          },
+          additionalProperties: true,
+        },
+      },
+      probes: {
+        type: "object",
+        additionalProperties: {
+          type: "object",
+          required: ["plugin"],
+          properties: {
+            plugin: { type: "string" },
+            target: { type: "string", default: "default" },
+            command: { type: "string" },
+            url: { type: "string" },
+            on_failure: {
+              type: "object",
+              properties: {
+                action: { type: "string", enum: ["open-issue", "rollback", "notify"] },
+                labels: { type: "array", items: { type: "string" } },
+                priority: { type: "string", enum: ["low", "medium", "high", "critical"] },
+              },
+            },
+          },
+          additionalProperties: true,
+        },
+      },
+      budgets: {
+        type: "object",
+        properties: {
+          max_tokens_per_run: { type: "integer", minimum: 1 },
+          max_issues_per_run: { type: "integer", minimum: 1 },
+          max_stage_executions: { type: "integer", minimum: 1 },
+        },
+      },
+      pipeline: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "object",
+          required: ["stage"],
+          properties: {
+            stage: { type: "string", minLength: 1 },
+            worker: { type: "string" },
+            team: { type: "string" },
+            gate: { type: "string" },
+            gates: { type: "array", items: { type: "string" } },
+            target: { type: "string" },
+            probe: { type: "string" },
+            on_fail: {
+              type: "object",
+              required: ["goto"],
+              properties: {
+                goto: { type: "string" },
+                max_retries: { type: "integer", minimum: 0, maximum: 20, default: 2 },
+                feedback: { type: "boolean", default: true },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+}

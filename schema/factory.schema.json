@@ -1,0 +1,569 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ffimpl:schema:factory:v1alpha1",
+  "title": "Software Factory Configuration (factory.yml)",
+  "description": "Declarative, tool-agnostic configuration for a first-principles software factory (ffimpl/v1alpha1).",
+  "type": "object",
+  "required": [
+    "name",
+    "backlog",
+    "repo",
+    "pipeline"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "type": "string",
+      "const": "ffimpl/v1alpha1",
+      "default": "ffimpl/v1alpha1"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "concurrency": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16,
+      "default": 1
+    },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "module": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "backlog",
+              "repo",
+              "worker",
+              "gate",
+              "target",
+              "probe",
+              "twin"
+            ]
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "backlog": {
+      "type": "object",
+      "required": [
+        "plugin"
+      ],
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "repo": {
+      "type": "object",
+      "required": [
+        "plugin"
+      ],
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string",
+          "description": "GitHub repository slug (owner/name)"
+        },
+        "default_branch": {
+          "type": "string",
+          "default": "main"
+        },
+        "remote": {
+          "type": "string"
+        },
+        "push_branch": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "sandbox": {
+      "type": "object",
+      "required": [
+        "plugin"
+      ],
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "image": {
+          "type": "string"
+        },
+        "network": {
+          "type": "string",
+          "enum": [
+            "none",
+            "bridge",
+            "host"
+          ],
+          "default": "none"
+        },
+        "workdir": {
+          "type": "string",
+          "default": "/workspace"
+        },
+        "cleanup": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "mcp_servers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "twins": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "plugin": {
+            "type": "string",
+            "default": "process"
+          },
+          "command": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "ready_url": {
+            "type": "string"
+          },
+          "startup_timeout_ms": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "workers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "plugin"
+        ],
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "deterministic",
+              "planner",
+              "coder",
+              "reviewer",
+              "releaser",
+              "custom"
+            ]
+          },
+          "command": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "Optional custom LLM API base URL (Ollama, OpenRouter, LiteLLM)"
+          },
+          "instructions": {
+            "type": "string"
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_context_files": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 20
+          },
+          "context": {
+            "type": "object",
+            "properties": {
+              "agents_md": {
+                "type": "boolean",
+                "default": true
+              },
+              "catalog_info": {
+                "type": "boolean",
+                "default": false
+              },
+              "extra_files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "max_tokens": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "teams": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "members"
+        ],
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "sequential",
+              "parallel",
+              "decompose-parallel-review"
+            ],
+            "default": "sequential"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "plugin"
+        ],
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "command": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "hidden_from_workers": {
+            "type": "boolean",
+            "default": false
+          },
+          "max_diff_lines": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "protected_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "max_tokens_per_issue": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "required",
+              "auto"
+            ]
+          },
+          "worker": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "target": {
+      "type": "object",
+      "required": [
+        "plugin"
+      ],
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string",
+          "description": "GitHub repository slug (owner/name) for github-pr"
+        },
+        "base": {
+          "type": "string",
+          "default": "main",
+          "description": "Base branch for github-pr"
+        },
+        "draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "auto_merge": {
+          "type": "boolean",
+          "default": false
+        },
+        "environment": {
+          "type": "string",
+          "default": "local"
+        }
+      },
+      "additionalProperties": true
+    },
+    "targets": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "plugin"
+        ],
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "default": "local"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "plugin"
+        ],
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string",
+            "default": "default"
+          },
+          "command": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "on_failure": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "open-issue",
+                  "rollback",
+                  "notify"
+                ]
+              },
+              "labels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "priority": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ]
+              }
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "properties": {
+        "max_tokens_per_run": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_issues_per_run": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_stage_executions": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "pipeline": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "stage"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "worker": {
+            "type": "string"
+          },
+          "team": {
+            "type": "string"
+          },
+          "gate": {
+            "type": "string"
+          },
+          "gates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "target": {
+            "type": "string"
+          },
+          "probe": {
+            "type": "string"
+          },
+          "on_fail": {
+            "type": "object",
+            "required": [
+              "goto"
+            ],
+            "properties": {
+              "goto": {
+                "type": "string"
+              },
+              "max_retries": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20,
+                "default": 2
+              },
+              "feedback": {
+                "type": "boolean",
+                "default": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

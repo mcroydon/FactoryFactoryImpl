@@ -1,0 +1,548 @@
+#!/usr/bin/env node
+import { execFile } from "node:child_process";
+import { promises as fs, realpathSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import {
+  buildOtlpTracePayload,
+  exportGraphToDot,
+  exportGraphToMermaid,
+  exportOtlpTraces,
+  FactoryCloudEvent,
+  FactoryConfig,
+  FactoryEngine,
+  generateFactoryJsonSchema,
+  parseFactoryObject,
+  parseFactoryYaml,
+} from "@ffimpl/core";
+import {
+  createDefaultPluginRegistry,
+  describeRpcPlugin,
+  FileStateStore,
+  isLiveModel,
+  loadExternalPlugins,
+  resolveGitHubToken,
+  resolveProviderCredentials,
+} from "@ffimpl/plugins";
+
+const execFileAsync = promisify(execFile);
+
+const C = {
+  reset: "\x1b[0m",
+  dim: "\x1b[2m",
+  bold: "\x1b[1m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  red: "\x1b[31m",
+  cyan: "\x1b[36m",
+  magenta: "\x1b[35m",
+};
+
+const CONFIG_CANDIDATES = ["factory.yml", "factory.yaml", "factory.json", "factory.ts", "factory.mjs"];
+
+async function resolveConfigFile(targetArg?: string): Promise<{ filePath: string; baseDir: string }> {
+  const resolved = path.resolve(process.cwd(), targetArg ?? ".");
+  const stat = await fs.stat(resolved).catch(() => null);
+
+  if (stat?.isFile()) {
+    return { filePath: resolved, baseDir: path.dirname(resolved) };
+  }
+
+  for (const name of CONFIG_CANDIDATES) {
+    const candidate = path.join(resolved, name);
+    try {
+      await fs.access(candidate);
+      return { filePath: candidate, baseDir: resolved };
+    } catch {
+      // continue
+    }
+  }
+
+  throw new Error(
+    `No factory config found in ${resolved}. Expected one of: ${CONFIG_CANDIDATES.join(", ")}`
+  );
+}
+
+export async function loadFactoryConfig(targetArg?: string): Promise<{
+  config: FactoryConfig;
+  filePath: string;
+  baseDir: string;
+}> {
+  const { filePath, baseDir } = await resolveConfigFile(targetArg);
+  const ext = path.extname(filePath).toLowerCase();
+
+  if (ext === ".ts" || ext === ".mjs" || ext === ".js") {
+    const mod = (await import(pathToFileURL(filePath).href)) as { default?: unknown; factory?: unknown };
+    const raw = mod.default ?? mod.factory;
+    const { config } = parseFactoryObject(raw);
+    return { config, filePath, baseDir };
+  }
+
+  const rawText = await fs.readFile(filePath, "utf8");
+  const { config } = parseFactoryYaml(rawText);
+  return { config, filePath, baseDir };
+}
+
+function formatEventLine(ev: FactoryCloudEvent): string {
+  const tag = ev.subject ? `${C.cyan}[${ev.subject}]${C.reset} ` : "";
+  const d = ev.data as Record<string, unknown>;
+
+  switch (ev.type) {
+    case "factory.issue.claimed":
+      return `${C.bold}→ Claimed${C.reset} ${tag}${String(d.title ?? "")}`;
+    case "factory.sandbox.created":
+      return `  ${C.dim}sandbox${C.reset} ${tag}branch=${String(d.branch)} isolated=${String(d.isolated)}${d.hasAgentsMd ? " (AGENTS.md loaded)" : ""}`;
+    case "factory.worker.invoked":
+      return `  ${C.magenta}worker${C.reset}  ${tag}${String(d.workerId)} (${String(d["gen_ai.request.model"] ?? d.plugin)}) attempt=${String(d.attempt)}`;
+    case "factory.worker.completed":
+      return `  ${C.dim}result${C.reset}  ${tag}${String(d.summary ?? "")}`;
+    case "factory.gate.evaluated": {
+      const ok = Boolean(d.passed);
+      const badge = ok ? `${C.green}PASS${C.reset}` : d.needsHuman ? `${C.yellow}PAUSE${C.reset}` : `${C.red}FAIL${C.reset}`;
+      const hidden = d.hiddenFromWorkers ? " [holdout]" : "";
+      return `  ${badge}    ${tag}gate=${String(d.gateId)}${hidden} — ${String(d.reason ?? "")}`;
+    }
+    case "factory.retry.triggered":
+      return `  ${C.yellow}↻ retry${C.reset} ${tag}${String(d.fromStage)} → ${String(d.toStage)} (${String(d.retryNumber)}/${String(d.maxRetries)})`;
+    case "factory.issue.decomposed":
+      return `  ${C.cyan}⑂ split${C.reset} ${tag}${String(d.summary ?? "")}`;
+    case "factory.sandbox.merged":
+      return `  ${C.green}⎇ merge${C.reset} ${tag}${String(d.branch)} → ${String(d.targetBranch)} (${String(d.commitSha)})`;
+    case "factory.deploy.completed":
+      return `  ${C.green}🚀 deploy${C.reset} ${tag}${String(d.releaseId)} → ${String(d.environment)} (${String(d.location)})`;
+    case "factory.probe.evaluated": {
+      const ok = Boolean(d.healthy);
+      const badge = ok ? `${C.green}HEALTHY${C.reset}` : `${C.red}DEGRADED${C.reset}`;
+      return `  ${badge} ${tag}probe=${String(d.probeId)} — ${String(d.summary ?? "")}`;
+    }
+    case "factory.issue.opened":
+      return `  ${C.yellow}+ issue${C.reset} ${tag}opened: ${String(d.title ?? "")}`;
+    case "factory.issue.completed":
+      return `${C.green}✓ Done${C.reset}    ${tag}attempts=${String(d.attempts)} tokens=${String(d.tokensUsed)}${d.reason ? ` (${String(d.reason)})` : ""}`;
+    case "factory.issue.blocked":
+      return `${C.yellow}⏸ Halted${C.reset}  ${tag}status=${String(d.finalStatus)} — ${String(d.reason ?? "")}`;
+    case "factory.twin.started":
+      return `  ${C.cyan}◈ twin${C.reset}  started ${String(d.twinName)} (${String(d.plugin)})${d.url ? ` @ ${String(d.url)}` : ""}`;
+    case "factory.twin.stopped":
+      return `  ${C.dim}◈ twin${C.reset}  stopped ${String(d.twinName)}`;
+    case "factory.lease.skipped":
+      return `  ${C.dim}⏭ lease${C.reset} ${tag}skipped (${String(d.reason ?? "leased")})`;
+    default:
+      return "";
+  }
+}
+
+function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        flags[key] = next;
+        i += 1;
+      } else {
+        flags[key] = true;
+      }
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { positional, flags };
+}
+
+function printHelp(): void {
+  console.log(`
+${C.bold}ffimpl${C.reset} — First-principles, tool-agnostic software factory CLI
+
+${C.bold}Usage:${C.reset}
+  ffimpl plan    [path]                                  Validate config, resolve plugins, preview execution plan
+  ffimpl doctor  [path]                                  Check credentials, API keys, Docker, and CLI binaries
+  ffimpl run     [path] [--approve] [--max-issues N]     Reconcile backlog through the factory pipeline
+  ffimpl tick    [path] [--approve]                      Reconcile a single backlog issue
+  ffimpl watch   [path] [--interval 30] [--approve]      Run continuous Symphony-style reconciliation daemon
+  ffimpl approve <issueId> [path] [--gate id] [--by me]  Record async human approval to resume an in_review issue
+  ffimpl graph   [path] [--format mermaid|dot|json]      Export implicit topology graph
+  ffimpl status  [path]                                  Inspect backlog, active leases, approvals, and USD cost
+  ffimpl schema                                          Print JSON Schema (Draft 2020-12) for factory.yml
+`);
+}
+
+async function hasBinary(bin: string): Promise<boolean> {
+  try {
+    await execFileAsync("which", [bin]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function runDoctor(config: FactoryConfig, filePath: string, baseDir: string): Promise<boolean> {
+  const checks: Array<{ ok: boolean; label: string; detail: string }> = [];
+
+  const gitOk = await hasBinary("git");
+  checks.push({
+    ok: gitOk,
+    label: "git",
+    detail: gitOk ? "found in PATH" : "missing — install git",
+  });
+
+  // Check external plugins (ESM/npm modules + JSON-RPC executables)
+  for (const ext of config.plugins ?? []) {
+    if (ext.module) {
+      const tmpReg = createDefaultPluginRegistry();
+      try {
+        await loadExternalPlugins({ ...config, plugins: [ext] }, tmpReg, baseDir);
+        checks.push({
+          ok: true,
+          label: `plugin (${ext.name ?? ext.module})`,
+          detail: `loaded ESM/npm module \`${ext.module}\``,
+        });
+      } catch (err) {
+        checks.push({
+          ok: false,
+          label: `plugin (${ext.name ?? ext.module})`,
+          detail: `failed to load \`${ext.module}\`: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    } else if (ext.command) {
+      const bin = ext.command.trim().split(/\s+/)[0];
+      const binOk = (await hasBinary(bin)) || (await fs.access(path.resolve(baseDir, bin)).then(() => true).catch(() => false));
+      const desc = binOk ? await describeRpcPlugin(ext.command, baseDir, ext.env) : null;
+      checks.push({
+        ok: binOk,
+        label: `plugin (${ext.name ?? ext.command} · ${ext.kind})`,
+        detail: !binOk
+          ? `executable \`${bin}\` not found`
+          : desc
+            ? `JSON-RPC ready (${desc.name ?? ext.name}${desc.version ? ` v${desc.version}` : ""}${desc.description ? ` — ${desc.description}` : ""})`
+            : `executable \`${bin}\` found (JSON-RPC command ready)`,
+      });
+    }
+  }
+
+  // Check GitHub credentials if any GitHub plugin is configured
+  const usesGitHub =
+    config.backlog.plugin === "github-issues" ||
+    config.repo.plugin === "github" ||
+    config.target?.plugin === "github-pr" ||
+    Object.values(config.targets).some((t) => t.plugin === "github-pr") ||
+    Object.values(config.gates).some((g) => g.plugin === "github-checks");
+
+  if (usesGitHub) {
+    const token = await resolveGitHubToken();
+    checks.push({
+      ok: Boolean(token),
+      label: "GitHub auth",
+      detail: token
+        ? process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+          ? "authenticated via GITHUB_TOKEN/GH_TOKEN"
+          : "authenticated via `gh auth token`"
+        : "missing — set GITHUB_TOKEN or run `gh auth login`",
+    });
+  }
+
+  if (config.backlog.plugin === "linear") {
+    const ok = Boolean(process.env.LINEAR_API_KEY);
+    checks.push({
+      ok,
+      label: "backlog (linear)",
+      detail: ok
+        ? "LINEAR_API_KEY is set"
+        : "missing LINEAR_API_KEY — run `export LINEAR_API_KEY=lin_api_...`",
+    });
+  }
+
+  if (config.sandbox?.plugin === "docker") {
+    const dockerBin =
+      typeof config.sandbox.docker_bin === "string" ? config.sandbox.docker_bin : "docker";
+    const ok = await hasBinary(dockerBin);
+    checks.push({
+      ok,
+      label: `sandbox (docker: ${config.sandbox.image ?? "node:22-alpine"})`,
+      detail: ok
+        ? `\`${dockerBin}\` found in PATH (network=${config.sandbox.network ?? "none"})`
+        : `\`${dockerBin}\` not found in PATH — install Docker or switch sandbox to git-worktree`,
+    });
+  }
+
+  for (const [serverName, srv] of Object.entries(config.mcp_servers ?? {})) {
+    const ok = await hasBinary(srv.command);
+    checks.push({
+      ok,
+      label: `mcp_servers.${serverName}`,
+      detail: ok
+        ? `\`${srv.command}\` found in PATH`
+        : `\`${srv.command}\` not found in PATH`,
+    });
+  }
+
+  // Check workers (live LLM API keys + CLI coding agent binaries)
+  for (const [id, worker] of Object.entries(config.workers)) {
+    const baseUrl = typeof worker.base_url === "string" ? worker.base_url : undefined;
+    if (worker.plugin === "claude-code" || worker.plugin === "codex" || worker.plugin === "gemini-cli") {
+      const bin =
+        typeof worker.command === "string"
+          ? worker.command
+          : worker.plugin === "claude-code"
+            ? "claude"
+            : worker.plugin === "codex"
+              ? "codex"
+              : "gemini";
+      const ok = await hasBinary(bin);
+      checks.push({
+        ok,
+        label: `worker.${id} (${worker.plugin})`,
+        detail: ok ? `\`${bin}\` found in PATH` : `\`${bin}\` not found in PATH`,
+      });
+    } else if (isLiveModel(worker.model, baseUrl)) {
+      const creds = resolveProviderCredentials(worker.model!, baseUrl);
+      const ok = Boolean(creds.apiKey || baseUrl || process.env.OPENAI_BASE_URL);
+      checks.push({
+        ok,
+        label: `worker.${id} (${worker.model})`,
+        detail: ok
+          ? baseUrl
+            ? `using custom endpoint ${creds.endpoint}`
+            : `${creds.envVar} is set`
+          : `missing ${creds.envVar} — run \`export ${creds.envVar}=...\``,
+      });
+    } else {
+      checks.push({
+        ok: true,
+        label: `worker.${id} (${worker.model ?? worker.plugin})`,
+        detail: "local / offline mode (no credentials required)",
+      });
+    }
+  }
+
+  console.log(`\n${C.bold}Factory Doctor:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(${path.relative(process.cwd(), filePath) || filePath})${C.reset}\n`);
+  for (const c of checks) {
+    const icon = c.ok ? `${C.green}✓${C.reset}` : `${C.red}✗${C.reset}`;
+    console.log(`  ${icon} ${C.bold}${c.label}${C.reset} — ${c.detail}`);
+  }
+  console.log("");
+
+  return checks.every((c) => c.ok);
+}
+
+async function main(): Promise<void> {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+    printHelp();
+    return;
+  }
+
+  const { positional, flags } = parseFlags(rest);
+
+  if (cmd === "schema") {
+    console.log(JSON.stringify(generateFactoryJsonSchema(), null, 2));
+    return;
+  }
+
+  if (cmd === "approve") {
+    const issueId = positional[0];
+    if (!issueId) {
+      throw new Error("Usage: ffimpl approve <issueId> [path] [--gate <gateId>] [--by <name>]");
+    }
+    const { config: appCfg, baseDir: appDir } = await loadFactoryConfig(positional[1]);
+    const stateStore = new FileStateStore(path.join(appDir, ".factory/state.json"));
+    const gateId = typeof flags.gate === "string" ? flags.gate : "*";
+    const approvedBy = typeof flags.by === "string" ? flags.by : process.env.USER ?? "operator";
+    await stateStore.recordApproval(appCfg.name, {
+      issueId,
+      gateId,
+      approvedBy,
+      approvedAt: new Date().toISOString(),
+      note: typeof flags.note === "string" ? flags.note : undefined,
+    });
+    console.log(
+      `\n${C.green}✓ Recorded async approval${C.reset} for ${C.cyan}${issueId}${C.reset} (gate=${gateId}, by=${approvedBy})`
+    );
+    console.log(`${C.dim}Next \`factory run\` / \`factory watch\` cycle will resume and ship ${issueId}.${C.reset}\n`);
+    return;
+  }
+
+  const { config, filePath, baseDir } = await loadFactoryConfig(positional[0]);
+
+  if (cmd === "doctor") {
+    const ok = await runDoctor(config, filePath, baseDir);
+    if (!ok) process.exit(1);
+    return;
+  }
+
+  const registry = createDefaultPluginRegistry();
+  await loadExternalPlugins(config, registry, baseDir);
+  const engine = new FactoryEngine(config, registry);
+
+  if (cmd === "graph") {
+    const plan = await engine.plan({ baseDir });
+    const fmt = String(flags.format ?? "mermaid");
+    if (fmt === "dot") {
+      console.log(exportGraphToDot(plan.graph));
+    } else if (fmt === "json") {
+      console.log(JSON.stringify(plan.graph, null, 2));
+    } else {
+      console.log(exportGraphToMermaid(plan.graph));
+    }
+    return;
+  }
+
+  if (cmd === "plan") {
+    const plan = await engine.plan({ baseDir });
+    console.log(`\n${C.bold}Factory Plan:${C.reset} ${C.cyan}${plan.factoryName}${C.reset} ${C.dim}(${path.relative(process.cwd(), filePath) || filePath})${C.reset}`);
+    console.log(`${C.bold}Pipeline:${C.reset}     ${plan.graph.stages.join(" → ")}`);
+    console.log(`${C.bold}Concurrency:${C.reset}  ${config.concurrency}`);
+    console.log(`\n${C.bold}Providers Resolved:${C.reset}`);
+    for (const p of plan.pluginsResolved) {
+      const ok = p.available ? `${C.green}✓${C.reset}` : `${C.red}✗${C.reset}`;
+      console.log(`  ${ok} ${p.primitive}.${p.id} → ${p.plugin}`);
+    }
+    if (plan.warnings.length > 0) {
+      console.log(`\n${C.yellow}Warnings:${C.reset}`);
+      for (const w of plan.warnings) console.log(`  ⚠ ${w}`);
+    }
+    console.log(`\n${C.bold}Planned Actions (${plan.plannedActions.length} pending issue(s)):${C.reset}`);
+    if (plan.plannedActions.length === 0) {
+      console.log(`  ${C.dim}No pending (todo) issues in backlog. Everything is converged.${C.reset}`);
+    } else {
+      for (const a of plan.plannedActions) {
+        console.log(
+          `  ${C.green}+${C.reset} ${a.issueId}: ${a.issueTitle} ${C.dim}[${a.isolated ? "isolated worktree" : "direct repo"}]${C.reset}`
+        );
+      }
+    }
+    console.log("");
+    return;
+  }
+
+  if (cmd === "status") {
+    const backlogPlugin = registry.getBacklog(config.backlog.plugin);
+    const issues = await backlogPlugin.list(config.backlog, { baseDir, factoryName: config.name });
+    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const st = await stateStore.load(config.name);
+
+    console.log(`\n${C.bold}Factory Status:${C.reset} ${C.cyan}${config.name}${C.reset}`);
+    for (const issue of issues) {
+      const color =
+        issue.status === "done"
+          ? C.green
+          : issue.status === "in_review"
+            ? C.yellow
+            : issue.status === "blocked"
+              ? C.red
+              : C.cyan;
+      console.log(`  ${color}[${issue.status.padEnd(11)}]${C.reset} ${issue.id} — ${issue.title}`);
+    }
+
+    const activeLeases = Object.values(st.leases).filter((l) => Date.parse(l.expiresAt) > Date.now());
+    console.log(
+      `\n${C.bold}State & Economics:${C.reset} processed=${st.totals.issuesProcessed} succeeded=${st.totals.issuesSucceeded} tokens=${st.totals.tokensUsed.toLocaleString()} cost=$${st.totals.costUsd.toFixed(4)} activeLeases=${activeLeases.length} approvals=${st.approvals.length}`
+    );
+    console.log("");
+    return;
+  }
+
+  if (cmd === "run" || cmd === "tick" || cmd === "watch") {
+    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const autoApprove = Boolean(flags.approve);
+    const maxIssues = cmd === "tick" ? 1 : flags["max-issues"] ? Number(flags["max-issues"]) : undefined;
+
+    const persistObservability = async (events: readonly FactoryCloudEvent[]) => {
+      const factoryDir = path.join(baseDir, ".factory");
+      await fs.mkdir(factoryDir, { recursive: true });
+      const logPath = path.join(factoryDir, "events.jsonl");
+      const jsonl = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
+      await fs.writeFile(logPath, jsonl, "utf8");
+
+      const otlpPath = path.join(factoryDir, "traces.otlp.json");
+      await fs.writeFile(
+        otlpPath,
+        JSON.stringify(buildOtlpTracePayload(events, config.name), null, 2) + "\n",
+        "utf8"
+      );
+
+      const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+      if (otlpEndpoint) {
+        const exp = await exportOtlpTraces(events, config.name, otlpEndpoint).catch(() => null);
+        if (exp?.ok) {
+          console.log(`${C.dim}Exported ${exp.spanCount} OTel spans to ${otlpEndpoint}${C.reset}`);
+        }
+      }
+      return { logPath, otlpPath };
+    };
+
+    const runCycle = async () => {
+      const report = await engine.run({
+        baseDir,
+        maxIssues,
+        stateStore,
+        ownerId: `cli-${process.pid}`,
+        humanApproval: autoApprove ? async () => true : undefined,
+        onEvent: (ev) => {
+          const line = formatEventLine(ev);
+          if (line) console.log(line);
+        },
+      });
+      if (report.outcomes.length > 0 || cmd !== "watch") {
+        const { logPath } = await persistObservability(report.events);
+        const costStr = `$${report.totalCostUsd.toFixed(4)}`;
+        console.log(
+          `\n${C.bold}Summary:${C.reset} processed=${report.outcomes.length} releases=${report.releases.length} tokens=${report.totalTokensUsed} cost=${costStr} events=${report.events.length}`
+        );
+        console.log(`${C.dim}CloudEvents → ${path.relative(process.cwd(), logPath)} | OTLP → .factory/traces.otlp.json${C.reset}\n`);
+      }
+      return report;
+    };
+
+    if (cmd === "watch") {
+      const intervalSec = Math.max(1, Number(flags.interval ?? 30));
+      let stopping = false;
+      const stopHandler = () => {
+        stopping = true;
+        console.log(`\n${C.yellow}Shutting down factory daemon cleanly...${C.reset}`);
+      };
+      process.on("SIGINT", stopHandler);
+      process.on("SIGTERM", stopHandler);
+
+      console.log(
+        `\n${C.bold}Watching Factory:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(poll every ${intervalSec}s, Ctrl+C to stop)${C.reset}`
+      );
+      while (!stopping) {
+        const rep = await runCycle();
+        if (rep.outcomes.length === 0) {
+          console.log(`${C.dim}[${new Date().toLocaleTimeString()}] Idle — no claimable issues${C.reset}`);
+        }
+        if (stopping) break;
+        await new Promise((r) => setTimeout(r, intervalSec * 1000));
+      }
+      return;
+    }
+
+    console.log(`\n${C.bold}Running Factory:${C.reset} ${C.cyan}${config.name}${C.reset}`);
+    await runCycle();
+    return;
+  }
+
+  throw new Error(`Unknown command "${cmd}". Run \`factory --help\` for usage.`);
+}
+
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+})();
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(`\n${C.red}Error:${C.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}

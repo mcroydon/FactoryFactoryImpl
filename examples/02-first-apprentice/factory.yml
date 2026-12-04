@@ -1,0 +1,40 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 02-first-apprentice
+description: Adds a single coding agent running inside an isolated git worktree sandbox with AGENTS.md context.
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet
+    context:
+      agents_md: true
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gate: unit-tests
+  - stage: release
+    target: default

@@ -1,0 +1,203 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  defineFactory,
+  exportGraphToDot,
+  exportGraphToMermaid,
+  FactoryEngine,
+  generateFactoryJsonSchema,
+  parseFactoryYaml,
+  VirtualFactoryWorld,
+  createVirtualPluginRegistry,
+} from "../index.js";
+
+describe("@ffimpl/core", () => {
+  it("parses minimal Chapter 01 factory.yml, plans, and runs classic DevOps loop", async () => {
+    const yaml = `
+apiVersion: ffimpl/v1alpha1
+name: tiny-workshop
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+workers:
+  patcher:
+    plugin: shell
+    command: ./scripts/apply-patch.sh
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: implement
+    worker: patcher
+  - stage: verify
+    gate: unit-tests
+  - stage: release
+    target: default
+`;
+    const { config, graph } = parseFactoryYaml(yaml);
+    assert.equal(config.name, "tiny-workshop");
+    assert.equal(graph.stages.length, 3);
+    assert.ok(exportGraphToDot(graph).includes("digraph"));
+    assert.ok(exportGraphToMermaid(graph).includes("flowchart LR"));
+
+    const world = new VirtualFactoryWorld({
+      scenario: "workshop",
+      issues: [{ id: "ISS-1", title: "Add greeting helper", description: "Export greet()", status: "todo" }],
+      files: { "src/greet.js": "export function greet() { return 'hi'; }\n" },
+    });
+
+    const engine = new FactoryEngine(config, createVirtualPluginRegistry(world));
+    const plan = await engine.plan();
+    assert.equal(plan.pendingIssues.length, 1);
+    assert.equal(plan.plannedActions[0].isolated, false);
+
+    const report = await engine.run();
+    assert.equal(report.outcomes.length, 1);
+    assert.equal(report.outcomes[0].finalStatus, "done");
+    assert.equal(report.releases.length, 1);
+    assert.equal(world.commits.length, 1);
+    assert.ok(report.events.some((e) => e.type === "factory.deploy.completed"));
+  });
+
+  it("supports self-healing bounded retry loops on CI failure (Chapter 03)", async () => {
+    const config = defineFactory({
+      name: "self-healing-factory",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: {
+        coder: { plugin: "coding-agent", model: "mock-sonnet" },
+      },
+      gates: {
+        tests: { plugin: "shell", command: "node --test" },
+      },
+      target: { plugin: "local-release" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests", on_fail: { goto: "code", max_retries: 3, feedback: true } },
+        { stage: "release", target: "default" },
+      ],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "self-heal",
+      issues: [{ id: "ISS-2", title: "Implement calculateDiscount", description: "Clamp 0..100%", status: "todo" }],
+      files: { "AGENTS.md": "# Repo Rules\nRun node --test." },
+    });
+
+    const engine = new FactoryEngine(config, createVirtualPluginRegistry(world));
+    const report = await engine.run();
+
+    assert.equal(report.outcomes[0].finalStatus, "done");
+    assert.equal(report.outcomes[0].attempts, 2);
+    assert.ok(report.events.some((e) => e.type === "factory.retry.triggered"));
+    assert.ok(world.files["src/pricing.js"].includes("/ 100"));
+  });
+
+  it("catches reward hacking via hidden holdout scenarios and respects human gate mode (Chapter 04)", async () => {
+    const config = defineFactory({
+      name: "dark-factory-preview",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: {
+        coder: { plugin: "coding-agent", model: "mock-sonnet" },
+      },
+      gates: {
+        unit: { plugin: "shell", command: "node --test" },
+        holdouts: { plugin: "holdout-suite", path: "./holdouts", hidden_from_workers: true },
+        policy: { plugin: "policy", max_diff_lines: 100, protected_paths: ["holdouts/**"] },
+        approval: { plugin: "human", mode: "required" },
+      },
+      target: { plugin: "local-release" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        {
+          stage: "verify",
+          gates: ["unit", "holdouts", "policy"],
+          on_fail: { goto: "code", max_retries: 2, feedback: true },
+        },
+        { stage: "approve", gate: "approval" },
+        { stage: "release", target: "default" },
+      ],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "holdout-catch",
+      issues: [{ id: "ISS-3", title: "Implement normalizeSlug", description: "Unicode-safe slugs", status: "todo" }],
+      files: { "AGENTS.md": "# Rules" },
+    });
+
+    const engine = new FactoryEngine(config, createVirtualPluginRegistry(world));
+    const report = await engine.run();
+
+    // Healed past holdout on attempt 2, then paused at Level 4 human gate!
+    assert.equal(report.outcomes[0].attempts, 2);
+    assert.equal(report.outcomes[0].finalStatus, "in_review");
+    assert.equal(report.releases.length, 0);
+  });
+
+  it("decomposes epics into parallel sub-beads and runs closed-loop health probes (Chapters 05-06)", async () => {
+    const config = defineFactory({
+      name: "closed-loop-factory",
+      concurrency: 2,
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: {
+        coder: { plugin: "coding-agent", model: "mock-sonnet" },
+      },
+      gates: {
+        tests: { plugin: "shell", command: "node --test" },
+      },
+      target: { plugin: "local-release" },
+      probes: {
+        health: {
+          plugin: "local-health",
+          target: "default",
+          on_failure: { action: "open-issue", labels: ["regression"], priority: "high" },
+        },
+      },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests" },
+        { stage: "release", target: "default" },
+        { stage: "observe", probe: "health" },
+      ],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "closed-loop",
+      issues: [{ id: "ISS-10", title: "Ship /health endpoint", description: "Return JSON health", status: "todo" }],
+      files: {},
+    });
+
+    const engine = new FactoryEngine(config, createVirtualPluginRegistry(world));
+    const report = await engine.run();
+
+    // First issue deployed -> probe detected latency -> auto-opened regression issue -> engine reconciled & healed it!
+    assert.equal(report.outcomes.length, 2);
+    assert.ok(report.outcomes[0].openedFollowUpIssueId);
+    assert.equal(report.outcomes[1].finalStatus, "done");
+    assert.ok(world.files["src/health.js"].includes('cache: "warm"'));
+  });
+
+  it("generates valid JSON Schema Draft 2020-12", () => {
+    const schema = generateFactoryJsonSchema();
+    assert.equal(schema.$schema, "https://json-schema.org/draft/2020-12/schema");
+    assert.ok(schema.properties);
+  });
+});

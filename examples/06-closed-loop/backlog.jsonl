@@ -1,0 +1,1 @@
+{"id":"ISS-1","title":"Ship /health telemetry endpoint","description":"Expose healthStatus() for production probes.","status":"todo","labels":["feature"],"spec":{"targetFile":"src/health.js","fixedCode":"export function healthStatus() {\n  return { ok: true, latencyMs: 420, cache: \"cold\", version: \"v1\" };\n}\n"}}

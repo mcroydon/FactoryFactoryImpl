@@ -1,0 +1,71 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 08-github-and-llms
+description: Real-world software factory wired to GitHub Issues, GitHub repo/PRs, Claude (coder), and OpenAI (independent reviewer).
+
+concurrency: 2
+
+budgets:
+  max_tokens_per_run: 80000
+  max_issues_per_run: 3
+  max_stage_executions: 25
+
+backlog:
+  plugin: github-issues
+  repo: YOUR_ORG/YOUR_REPO
+  labels: [factory-ready]
+  close_on_done: false # Let the merged Pull Request close the issue via `Fixes #N`
+
+repo:
+  plugin: github
+  repo: YOUR_ORG/YOUR_REPO
+  default_branch: main
+  push_branch: true
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: anthropic/claude-sonnet-4-20250514 # Also supports openai/gpt-4.1, gemini/gemini-2.5-pro, or openai-compat/<model> + base_url
+    max_context_files: 25
+    context:
+      agents_md: true
+      catalog_info: true
+  reviewer:
+    plugin: reviewer-agent
+    model: openai/gpt-4.1 # Separate model family for generator/evaluator independence!
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: npm test
+  ai-review:
+    plugin: reviewer-agent
+    worker: reviewer
+  guardrails:
+    plugin: policy
+    max_diff_lines: 300
+    protected_paths: [.github/**, factory.yml]
+    max_tokens_per_issue: 30000
+
+target:
+  plugin: github-pr
+  repo: YOUR_ORG/YOUR_REPO
+  base: main
+  draft: true       # Open as Draft PR first; set `draft: false` and `auto_merge: true` for full L5
+  auto_merge: false
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [unit-tests, ai-review, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 3
+      feedback: true
+  - stage: open-pr
+    target: default

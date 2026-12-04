@@ -1,0 +1,52 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 08-github-cli-agents
+description: Same GitHub factory, swapping API workers for installed coding agent CLIs (codex or claude-code).
+
+backlog:
+  plugin: github-issues
+  repo: YOUR_ORG/YOUR_REPO
+  labels: [factory-ready]
+  close_on_done: false
+
+repo:
+  plugin: github
+  repo: YOUR_ORG/YOUR_REPO
+  default_branch: main
+  push_branch: true
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: codex # Or `claude-code` or `gemini-cli`!
+    timeout_ms: 300000
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: npm test
+  guardrails:
+    plugin: policy
+    max_diff_lines: 300
+    protected_paths: [.github/**, factory.yml]
+
+target:
+  plugin: github-pr
+  repo: YOUR_ORG/YOUR_REPO
+  base: main
+  draft: true
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [unit-tests, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 2
+      feedback: true
+  - stage: open-pr
+    target: default

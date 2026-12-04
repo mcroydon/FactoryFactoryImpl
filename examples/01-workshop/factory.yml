@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 01-tiny-workshop
+description: Classic DevOps baseline — deterministic patch, unit tests, and local release (no AI yet).
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+workers:
+  patcher:
+    plugin: shell
+    command: node ../scripts/apply-patch.mjs
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: implement
+    worker: patcher
+  - stage: verify
+    gate: unit-tests
+  - stage: release
+    target: default

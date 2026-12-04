@@ -1,0 +1,550 @@
+import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  BacklogConfig,
+  BacklogPlugin,
+  FileChange,
+  GateInput,
+  GatePlugin,
+  GateResult,
+  Issue,
+  IssueStatus,
+  PluginContext,
+  ReleaseArtifact,
+  RepoConfig,
+  RepoPlugin,
+  SandboxConfig,
+  SkillDocument,
+  TargetConfig,
+  TargetPlugin,
+  WorkspaceHandle,
+} from "@ffimpl/core";
+import { LocalGitRepoPlugin } from "./local-git.js";
+
+const execFileAsync = promisify(execFile);
+
+let cachedGhCliToken: string | null | undefined;
+
+/**
+ * Resolves a GitHub token from GITHUB_TOKEN, GH_TOKEN, or `gh auth token` CLI fallback.
+ */
+export async function resolveGitHubToken(): Promise<string | undefined> {
+  if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
+  if (process.env.GH_TOKEN) return process.env.GH_TOKEN;
+  if (cachedGhCliToken !== undefined) return cachedGhCliToken ?? undefined;
+
+  try {
+    const { stdout } = await execFileAsync("gh", ["auth", "token"], { timeout: 3000 });
+    const token = stdout.trim();
+    cachedGhCliToken = token || null;
+    return cachedGhCliToken ?? undefined;
+  } catch {
+    cachedGhCliToken = null;
+    return undefined;
+  }
+}
+
+export function resolveGitHubApiBase(config: Record<string, unknown>): string {
+  const custom = typeof config.api_url === "string" ? config.api_url : process.env.GITHUB_API_URL;
+  return (custom ?? "https://api.github.com").replace(/\/$/, "");
+}
+
+function resolveRepoSlug(config: Record<string, unknown>): string {
+  const repo = typeof config.repo === "string" ? config.repo : undefined;
+  if (repo) return repo;
+  const remote = typeof config.remote === "string" ? config.remote : undefined;
+  if (remote) {
+    const m = remote.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
+    if (m) return m[1];
+  }
+  throw new Error("GitHub plugin requires `repo: owner/name` in factory.yml");
+}
+
+async function githubFetch<T>(
+  apiBase: string,
+  token: string,
+  endpointPath: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const res = await fetch(`${apiBase}${endpointPath}`, {
+    ...init,
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/vnd.github+json",
+      "user-agent": "ffimpl/0.1.0",
+      ...(init.body ? { "content-type": "application/json" } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`GitHub API ${init.method ?? "GET"} ${endpointPath} failed (${res.status}): ${await res.text()}`);
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+async function runGit(cwd: string, args: string[], extraEnv?: NodeJS.ProcessEnv): Promise<string> {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    ...(extraEnv ?? {}),
+  };
+
+  if (args[0] === "commit" || args[0] === "merge") {
+    const hasName =
+      Boolean(env.GIT_AUTHOR_NAME) ||
+      Boolean(
+        await execFileAsync("git", ["config", "user.name"], { cwd })
+          .then((r) => r.stdout.trim())
+          .catch(() => "")
+      );
+    const hasEmail =
+      Boolean(env.GIT_AUTHOR_EMAIL) ||
+      Boolean(
+        await execFileAsync("git", ["config", "user.email"], { cwd })
+          .then((r) => r.stdout.trim())
+          .catch(() => "")
+      );
+    if (!hasName) {
+      env.GIT_AUTHOR_NAME = "Software Factory";
+      env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "Software Factory";
+    }
+    if (!hasEmail) {
+      env.GIT_AUTHOR_EMAIL = "ffimpl@example.invalid";
+      env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "ffimpl@example.invalid";
+    }
+  }
+
+  const { stdout } = await execFileAsync("git", args, { cwd, env });
+  return stdout.trim();
+}
+
+/**
+ * GitHub Issues Backlog Plugin (`plugin: github-issues`)
+ *
+ * Uses GITHUB_TOKEN, GH_TOKEN, or `gh auth token`.
+ * Swap `backlog.plugin: local-jsonl` -> `github-issues` with zero engine changes.
+ */
+export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
+  readonly name = "github-issues";
+
+  private async getAuth(config: BacklogConfig): Promise<{ token: string; repo: string; apiBase: string }> {
+    const token = await resolveGitHubToken();
+    if (!token) {
+      throw new Error(
+        "github-issues plugin requires GITHUB_TOKEN / GH_TOKEN or an authenticated `gh` CLI (`gh auth login`)."
+      );
+    }
+    return {
+      token,
+      repo: resolveRepoSlug(config),
+      apiBase: resolveGitHubApiBase(config),
+    };
+  }
+
+  async list(config: BacklogConfig, _ctx: PluginContext): Promise<Issue[]> {
+    const { token, repo, apiBase } = await this.getAuth(config);
+    const labelQuery = config.labels?.length
+      ? `&labels=${encodeURIComponent(config.labels.join(","))}`
+      : "";
+    const items = await githubFetch<
+      Array<{
+        number: number;
+        title: string;
+        body: string | null;
+        state: string;
+        pull_request?: unknown;
+        labels: Array<{ name?: string }>;
+      }>
+    >(apiBase, token, `/repos/${repo}/issues?state=open&per_page=30${labelQuery}`);
+
+    return items
+      .filter((i) => !i.pull_request)
+      .map((i) => {
+        const labels = i.labels.map((l) => l.name ?? "").filter(Boolean);
+        let status: IssueStatus = "todo";
+        if (labels.includes("factory:in-progress")) status = "in_progress";
+        else if (labels.includes("factory:in-review")) status = "in_review";
+        else if (labels.includes("factory:blocked")) status = "blocked";
+        return {
+          id: `GH-${i.number}`,
+          title: i.title,
+          description: i.body ?? "",
+          status,
+          labels,
+          metadata: { githubNumber: i.number, githubRepo: repo },
+        };
+      });
+  }
+
+  async updateStatus(
+    config: BacklogConfig,
+    _ctx: PluginContext,
+    issueId: string,
+    status: IssueStatus,
+    note?: string
+  ): Promise<Issue> {
+    const { token, repo, apiBase } = await this.getAuth(config);
+    const num = issueId.replace(/^GH-/, "");
+    const closeOnDone = config.close_on_done !== false;
+
+    if (status === "done" && closeOnDone) {
+      await githubFetch(apiBase, token, `/repos/${repo}/issues/${num}`, {
+        method: "PATCH",
+        body: JSON.stringify({ state: "closed" }),
+      });
+    } else if (status !== "done") {
+      await githubFetch(apiBase, token, `/repos/${repo}/issues/${num}/labels`, {
+        method: "POST",
+        body: JSON.stringify({ labels: [`factory:${status.replace("_", "-")}`] }),
+      });
+    }
+
+    if (note) {
+      await githubFetch(apiBase, token, `/repos/${repo}/issues/${num}/comments`, {
+        method: "POST",
+        body: JSON.stringify({ body: `[ffimpl] Status → \`${status}\`: ${note}` }),
+      });
+    }
+
+    return { id: issueId, title: issueId, description: note ?? "", status };
+  }
+
+  async create(
+    config: BacklogConfig,
+    _ctx: PluginContext,
+    input: Omit<Issue, "id" | "status"> & { id?: string; status?: IssueStatus }
+  ): Promise<Issue> {
+    const { token, repo, apiBase } = await this.getAuth(config);
+    const created = await githubFetch<{ number: number; title: string; body: string | null }>(
+      apiBase,
+      token,
+      `/repos/${repo}/issues`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: input.title,
+          body: input.description,
+          labels: input.labels ?? [],
+        }),
+      }
+    );
+    return {
+      id: `GH-${created.number}`,
+      title: created.title,
+      description: created.body ?? "",
+      status: "todo",
+      labels: input.labels ?? [],
+      metadata: { githubNumber: created.number, githubRepo: repo },
+    };
+  }
+}
+
+/**
+ * GitHub Repository Plugin (`plugin: github`)
+ *
+ * Clones/fetches a real GitHub repo into a local cache dir, isolates every issue
+ * in a `git worktree` branch, commits changes, and pushes the feature branch to
+ * `origin` so `target: github-pr` can open a real Pull Request.
+ */
+export class GitHubRepoPlugin implements RepoPlugin {
+  readonly name = "github";
+  private readonly local = new LocalGitRepoPlugin();
+  private readonly locks = new Map<string, Promise<unknown>>();
+
+  private withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    this.locks.set(key, next.catch(() => undefined));
+    return next;
+  }
+
+  private resolveCacheDir(config: RepoConfig, ctx: PluginContext): string {
+    if (config.path) return path.resolve(ctx.baseDir, config.path);
+    const slug = resolveRepoSlug(config).replace("/", "__");
+    return path.resolve(ctx.baseDir, ".factory/repos", slug);
+  }
+
+  private async resolveRemoteUrl(config: RepoConfig): Promise<string> {
+    if (config.remote) return config.remote;
+    const slug = resolveRepoSlug(config);
+    const token = await resolveGitHubToken();
+    return token
+      ? `https://x-access-token:${token}@github.com/${slug}.git`
+      : `https://github.com/${slug}.git`;
+  }
+
+  private async ensureClonedAndFresh(config: RepoConfig, ctx: PluginContext): Promise<string> {
+    const repoDir = this.resolveCacheDir(config, ctx);
+    const defaultBranch = config.default_branch ?? "main";
+
+    return this.withLock(repoDir, async () => {
+      const gitDir = path.join(repoDir, ".git");
+      const remoteUrl = await this.resolveRemoteUrl(config);
+      const exists = await fs
+        .access(gitDir)
+        .then(() => true)
+        .catch(() => false);
+
+      if (!exists) {
+        await fs.mkdir(path.dirname(repoDir), { recursive: true });
+        await runGit(path.dirname(repoDir), ["clone", remoteUrl, repoDir]);
+      } else {
+        await runGit(repoDir, ["remote", "set-url", "origin", remoteUrl]).catch(() => undefined);
+        await runGit(repoDir, ["fetch", "origin", defaultBranch]);
+        await runGit(repoDir, ["checkout", defaultBranch]).catch(() => undefined);
+        await runGit(repoDir, ["reset", "--hard", `origin/${defaultBranch}`]).catch(() => undefined);
+      }
+
+      return repoDir;
+    });
+  }
+
+  private toLocalRepoConfig(config: RepoConfig, repoDir: string): RepoConfig {
+    return { ...config, plugin: "local-git", path: repoDir };
+  }
+
+  async readContext(config: RepoConfig, ctx: PluginContext): Promise<{ agentsMd?: string; catalogInfo?: string }> {
+    const repoDir = await this.ensureClonedAndFresh(config, ctx);
+    return this.local.readContext(this.toLocalRepoConfig(config, repoDir), ctx);
+  }
+
+  async createWorkspace(
+    repoConfig: RepoConfig,
+    sandboxConfig: SandboxConfig | undefined,
+    ctx: PluginContext,
+    issue: Issue
+  ): Promise<WorkspaceHandle> {
+    const repoDir = await this.ensureClonedAndFresh(repoConfig, ctx);
+    // Always default to isolated worktree for remote GitHub repos unless explicitly disabled
+    const effectiveSandbox: SandboxConfig = sandboxConfig ?? {
+      plugin: "git-worktree",
+      network: "none",
+      workdir: "/workspace",
+      cleanup: true,
+    };
+    return this.local.createWorkspace(this.toLocalRepoConfig(repoConfig, repoDir), effectiveSandbox, ctx, issue);
+  }
+
+  async applyChanges(
+    repoConfig: RepoConfig,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle,
+    changes: FileChange[]
+  ): Promise<WorkspaceHandle> {
+    const repoDir = this.resolveCacheDir(repoConfig, ctx);
+    return this.local.applyChanges(this.toLocalRepoConfig(repoConfig, repoDir), ctx, workspace, changes);
+  }
+
+  async mergeWorkspace(
+    repoConfig: RepoConfig,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle,
+    issue: Issue
+  ): Promise<{ commitSha: string }> {
+    const repoDir = this.resolveCacheDir(repoConfig, ctx);
+
+    return this.withLock(repoDir, async () => {
+      await runGit(workspace.path, ["add", "-A"]);
+      const status = await runGit(workspace.path, ["status", "--porcelain"]);
+      if (status.length > 0) {
+        await runGit(workspace.path, ["commit", "-m", `${issue.id}: ${issue.title}`]);
+      }
+
+      const sha = await runGit(workspace.path, ["rev-parse", "--short", "HEAD"]);
+      const shouldPush = repoConfig.push_branch !== false;
+
+      if (shouldPush) {
+        await runGit(workspace.path, ["push", "-u", "origin", workspace.branch]);
+      }
+
+      return { commitSha: sha };
+    });
+  }
+
+  async cleanupWorkspace(
+    repoConfig: RepoConfig,
+    sandboxConfig: SandboxConfig | undefined,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle
+  ): Promise<void> {
+    const repoDir = this.resolveCacheDir(repoConfig, ctx);
+    await this.local.cleanupWorkspace(this.toLocalRepoConfig(repoConfig, repoDir), sandboxConfig, ctx, workspace);
+  }
+
+  async readSkill(ctx: PluginContext, skillPath: string): Promise<SkillDocument | undefined> {
+    return this.local.readSkill(ctx, skillPath);
+  }
+}
+
+/**
+ * GitHub Pull Request Target Plugin (`plugin: github-pr`)
+ *
+ * Opens a real GitHub Pull Request from the worker's pushed branch into `base`
+ * (default `main`), links `Fixes #<issue>` when applicable, and optionally
+ * auto-merges via squash when `auto_merge: true`.
+ */
+export class GitHubPullRequestTargetPlugin implements TargetPlugin {
+  readonly name = "github-pr";
+
+  async deploy(
+    config: TargetConfig,
+    ctx: PluginContext,
+    issue: Issue,
+    workspace: WorkspaceHandle,
+    commitSha?: string
+  ): Promise<ReleaseArtifact> {
+    const token = await resolveGitHubToken();
+    if (!token) {
+      throw new Error("github-pr target requires GITHUB_TOKEN / GH_TOKEN or `gh auth login`.");
+    }
+
+    const repo = resolveRepoSlug(config);
+    const apiBase = resolveGitHubApiBase(config);
+    const baseBranch = typeof config.base === "string" ? config.base : "main";
+    const draft = Boolean(config.draft);
+    const autoMerge = Boolean(config.auto_merge);
+
+    const ghNum = issue.id.match(/^GH-(\d+)$/)?.[1];
+    const filesSummary =
+      workspace.changes.length > 0
+        ? workspace.changes.map((c) => `- \`${c.path}\` (+${c.linesAdded}/-${c.linesRemoved})`).join("\n")
+        : "- (changes committed on branch)";
+
+    const body = [
+      `Automated Pull Request created by **${ctx.factoryName}** (\`FactoryFactoryImpl\`).`,
+      "",
+      ghNum ? `Fixes #${ghNum}` : `Issue: \`${issue.id}\``,
+      "",
+      "### Changed Files",
+      filesSummary,
+      "",
+      commitSha ? `Commit: \`${commitSha}\`` : "",
+    ]
+      .filter((l) => l !== "")
+      .join("\n");
+
+    // Check if an open PR already exists for this head branch
+    const owner = repo.split("/")[0];
+    const existing = await githubFetch<Array<{ number: number; html_url: string }>>(
+      apiBase,
+      token,
+      `/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${workspace.branch}`)}`
+    );
+
+    let prNumber: number;
+    let htmlUrl: string;
+
+    if (existing.length > 0) {
+      prNumber = existing[0].number;
+      htmlUrl = existing[0].html_url;
+    } else {
+      const created = await githubFetch<{ number: number; html_url: string }>(
+        apiBase,
+        token,
+        `/repos/${repo}/pulls`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            title: `${issue.id}: ${issue.title}`,
+            head: workspace.branch,
+            base: baseBranch,
+            body,
+            draft,
+          }),
+        }
+      );
+      prNumber = created.number;
+      htmlUrl = created.html_url;
+    }
+
+    if (autoMerge && !draft) {
+      await githubFetch(apiBase, token, `/repos/${repo}/pulls/${prNumber}/merge`, {
+        method: "PUT",
+        body: JSON.stringify({
+          merge_method: typeof config.merge_method === "string" ? config.merge_method : "squash",
+        }),
+      });
+    }
+
+    return {
+      releaseId: `PR #${prNumber}`,
+      issueId: issue.id,
+      branch: workspace.branch,
+      commitSha,
+      environment: config.environment ?? (autoMerge ? "merged" : draft ? "draft-pr" : "pull-request"),
+      location: htmlUrl,
+      deployedAt: new Date().toISOString(),
+      summary: `${autoMerge ? "Merged" : draft ? "Opened draft" : "Opened"} PR #${prNumber} (${htmlUrl})`,
+    };
+  }
+}
+
+/**
+ * GitHub Actions Check Runs Gate (`plugin: github-checks`)
+ *
+ * Waits for remote GitHub Actions check-runs on a pushed branch/SHA and reports
+ * pass/fail diagnostics back to the factory loop.
+ */
+export class GitHubChecksGatePlugin implements GatePlugin {
+  readonly name = "github-checks";
+
+  async evaluate(input: GateInput): Promise<GateResult> {
+    const token = await resolveGitHubToken();
+    if (!token) {
+      throw new Error("github-checks gate requires GITHUB_TOKEN / GH_TOKEN or `gh auth login`.");
+    }
+
+    const repo = resolveRepoSlug(input.config);
+    const apiBase = resolveGitHubApiBase(input.config);
+    const pollIntervalMs =
+      typeof input.config.poll_interval_ms === "number" ? input.config.poll_interval_ms : 5000;
+    const timeoutMs =
+      typeof input.config.timeout_ms === "number" ? input.config.timeout_ms : 300_000;
+    const ref = input.workspace.branch;
+    const deadline = Date.now() + timeoutMs;
+
+    while (true) {
+      const data = await githubFetch<{
+        total_count: number;
+        check_runs: Array<{ name: string; status: string; conclusion: string | null; html_url?: string }>;
+      }>(apiBase, token, `/repos/${repo}/commits/${encodeURIComponent(ref)}/check-runs`);
+
+      const runs = data.check_runs ?? [];
+      const pending = runs.filter((r) => r.status !== "completed");
+
+      if (runs.length > 0 && pending.length === 0) {
+        const failed = runs.filter(
+          (r) => r.conclusion !== "success" && r.conclusion !== "neutral" && r.conclusion !== "skipped"
+        );
+        if (failed.length > 0) {
+          return {
+            passed: false,
+            reason: `GitHub Checks failed (${failed.length}/${runs.length}): ${failed.map((f) => `${f.name}=${f.conclusion}`).join(", ")}`,
+            details: failed.map((f) => `- ${f.name}: ${f.conclusion} ${f.html_url ?? ""}`).join("\n"),
+            metrics: { totalChecks: runs.length, failedChecks: failed.length },
+          };
+        }
+        return {
+          passed: true,
+          reason: `All ${runs.length} GitHub Check(s) passed on ${ref}`,
+          metrics: { totalChecks: runs.length, failedChecks: 0 },
+        };
+      }
+
+      if (Date.now() >= deadline) {
+        return {
+          passed: false,
+          reason:
+            runs.length === 0
+              ? `Timed out waiting for GitHub Checks to start on ${ref}`
+              : `Timed out waiting for ${pending.length} pending GitHub Check(s) on ${ref}`,
+        };
+      }
+
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+  }
+}

@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 03-verification-loop
+description: Adds a bounded self-healing loop — CI failures feed stderr directly back to the coding agent.
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet
+    context:
+      agents_md: true
+
+gates:
+  syntax:
+    plugin: shell
+    command: node --check src/pricing.js
+  unit-tests:
+    plugin: shell
+    command: node --test
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [syntax, unit-tests]
+    on_fail:
+      goto: code
+      max_retries: 3
+      feedback: true
+  - stage: release
+    target: default

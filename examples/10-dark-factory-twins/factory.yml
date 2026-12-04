@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 10-dark-factory-twins
+description: "Bonus Chapter 10 — StrongDM Dark Factory patterns (Digital Twins, probabilistic llm-judge rubric, async approvals, OTLP traces)."
+
+budgets:
+  max_tokens_per_run: 50000
+  max_issues_per_run: 3
+  max_stage_executions: 25
+
+backlog:
+  plugin: local-jsonl
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+twins:
+  payments:
+    plugin: mock # Swap to `process` (`command: node ./twins/payments.mjs`) or `docker` (`image: ...`) for live twins
+    ready_url: http://twin.payments.local/health
+    env:
+      PAYMENTS_MODE: twin
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet # Swap to `anthropic/claude-sonnet-4-20250514`
+    context:
+      agents_md: true
+
+gates:
+  twin-tests:
+    plugin: shell
+    command: node --test
+  satisfaction:
+    plugin: llm-judge
+    model: mock-opus # Swap to `anthropic/claude-sonnet-4-20250514` or `openai/gpt-4.1` for live rubric scoring
+    min_score: 0.85
+    rubric: Evaluate behavioral completeness, input validation, and adherence to AGENTS.md.
+    criteria:
+      - Routes requests to TWIN_PAYMENTS_URL without hardcoding production endpoints
+      - Rejects non-positive payment amounts with an explicit error code
+      - Leaves zero unfinished TODO/FIXME stubs
+  guardrails:
+    plugin: policy
+    max_diff_lines: 100
+    protected_paths: [factory.yml]
+  approval:
+    plugin: human
+    mode: required # Pause in `in_review`, then run `ffimpl approve ISS-1` (or flip to `mode: auto` for L5!)
+
+target:
+  plugin: local-release
+  path: ./releases
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [twin-tests, satisfaction, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 3
+      feedback: true
+  - stage: approve
+    gate: approval
+  - stage: release
+    target: default

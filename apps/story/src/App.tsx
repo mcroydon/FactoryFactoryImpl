@@ -1,0 +1,762 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  buildOtlpTracePayload,
+  createVirtualPluginRegistry,
+  exportGraphToDot,
+  exportGraphToMermaid,
+  FactoryCloudEvent,
+  FactoryEngine,
+  FactoryRunReport,
+  MemoryStateStore,
+  parseFactoryYaml,
+  VirtualFactoryWorld,
+} from "@ffimpl/core";
+import { CHAPTERS } from "./chapters";
+import { ConfigDiffPane } from "./ConfigDiffPane";
+import { DevOpsBridgeView } from "./DevOpsBridgeView";
+import { FoundationsView } from "./FoundationsView";
+import { TopologyGraph } from "./TopologyGraph";
+
+type InspectorTab = "events" | "backlog" | "workspace" | "export";
+type StoryView =
+  | { kind: "foundations" }
+  | { kind: "chapter"; index: number }
+  | { kind: "bridge" };
+
+function eventToActiveNode(ev: FactoryCloudEvent | undefined): {
+  nodeId?: string;
+  edgeKind?: "flow" | "retry" | "feedback";
+} {
+  if (!ev) return {};
+  const d = ev.data as Record<string, unknown>;
+  switch (ev.type) {
+    case "factory.issue.claimed":
+    case "factory.issue.opened":
+      return { nodeId: "backlog", edgeKind: ev.type === "factory.issue.opened" ? "feedback" : "flow" };
+    case "factory.sandbox.created":
+    case "factory.sandbox.cleaned":
+      return { nodeId: "sandbox", edgeKind: "flow" };
+    case "factory.sandbox.merged":
+      return { nodeId: "repo", edgeKind: "flow" };
+    case "factory.stage.started":
+    case "factory.stage.completed":
+    case "factory.gate.evaluated":
+    case "factory.deploy.completed":
+    case "factory.probe.evaluated":
+      return { nodeId: d.stage ? `stage:${String(d.stage)}` : undefined, edgeKind: "flow" };
+    case "factory.retry.triggered":
+      return { nodeId: d.toStage ? `stage:${String(d.toStage)}` : undefined, edgeKind: "retry" };
+    default:
+      return {};
+  }
+}
+
+function summarizeEvent(ev: FactoryCloudEvent): { badge: string; tone: string; text: string } {
+  const d = ev.data as Record<string, unknown>;
+  switch (ev.type) {
+    case "factory.plan.created":
+      return {
+        badge: "PLAN",
+        tone: "info",
+        text: `Planned ${String(d.pendingCount)} pending issue(s) across [${((d.stages as string[]) ?? []).join(" → ")}]`,
+      };
+    case "factory.issue.claimed":
+      return { badge: "CLAIM", tone: "info", text: `Claimed ${String(d.issueId)}: ${String(d.title)}` };
+    case "factory.sandbox.created":
+      return {
+        badge: "SANDBOX",
+        tone: "teal",
+        text: `Branch ${String(d.branch)} (isolated=${String(d.isolated)}${d.hasAgentsMd ? ", AGENTS.md loaded" : ""}${d.hasCatalogInfo ? ", catalog-info.yaml loaded" : ""})`,
+      };
+    case "factory.worker.invoked":
+      return {
+        badge: "WORKER",
+        tone: "purple",
+        text: `${String(d.workerId)} (${String(d["gen_ai.request.model"] ?? d.plugin)}) · attempt ${String(d.attempt)}${(d.skillsLoaded as string[] | undefined)?.length ? ` · skills: ${(d.skillsLoaded as string[]).join(", ")}` : ""}`,
+      };
+    case "factory.worker.completed": {
+      const inTok = Number(d["gen_ai.usage.input_tokens"] ?? 0);
+      const outTok = Number(d["gen_ai.usage.output_tokens"] ?? 0);
+      const tokStr = inTok + outTok > 0 ? ` (${inTok + outTok} tok)` : "";
+      return { badge: "PATCH", tone: "purple", text: `${String(d.summary)}${tokStr}` };
+    }
+    case "factory.gate.evaluated": {
+      const ok = Boolean(d.passed);
+      const needsHuman = Boolean(d.needsHuman);
+      const holdout = d.hiddenFromWorkers ? " [HOLDOUT]" : "";
+      return {
+        badge: ok ? "PASS" : needsHuman ? "HUMAN" : "FAIL",
+        tone: ok ? "green" : needsHuman ? "amber" : "red",
+        text: `${String(d.gateId)}${holdout}: ${String(d.reason)}`,
+      };
+    }
+    case "factory.retry.triggered":
+      return {
+        badge: "RETRY",
+        tone: "amber",
+        text: `Self-heal loop: ${String(d.fromStage)} → ${String(d.toStage)} (retry ${String(d.retryNumber)}/${String(d.maxRetries)})`,
+      };
+    case "factory.issue.decomposed":
+      return { badge: "SPLIT", tone: "info", text: String(d.summary) };
+    case "factory.sandbox.merged":
+      return {
+        badge: "MERGE",
+        tone: "green",
+        text: `Merged ${String(d.branch)} → ${String(d.targetBranch)} (${String(d.commitSha)})`,
+      };
+    case "factory.deploy.completed":
+      return {
+        badge: "DEPLOY",
+        tone: "green",
+        text: `Released ${String(d.releaseId)} → ${String(d.environment)} (${String(d.location)})`,
+      };
+    case "factory.probe.evaluated":
+      return {
+        badge: d.healthy ? "HEALTHY" : "ALERT",
+        tone: d.healthy ? "green" : "red",
+        text: `${String(d.probeId)}: ${String(d.summary)}`,
+      };
+    case "factory.issue.opened":
+      return {
+        badge: "NEW ISSUE",
+        tone: "amber",
+        text: `Auto-filed ${String(d.issueId)}: ${String(d.title)}`,
+      };
+    case "factory.issue.completed":
+      return {
+        badge: "DONE",
+        tone: "green",
+        text: `Completed ${String(d.issueId)} in ${String(d.attempts)} attempt(s)${d.reason ? ` — ${String(d.reason)}` : ""}`,
+      };
+    case "factory.issue.blocked":
+      return {
+        badge: "HALTED",
+        tone: "amber",
+        text: `${String(d.issueId)} → ${String(d.finalStatus)}: ${String(d.reason)}`,
+      };
+    case "factory.twin.started":
+      return {
+        badge: "TWIN UP",
+        tone: "teal",
+        text: `Started Digital Twin "${String(d.twinName)}" (${String(d.plugin)})${d.url ? ` @ ${String(d.url)}` : ""}`,
+      };
+    case "factory.twin.stopped":
+      return {
+        badge: "TWIN STOP",
+        tone: "muted",
+        text: `Tore down Digital Twin "${String(d.twinName)}"`,
+      };
+    case "factory.lease.skipped":
+      return {
+        badge: "LEASE",
+        tone: "muted",
+        text: `Skipped ${String(d.issueId)}: ${String(d.reason)}`,
+      };
+    case "factory.run.completed":
+      return {
+        badge: "CONVERGED",
+        tone: "green",
+        text: `Run finished: ${String(d.succeeded)}/${String(d.processed)} done · ${String(d.totalTokensUsed)} tokens`,
+      };
+    default:
+      return { badge: ev.type.replace("factory.", "").toUpperCase(), tone: "muted", text: JSON.stringify(d) };
+  }
+}
+
+export function App() {
+  const [view, setView] = useState<StoryView>({ kind: "foundations" });
+  const chapterIdx = view.kind === "chapter" ? view.index : 0;
+  const chapter = CHAPTERS[chapterIdx];
+  const prevChapter = chapterIdx > 0 ? CHAPTERS[chapterIdx - 1] : undefined;
+  const coreChapters = CHAPTERS.filter((c) => !c.bonus);
+  const bonusChapters = CHAPTERS.filter((c) => c.bonus);
+
+  const [yaml, setYaml] = useState(chapter.yaml);
+  const [activeTab, setActiveTab] = useState<InspectorTab>("events");
+  const [worldSnapshot, setWorldSnapshot] = useState<VirtualFactoryWorld | null>(null);
+  const [report, setReport] = useState<FactoryRunReport | null>(null);
+  const [importedEvents, setImportedEvents] = useState<FactoryCloudEvent[] | null>(null);
+  const [visibleCount, setVisibleCount] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [selectedEventIdx, setSelectedEventIdx] = useState<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const stateStoreRef = useRef<MemoryStateStore>(new MemoryStateStore());
+  const worldRef = useRef<VirtualFactoryWorld | null>(null);
+
+  const selectChapter = (idx: number) => {
+    setView({ kind: "chapter", index: idx });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  // Sync YAML & reset run whenever active chapter switches
+  useEffect(() => {
+    setYaml(chapter.yaml);
+    setReport(null);
+    setImportedEvents(null);
+    setWorldSnapshot(null);
+    worldRef.current = null;
+    stateStoreRef.current = new MemoryStateStore();
+    setVisibleCount(0);
+    setIsPlaying(false);
+    setSelectedEventIdx(null);
+  }, [chapter]);
+
+  // Live parse & graph build on every edit!
+  const parsed = useMemo(() => {
+    try {
+      return { ok: true as const, ...parseFactoryYaml(yaml) };
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [yaml]);
+
+  const events = importedEvents ?? (report ? [...report.events] : []);
+  const shownEvents = events.slice(0, visibleCount);
+  const currentEvent =
+    selectedEventIdx !== null ? shownEvents[selectedEventIdx] : shownEvents[shownEvents.length - 1];
+  const activeVisual = eventToActiveNode(currentEvent);
+
+  // Playback timer
+  useEffect(() => {
+    if (!isPlaying) return;
+    if (visibleCount >= events.length) {
+      setIsPlaying(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setVisibleCount((c) => Math.min(c + 1, events.length));
+      setSelectedEventIdx(null);
+    }, 480);
+    return () => window.clearTimeout(timer);
+  }, [isPlaying, visibleCount, events.length]);
+
+  const runLiveEngine = async (autoPlay: boolean) => {
+    if (!parsed.ok) return;
+    setImportedEvents(null);
+    const world = new VirtualFactoryWorld(chapter.seed);
+    const stateStore = new MemoryStateStore();
+    worldRef.current = world;
+    stateStoreRef.current = stateStore;
+    const registry = createVirtualPluginRegistry(world);
+    const engine = new FactoryEngine(parsed.config, registry);
+    const runReport = await engine.run({ stateStore });
+    setWorldSnapshot(world);
+    setReport(runReport);
+    setSelectedEventIdx(null);
+    if (autoPlay) {
+      setVisibleCount(1);
+      setIsPlaying(true);
+    } else {
+      setVisibleCount(runReport.events.length);
+      setIsPlaying(false);
+    }
+  };
+
+  const approveAndResume = async (issueId: string) => {
+    if (!parsed.ok || !worldRef.current) return;
+    const stateStore = stateStoreRef.current;
+    await stateStore.recordApproval(parsed.config.name, {
+      issueId,
+      gateId: "*",
+      approvedBy: "browser-operator",
+      approvedAt: new Date().toISOString(),
+    });
+    const registry = createVirtualPluginRegistry(worldRef.current);
+    const engine = new FactoryEngine(parsed.config, registry);
+    const resumed = await engine.run({ stateStore });
+    const prevEvents = report ? [...report.events] : [];
+    const combined: FactoryRunReport = {
+      ...resumed,
+      events: [...prevEvents, ...resumed.events],
+      totalTokensUsed: (report?.totalTokensUsed ?? 0) + resumed.totalTokensUsed,
+      totalCostUsd: Number(((report?.totalCostUsd ?? 0) + resumed.totalCostUsd).toFixed(6)),
+    };
+    setWorldSnapshot(worldRef.current);
+    setReport(combined);
+    setSelectedEventIdx(null);
+    setVisibleCount(prevEvents.length + 1);
+    setIsPlaying(true);
+  };
+
+  const pausedIssues = useMemo(
+    () => (worldSnapshot?.issues ?? []).filter((i) => i.status === "in_review"),
+    [worldSnapshot, report]
+  );
+
+  const handleImportJsonl = async (file: File) => {
+    const text = await file.text();
+    const parsedEvents = text
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as FactoryCloudEvent);
+    if (view.kind !== "chapter") {
+      setView({ kind: "chapter", index: 0 });
+    }
+    setImportedEvents(parsedEvents);
+    setReport(null);
+    setVisibleCount(1);
+    setIsPlaying(true);
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">⚙</span>
+          <div>
+            <h1>FactoryFactoryImpl</h1>
+            <p>A growing software factory from first principles — real engine live in-browser</p>
+          </div>
+        </div>
+
+        <nav className="chapter-nav" aria-label="Story Chapters">
+          <button
+            type="button"
+            className={`chapter-tab ${view.kind === "foundations" ? "active" : ""}`}
+            onClick={() => {
+              setView({ kind: "foundations" });
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            <span className="ch-num">00</span>
+            <span className="ch-name">Foundations</span>
+          </button>
+
+          {coreChapters.map((ch) => {
+            const idx = CHAPTERS.indexOf(ch);
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                className={`chapter-tab ${view.kind === "chapter" && idx === chapterIdx ? "active" : ""}`}
+                onClick={() => selectChapter(idx)}
+              >
+                <span className="ch-num">{ch.number}</span>
+                <span className="ch-name">{ch.shortTitle}</span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            className={`chapter-tab ${view.kind === "bridge" ? "active" : ""}`}
+            onClick={() => {
+              setView({ kind: "bridge" });
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            <span className="ch-num">07</span>
+            <span className="ch-name">DevOps Bridge</span>
+          </button>
+
+          {bonusChapters.length > 0 && <span className="nav-divider" aria-hidden="true" />}
+
+          {bonusChapters.map((ch) => {
+            const idx = CHAPTERS.indexOf(ch);
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                className={`chapter-tab bonus-tab ${view.kind === "chapter" && idx === chapterIdx ? "active" : ""}`}
+                onClick={() => selectChapter(idx)}
+              >
+                <span className="ch-num">{ch.number}</span>
+                <span className="ch-name">{ch.shortTitle}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="topbar-right">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".jsonl,.json"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleImportJsonl(f);
+            }}
+          />
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={() => fileInputRef.current?.click()}
+            title="Replay a real .factory/events.jsonl file produced by the CLI"
+          >
+            ↑ Import CLI Trace
+          </button>
+        </div>
+      </header>
+
+      {view.kind === "foundations" && <FoundationsView onSelectChapter={selectChapter} />}
+
+      {view.kind === "bridge" && (
+        <DevOpsBridgeView
+          onSelectChapter={selectChapter}
+          onGoToFoundations={() => {
+            setView({ kind: "foundations" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
+      )}
+
+      {view.kind === "chapter" && (
+        <>
+          <main className="split-grid">
+            <ConfigDiffPane
+              chapter={chapter}
+              prevChapter={prevChapter}
+              yaml={yaml}
+              onChangeYaml={(next) => {
+                setYaml(next);
+                setReport(null);
+                setVisibleCount(0);
+                setIsPlaying(false);
+              }}
+              onResetYaml={() => setYaml(chapter.yaml)}
+              parseError={parsed.ok ? undefined : parsed.error}
+              warnings={parsed.ok ? parsed.graph.warnings : []}
+            />
+
+            <section className="pane right-pane">
+              <div className="control-bar">
+                <div className="control-group">
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={!parsed.ok}
+                    onClick={() => void runLiveEngine(true)}
+                  >
+                    ▶ Run & Animate
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-btn"
+                    disabled={!parsed.ok}
+                    onClick={() => void runLiveEngine(false)}
+                  >
+                    ⚡ Run Instant
+                  </button>
+                  {events.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        onClick={() => setIsPlaying((p) => !p)}
+                      >
+                        {isPlaying ? "⏸ Pause" : "▶ Resume"}
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        disabled={visibleCount <= 1}
+                        onClick={() => {
+                          setIsPlaying(false);
+                          setVisibleCount((c) => Math.max(1, c - 1));
+                        }}
+                      >
+                        ← Step
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-btn"
+                        disabled={visibleCount >= events.length}
+                        onClick={() => {
+                          setIsPlaying(false);
+                          setVisibleCount((c) => Math.min(events.length, c + 1));
+                        }}
+                      >
+                        Step →
+                      </button>
+                    </>
+                  )}
+                </div>
+                <div className="step-counter">
+                  {events.length > 0
+                    ? `Event ${visibleCount} / ${events.length}${importedEvents ? " (CLI trace)" : ""}`
+                    : "Ready to plan & run"}
+                </div>
+              </div>
+
+              {parsed.ok && (
+                <TopologyGraph
+                  graph={parsed.graph}
+                  activeNodeId={activeVisual.nodeId}
+                  activeEdgeKind={activeVisual.edgeKind}
+                />
+              )}
+
+              <div className="kpi-strip">
+                <div className="kpi">
+                  <span className="kpi-label">Issues</span>
+                  <span className="kpi-val">
+                    {report
+                      ? `${report.outcomes.filter((o) => o.finalStatus === "done").length}/${report.outcomes.length} done`
+                      : `${chapter.seed.issues.length} todo`}
+                  </span>
+                </div>
+                <div className="kpi">
+                  <span className="kpi-label">Self-Heal Retries</span>
+                  <span className="kpi-val">
+                    {shownEvents.filter((e) => e.type === "factory.retry.triggered").length}
+                  </span>
+                </div>
+                <div className="kpi">
+                  <span className="kpi-label">Releases Cut</span>
+                  <span className="kpi-val">
+                    {shownEvents.filter((e) => e.type === "factory.deploy.completed").length}
+                  </span>
+                </div>
+                <div className="kpi">
+                  <span className="kpi-label">Tokens & Est. Cost</span>
+                  <span className="kpi-val">
+                    {shownEvents
+                      .reduce(
+                        (sum, e) =>
+                          sum +
+                          Number(e.data["gen_ai.usage.input_tokens"] ?? 0) +
+                          Number(e.data["gen_ai.usage.output_tokens"] ?? 0),
+                        0
+                      )
+                      .toLocaleString()}{" "}
+                    <small style={{ color: "#94a3b8", fontWeight: 500 }}>
+                      ($
+                      {shownEvents
+                        .reduce((sum, e) => sum + Number(e.data["gen_ai.usage.cost_usd"] ?? 0), 0)
+                        .toFixed(4)}
+                      )
+                    </small>
+                  </span>
+                </div>
+              </div>
+
+              {pausedIssues.length > 0 && visibleCount >= events.length && (
+                <div className="approve-banner">
+                  <div>
+                    <strong>⏸ Paused at Level 4 Human Gate</strong> —{" "}
+                    {pausedIssues.map((i) => i.id).join(", ")} is in <code>in_review</code> awaiting async
+                    sign-off.
+                  </div>
+                  <div className="approve-actions">
+                    {pausedIssues.map((iss) => (
+                      <button
+                        key={iss.id}
+                        type="button"
+                        className="approve-btn"
+                        onClick={() => void approveAndResume(iss.id)}
+                      >
+                        ✓ Approve & Resume ({iss.id})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="inspector-tabs">
+                {(
+                  [
+                    ["events", `CloudEvents (${shownEvents.length})`],
+                    ["backlog", `Backlog & Releases`],
+                    ["workspace", `Workspace & Code`],
+                    ["export", `DOT / Mermaid / OTLP`],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`tab-btn ${activeTab === id ? "active" : ""}`}
+                    onClick={() => setActiveTab(id)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="inspector-body">
+                {activeTab === "events" && (
+                  <div className="events-panel">
+                    {shownEvents.length === 0 ? (
+                      <div className="empty-state">
+                        Click <strong>▶ Run & Animate</strong> to execute this exact <code>factory.yml</code> through{" "}
+                        <code>@ffimpl/core</code> and watch every CloudEvent unfold live.
+                      </div>
+                    ) : (
+                      <div className="event-list">
+                        {shownEvents.map((ev, idx) => {
+                          const s = summarizeEvent(ev);
+                          const isSelected =
+                            selectedEventIdx === idx || (selectedEventIdx === null && idx === shownEvents.length - 1);
+                          return (
+                            <button
+                              key={ev.id}
+                              type="button"
+                              className={`event-row ${isSelected ? "selected" : ""}`}
+                              onClick={() => setSelectedEventIdx(idx)}
+                            >
+                              <span className="ev-id">{ev.id}</span>
+                              <span className={`ev-badge tone-${s.tone}`}>{s.badge}</span>
+                              {ev.subject && <span className="ev-subj">{ev.subject}</span>}
+                              <span className="ev-text">{s.text}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {currentEvent && (
+                      <details className="raw-event">
+                        <summary>Inspect raw CloudEvent 1.0 JSON ({currentEvent.type})</summary>
+                        <pre>{JSON.stringify(currentEvent, null, 2)}</pre>
+                      </details>
+                    )}
+                  </div>
+                )}
+
+                {activeTab === "backlog" && (
+                  <div className="state-grid">
+                    <div>
+                      <h3>Backlog Ledger</h3>
+                      {(worldSnapshot?.issues ?? chapter.seed.issues).map((iss) => (
+                        <div key={iss.id} className="item-card">
+                          <div className="item-top">
+                            <strong>{iss.id}</strong>
+                            <span className={`status-pill status-${iss.status}`}>{iss.status}</span>
+                          </div>
+                          <div className="item-title">{iss.title}</div>
+                          {iss.labels && iss.labels.length > 0 && (
+                            <div className="label-row">
+                              {iss.labels.map((l) => (
+                                <span key={l} className="mini-tag">
+                                  {l}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <div>
+                      <h3>Releases & Commits</h3>
+                      {(worldSnapshot?.releases ?? []).length === 0 ? (
+                        <div className="empty-state small">No releases cut yet. Run the factory to deploy.</div>
+                      ) : (
+                        worldSnapshot!.releases.map((rel) => (
+                          <div key={rel.releaseId} className="item-card">
+                            <div className="item-top">
+                              <strong>🚀 {rel.releaseId}</strong>
+                              <span className="mini-tag">{rel.environment}</span>
+                            </div>
+                            <div className="item-title">{rel.summary}</div>
+                            <div className="item-meta">
+                              commit <code>{rel.commitSha}</code> · branch <code>{rel.branch}</code>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {activeTab === "workspace" && (
+                  <div className="files-panel">
+                    {Object.entries(worldSnapshot?.files ?? chapter.seed.files).map(([filePath, content]) => (
+                      <div key={filePath} className="file-card">
+                        <div className="file-head">{filePath}</div>
+                        <pre>{content}</pre>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {activeTab === "export" && parsed.ok && (
+                  <div className="export-stack">
+                    <div className="export-grid">
+                      <div className="file-card">
+                        <div className="file-head">Graphviz DOT (StrongDM Attractor style)</div>
+                        <pre>{exportGraphToDot(parsed.graph)}</pre>
+                      </div>
+                      <div className="file-card">
+                        <div className="file-head">Mermaid Flowchart</div>
+                        <pre>{exportGraphToMermaid(parsed.graph)}</pre>
+                      </div>
+                    </div>
+                    <div className="file-card">
+                      <div className="file-head">
+                        OpenTelemetry OTLP/JSON Trace ({shownEvents.length} span{shownEvents.length === 1 ? "" : "s"})
+                      </div>
+                      <pre>
+                        {shownEvents.length > 0
+                          ? JSON.stringify(buildOtlpTracePayload(shownEvents, parsed.config.name), null, 2)
+                          : "// Run the factory above to generate live OpenTelemetry resourceSpans with gen_ai.* attributes."}
+                      </pre>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+          </main>
+
+          <footer className="chapter-pager">
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => {
+                if (chapterIdx === 0) {
+                  setView({ kind: "foundations" });
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                } else if (chapterIdx === coreChapters.length) {
+                  setView({ kind: "bridge" });
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                } else {
+                  selectChapter(chapterIdx - 1);
+                }
+              }}
+            >
+              {chapterIdx === 0
+                ? "← 00 · Foundations"
+                : chapterIdx === coreChapters.length
+                  ? "← 07 · DevOps Bridge"
+                  : `← ${CHAPTERS[chapterIdx - 1].number} · ${CHAPTERS[chapterIdx - 1].shortTitle}`}
+            </button>
+            <span className="pager-label">
+              {chapter.bonus ? `Bonus Chapter ${chapter.number}` : `Chapter ${chapter.number}`} · {chapter.shortTitle}
+            </span>
+            {chapterIdx === coreChapters.length - 1 ? (
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => {
+                  setView({ kind: "bridge" });
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+              >
+                07 · DevOps Bridge Summary →
+              </button>
+            ) : chapterIdx < CHAPTERS.length - 1 ? (
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => selectChapter(chapterIdx + 1)}
+              >
+                Next: {CHAPTERS[chapterIdx + 1].number} · {CHAPTERS[chapterIdx + 1].shortTitle} →
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="secondary-btn"
+                onClick={() => {
+                  setView({ kind: "foundations" });
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+              >
+                Back to 00 · Foundations
+              </button>
+            )}
+          </footer>
+        </>
+      )}
+    </div>
+  );
+}

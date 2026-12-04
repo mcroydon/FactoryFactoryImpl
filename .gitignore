@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.tsbuildinfo
+
+# Runtime factory state, worktrees, CloudEvents, OTLP traces, and local releases
+.factory/
+examples/*/releases/
+examples/*/repo/.git/
+
+# Secrets & local environment overrides
+.env
+.env.*
+!.env.example
+
+# Testing & coverage
+coverage/
+
+# Deployment / editor / OS artifacts
+.wrangler/
+.vite/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

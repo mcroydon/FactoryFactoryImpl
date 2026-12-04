@@ -1,0 +1,78 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 06-closed-loop-factory
+description: Full closed-loop neo-factory — post-deploy health probes detect regressions and auto-file new backlog issues.
+
+concurrency: 2
+
+budgets:
+  max_tokens_per_run: 50000
+  max_issues_per_run: 5
+  max_stage_executions: 30
+
+backlog:
+  plugin: local-jsonl # Swap to `github-issues` + `repo: owner/name` with zero pipeline changes!
+  path: ./backlog.jsonl
+
+repo:
+  plugin: local-git
+  path: ./repo
+
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet # Swap to `anthropic/claude-sonnet-4`, `openai/gpt-4.1`, or `gemini/gemini-2.5-pro`
+    context:
+      agents_md: true
+  reviewer:
+    plugin: reviewer-agent
+    model: mock-opus
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: node --test
+  ai-review:
+    plugin: reviewer-agent
+    worker: reviewer
+  guardrails:
+    plugin: policy
+    max_diff_lines: 120
+    protected_paths: [factory.yml]
+  approval:
+    plugin: human
+    mode: auto # Level 5 Dark Factory — protected by tests, AI review, policy, and post-deploy probe
+
+target:
+  plugin: local-release
+  path: ./releases
+  environment: production
+
+probes:
+  health:
+    plugin: local-health # Swap to `http-health` + `url: https://...` for real services
+    target: default
+    on_failure:
+      action: open-issue
+      labels: [regression, auto-filed]
+      priority: high
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [unit-tests, ai-review, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 3
+      feedback: true
+  - stage: approve
+    gate: approval
+  - stage: release
+    target: default
+  - stage: observe
+    probe: health

@@ -1,0 +1,18 @@
+{
+  "name": "@ffimpl/cli",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "ffimpl": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@ffimpl/core": "0.1.0",
+    "@ffimpl/plugins": "0.1.0"
+  }
+}

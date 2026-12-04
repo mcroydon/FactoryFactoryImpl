@@ -1,0 +1,1 @@
+{"id":"ISS-1","title":"Add friendly greeting helper","description":"Export greet(name) returning 'Hello, <name>!'","status":"todo","labels":["feature"]}

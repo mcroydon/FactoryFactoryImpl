@@ -1,0 +1,161 @@
+import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { McpServerConfig } from "@ffimpl/core";
+
+export interface McpToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+/**
+ * Lightweight, zero-dependency Model Context Protocol (MCP) Stdio Client.
+ *
+ * Speaks JSON-RPC 2.0 over newline-delimited stdio:
+ *   1. `initialize` + `notifications/initialized`
+ *   2. `tools/list` (dynamic tool discovery)
+ *   3. `tools/call` (executing external tools inside the coding agent loop)
+ */
+export class McpStdioClient {
+  private child?: ChildProcessWithoutNullStreams;
+  private buffer = "";
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+
+  constructor(
+    public readonly serverName: string,
+    private readonly config: McpServerConfig,
+    private readonly cwd: string
+  ) {}
+
+  async connect(timeoutMs = 15_000): Promise<void> {
+    this.child = spawn(this.config.command, this.config.args ?? [], {
+      cwd: this.cwd,
+      env: { ...process.env, ...(this.config.env ?? {}) },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.child.stdout.on("data", (chunk: Buffer) => {
+      this.buffer += chunk.toString("utf8");
+      let newlineIdx: number;
+      while ((newlineIdx = this.buffer.indexOf("\n")) >= 0) {
+        const line = this.buffer.slice(0, newlineIdx).trim();
+        this.buffer = this.buffer.slice(newlineIdx + 1);
+        if (!line) continue;
+        this.handleLine(line);
+      }
+    });
+
+    this.child.on("error", (err) => {
+      this.rejectAll(new Error(`MCP server "${this.serverName}" spawn error: ${err.message}`));
+    });
+
+    this.child.on("close", (code) => {
+      if (this.pending.size > 0) {
+        this.rejectAll(new Error(`MCP server "${this.serverName}" exited unexpectedly (code ${code ?? "null"})`));
+      }
+    });
+
+    await this.request(
+      "initialize",
+      {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "ffimpl", version: "0.1.0" },
+      },
+      timeoutMs
+    );
+
+    this.notify("notifications/initialized", {});
+  }
+
+  async listTools(): Promise<McpToolDefinition[]> {
+    const result = (await this.request("tools/list", {})) as { tools?: McpToolDefinition[] };
+    return result.tools ?? [];
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const result = (await this.request("tools/call", { name, arguments: args })) as {
+      content?: Array<{ type?: string; text?: string }>;
+      isError?: boolean;
+    };
+
+    const text = (result.content ?? [])
+      .map((c) => (typeof c.text === "string" ? c.text : JSON.stringify(c)))
+      .join("\n");
+
+    if (result.isError) {
+      throw new Error(`MCP tool "${this.serverName}/${name}" returned error: ${text}`);
+    }
+    return text || JSON.stringify(result);
+  }
+
+  async close(): Promise<void> {
+    this.rejectAll(new Error(`MCP server "${this.serverName}" closed`));
+    if (this.child) {
+      try {
+        this.child.stdin.end();
+        this.child.kill("SIGTERM");
+      } catch {
+        // already exited
+      }
+      this.child = undefined;
+    }
+  }
+
+  private handleLine(line: string): void {
+    let msg: { id?: number; result?: unknown; error?: { code?: number; message?: string } };
+    try {
+      msg = JSON.parse(line) as typeof msg;
+    } catch {
+      return;
+    }
+    if (typeof msg.id !== "number") return;
+    const req = this.pending.get(msg.id);
+    if (!req) return;
+    this.pending.delete(msg.id);
+    clearTimeout(req.timer);
+
+    if (msg.error) {
+      req.reject(new Error(`MCP error (${msg.error.code ?? -1}): ${msg.error.message ?? "unknown"}`));
+    } else {
+      req.resolve(msg.result);
+    }
+  }
+
+  private request(method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> {
+    if (!this.child) {
+      return Promise.reject(new Error(`MCP server "${this.serverName}" is not connected`));
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`MCP request "${method}" to "${this.serverName}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+      const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
+      this.child!.stdin.write(payload + "\n");
+    });
+  }
+
+  private notify(method: string, params: Record<string, unknown>): void {
+    if (!this.child) return;
+    const payload = JSON.stringify({ jsonrpc: "2.0", method, params });
+    this.child.stdin.write(payload + "\n");
+  }
+
+  private rejectAll(err: Error): void {
+    for (const [id, req] of this.pending.entries()) {
+      clearTimeout(req.timer);
+      req.reject(err);
+      this.pending.delete(id);
+    }
+  }
+}

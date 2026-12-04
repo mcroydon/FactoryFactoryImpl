@@ -1,0 +1,78 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+apiVersion: ffimpl/v1alpha1
+name: 09-linear-docker-mcp
+description: Bonus Chapter 09 — Linear backlog control plane, network-isolated Docker sandbox, and multi-turn LLM tool loop with a real stdio MCP server.
+
+concurrency: 2
+
+budgets:
+  max_tokens_per_run: 100000
+  max_issues_per_run: 3
+  max_stage_executions: 30
+
+backlog:
+  plugin: linear
+  team: ENG
+  labels: [factory-ready]
+
+repo:
+  plugin: github
+  repo: YOUR_ORG/YOUR_REPO
+  default_branch: main
+  push_branch: true
+
+sandbox:
+  plugin: docker
+  image: node:22-alpine
+  network: none      # Untrusted code & tests run with zero outbound network access
+  workdir: /workspace
+  cleanup: true
+
+mcp_servers:
+  conventions:
+    command: node
+    args: [./mcp/conventions-server.mjs]
+
+workers:
+  coder:
+    plugin: coding-agent
+    model: anthropic/claude-sonnet-4-20250514
+    agent_loop: tool-loop
+    max_turns: 10
+    mcp_servers: [conventions]
+    context:
+      agents_md: true
+      catalog_info: true
+  reviewer:
+    plugin: reviewer-agent
+    model: openai/gpt-4.1
+
+gates:
+  unit-tests:
+    plugin: shell
+    command: npm test
+  ai-review:
+    plugin: reviewer-agent
+    worker: reviewer
+  guardrails:
+    plugin: policy
+    max_diff_lines: 300
+    protected_paths: [.github/**, factory.yml]
+
+target:
+  plugin: github-pr
+  repo: YOUR_ORG/YOUR_REPO
+  base: main
+  draft: true
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [unit-tests, ai-review, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 3
+      feedback: true
+  - stage: open-pr
+    target: default

@@ -1,0 +1,1 @@
+{"id":"ISS-1","title":"Add formatCurrency helper","description":"Format cents into USD strings like '$12.50'","status":"todo","labels":["feature"],"spec":{"targetFile":"src/currency.js","fixedCode":"export function formatCurrency(cents) {\n  return `$${(cents / 100).toFixed(2)}`;\n}\n"}}

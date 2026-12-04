@@ -1,0 +1,231 @@
+interface DevOpsBridgeViewProps {
+  onSelectChapter: (chapterIndex: number) => void;
+  onGoToFoundations: () => void;
+}
+
+interface BridgeRow {
+  classic: string;
+  before: string;
+  after: string;
+  evidence: string;
+  chapterIdx: number;
+  chapterLabel: string;
+}
+
+const BRIDGE_ROWS: BridgeRow[] = [
+  {
+    classic: "Issue tracker",
+    before: "Sprint boards and human status updates (Jira, Linear, GitHub Issues).",
+    after: "Durable work ledger and dispatch queue that survives context resets.",
+    evidence:
+      "backlog.jsonl tracked state transitions, spawned parallel sub-beads from EPIC-1, and accepted auto-filed regressions.",
+    chapterIdx: 4,
+    chapterLabel: "Ch 05–06",
+  },
+  {
+    classic: "Git & branching",
+    before: "Manual feature branches and line-by-line PR reviews.",
+    after: "Ephemeral git worktree sandboxes, a serialized merge queue, and repo context via AGENTS.md.",
+    evidence:
+      "Workers coded on isolated branches off main without conflicts while automatically loading AGENTS.md.",
+    chapterIdx: 1,
+    chapterLabel: "Ch 02",
+  },
+  {
+    classic: "CI pipeline",
+    before: "Red/green gate that runs after a human pushes a commit.",
+    after: "Inner verification sensor that feeds stderr back into a bounded retry loop.",
+    evidence:
+      "calculateDiscount failed node --test on Attempt 1, routed error output back to coder, and passed on Attempt 2.",
+    chapterIdx: 2,
+    chapterLabel: "Ch 03",
+  },
+  {
+    classic: "IaC & GitOps",
+    before: "Declarative infrastructure reconciled via plan/apply (Terraform, Argo CD).",
+    after: "Declarative factory topology (factory.yml or factory.ts) reconciled against open work.",
+    evidence:
+      "Every chapter validated into one Canonical JSON IR with plan/run and swappable provider plugins.",
+    chapterIdx: 0,
+    chapterLabel: "Ch 01–06",
+  },
+  {
+    classic: "DevSecOps / policy",
+    before: "Static compliance gates and OPA rules at deploy time.",
+    after: "Mechanical guardrails (diff caps, protected paths, token budgets), hidden holdouts, and human gates.",
+    evidence:
+      "Hidden holdouts caught a shortcut in normalizeSlug; approval.mode toggled cleanly between Level 4 and Level 5.",
+    chapterIdx: 3,
+    chapterLabel: "Ch 04",
+  },
+  {
+    classic: "Developer portal",
+    before: "Human web UI for service ownership and scaffolding (Backstage).",
+    after: "Machine-readable catalog-info.yaml, SKILL.md packs, and MCP tool bindings.",
+    evidence:
+      "planner, coder, and reviewer loaded SKILL.md instructions and service catalog metadata directly.",
+    chapterIdx: 4,
+    chapterLabel: "Ch 05",
+  },
+  {
+    classic: "Observability",
+    before: "Dashboards and pager alerts for human incident triage.",
+    after: "Post-deploy health probes that emit CloudEvents and open backlog issues automatically.",
+    evidence:
+      "A 420ms cold-cache SLO breach on v0.1.1 auto-filed a regression ticket, warmed the cache, and cut v0.1.2.",
+    chapterIdx: 5,
+    chapterLabel: "Ch 06",
+  },
+];
+
+const PROGRESSION = [
+  { ch: "01", idx: 0, level: "L0", discipline: "Classic DevOps", name: "Workshop", added: "backlog, repo, shell worker, unit-tests gate, local-release" },
+  { ch: "02", idx: 1, level: "L2", discipline: "Harness engineering", name: "Apprentice", added: "sandbox (git-worktree), coding-agent, AGENTS.md context" },
+  { ch: "03", idx: 2, level: "L3", discipline: "Loop engineering", name: "Self-Heal", added: "syntax gate + bounded on_fail retry loop with stderr feedback" },
+  { ch: "04", idx: 3, level: "L4↔L5", discipline: "Harness + policy", name: "Holdouts", added: "hidden holdout-suite, policy guardrails, human gate (required/auto)" },
+  { ch: "05", idx: 4, level: "L4.5", discipline: "Graph engineering", name: "Assembly Line", added: "concurrency: 2, fan-out team, SKILL.md, MCP tools, catalog-info.yaml" },
+  { ch: "06", idx: 5, level: "L5", discipline: "Outer loop + graph", name: "Closed Loop", added: "run budgets, swappable plugins, post-deploy probe → backlog edge" },
+];
+
+export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsBridgeViewProps) {
+  return (
+    <article className="doc-page">
+      <div className="doc-shell">
+        <header className="doc-header">
+          <div className="doc-meta">07 / DEVOPS BRIDGE</div>
+          <h2>From Classic DevOps to Neo-Factories</h2>
+          <p className="doc-intro">
+            Across Chapters 01–06, the factory grew from a 22-line deterministic pipeline into a
+            closed-loop multi-agent system. Every classic DevOps tool stayed in place—its role shifted
+            from a human UI to a machine-readable control surface for workers and verifiers.
+          </p>
+        </header>
+
+        <section className="doc-section">
+          <h3>1. Primitive-by-primitive summary</h3>
+          <p className="doc-sub">
+            How each familiar DevOps component mapped to what ran in the chapters above.
+          </p>
+
+          <div className="doc-table-wrap">
+            <table className="doc-table">
+              <thead>
+                <tr>
+                  <th>Classic DevOps</th>
+                  <th>Human-speed role</th>
+                  <th>Neo-factory role</th>
+                  <th>Demonstrated in</th>
+                </tr>
+              </thead>
+              <tbody>
+                {BRIDGE_ROWS.map((row) => (
+                  <tr key={row.classic}>
+                    <td className="col-name">
+                      <div className="sys-title">{row.classic}</div>
+                    </td>
+                    <td>{row.before}</td>
+                    <td>{row.after}</td>
+                    <td className="col-strong">
+                      <div>{row.evidence}</div>
+                      <button
+                        type="button"
+                        className="doc-inline-link block-link"
+                        onClick={() => onSelectChapter(row.chapterIdx)}
+                      >
+                        Revisit {row.chapterLabel} →
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="doc-section">
+          <h3>2. How autonomy was earned: harness, loop, and graph engineering</h3>
+          <p className="doc-sub">
+            Each move up the autonomy scale came from engineering the surrounding harness, concentric
+            feedback loops (tool loop, retry loop, outer reconciliation loop), and explicit pipeline
+            graph—never from a longer prompt.
+          </p>
+
+          <div className="doc-table-wrap">
+            <table className="doc-table compact">
+              <thead>
+                <tr>
+                  <th>Chapter</th>
+                  <th>Level</th>
+                  <th>Discipline</th>
+                  <th>Stage</th>
+                  <th>Primitives added to factory.yml</th>
+                </tr>
+              </thead>
+              <tbody>
+                {PROGRESSION.map((row) => (
+                  <tr key={row.ch}>
+                    <td className="col-code">
+                      <button
+                        type="button"
+                        className="doc-inline-link"
+                        onClick={() => onSelectChapter(row.idx)}
+                      >
+                        Ch {row.ch}
+                      </button>
+                    </td>
+                    <td className="col-code">{row.level}</td>
+                    <td className="col-muted">{row.discipline}</td>
+                    <td className="col-nowrap">{row.name}</td>
+                    <td>{row.added}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="doc-section">
+          <h3>3. Running locally and scaling past YAML</h3>
+          <p className="doc-sub">
+            The same <code>@ffimpl/core</code> engine that ran in this page also drives the CLI
+            against real local <code>git worktree</code> sandboxes, shell tests, GitHub Issues, live
+            LLMs, or out-of-process JSON-RPC plugins. When static YAML is no longer enough,{" "}
+            <code>factory.ts</code> compiles into the same IR.
+          </p>
+
+          <pre className="doc-code-block">{`factory.yml  (declarative, diffable)     ──┐
+factory.ts   (CDK-style defineFactory)   ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / CloudEvents) ──▶ Plugins`}</pre>
+
+          <pre className="doc-code-block">{`# Preview plan and resolved providers (no side effects)
+npm run ffimpl -- plan examples/03-verification-loop
+
+# Run locally or start a continuous Symphony-style daemon with crash-safe leases
+npm run ffimpl -- run   examples/03-verification-loop
+npm run ffimpl -- watch examples/10-dark-factory-twins --interval 15
+
+# Approve a paused Level 4 issue asynchronously & inspect USD cost / OTLP traces
+npm run ffimpl -- approve ISS-1 examples/10-dark-factory-twins
+npm run ffimpl -- status  examples/10-dark-factory-twins
+
+# Bonus production chapters (GitHub + LLMs, Linear + Docker + MCP, Digital Twins, External Plugins):
+npm run ffimpl -- doctor examples/08-github-and-llms
+npm run ffimpl -- doctor examples/09-linear-docker-mcp
+npm run ffimpl -- doctor examples/11-external-plugins
+
+# CDK-style TypeScript authoring or Graphviz DOT export:
+npm run ffimpl -- plan  examples/cdk-example
+npm run ffimpl -- graph examples/06-closed-loop --format dot`}</pre>
+        </section>
+
+        <footer className="doc-footer">
+          <button type="button" className="secondary-btn" onClick={onGoToFoundations}>
+            ← Back to 00: Foundations
+          </button>
+          <button type="button" className="doc-primary-btn" onClick={() => onSelectChapter(6)}>
+            Bonus 08: Real GitHub + LLMs →
+          </button>
+        </footer>
+      </div>
+    </article>
+  );
+}
