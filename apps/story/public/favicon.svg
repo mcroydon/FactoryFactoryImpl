@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect x="2" y="2" width="60" height="60" rx="12" fill="#0b1120" stroke="#1e293b" stroke-width="2" />
+  <!-- Pipeline edges -->
+  <path d="M20 22 H40" stroke="#475569" stroke-width="2.5" stroke-linecap="round" />
+  <path d="M44 26 V38" stroke="#475569" stroke-width="2.5" stroke-linecap="round" />
+  <path d="M40 42 H24" stroke="#fbbf24" stroke-width="2.5" stroke-linecap="round" />
+  <path d="M20 38 V27" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" />
+  <!-- Arrowhead closing the loop -->
+  <path d="M16.5 30 L20 25.5 L23.5 30" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Nodes -->
+  <rect x="14" y="16" width="12" height="12" rx="3" fill="#111827" stroke="#38bdf8" stroke-width="2.2" />
+  <rect x="38" y="16" width="12" height="12" rx="3" fill="#111827" stroke="#4ade80" stroke-width="2.2" />
+  <rect x="38" y="36" width="12" height="12" rx="3" fill="#111827" stroke="#fbbf24" stroke-width="2.2" />
+  <rect x="14" y="36" width="12" height="12" rx="3" fill="#111827" stroke="#94a3b8" stroke-width="2.2" />
+</svg>

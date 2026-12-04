@@ -48,6 +48,16 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.brand:hover h1 {
+  color: var(--accent);
 }
 
 .brand-mark {

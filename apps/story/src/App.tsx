@@ -302,13 +302,21 @@ export function App() {
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand">
+        <button
+          type="button"
+          className="brand"
+          onClick={() => {
+            setView({ kind: "foundations" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          title="Back to 00 Foundations"
+        >
           <span className="brand-mark">⚙</span>
           <div>
             <h1>FactoryFactoryImpl</h1>
             <p>A growing software factory from first principles — real engine live in-browser</p>
           </div>
-        </div>
+        </button>
 
         <nav className="chapter-nav" aria-label="Story Chapters">
           <button

@@ -10,4 +10,14 @@ export default defineConfig({
       "@ffimpl/core": path.resolve(__dirname, "../../packages/core/src/index.ts"),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom"],
+          parser: ["yaml", "zod"],
+        },
+      },
+    },
+  },
 });
