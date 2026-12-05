@@ -2,6 +2,8 @@
 
 A **first-principles, tool-agnostic software factory** built to help engineers understand how modern autonomous software factories ("neo-factories") work from the ground up — and how every primitive evolves directly from classic DevOps.
 
+**Live Interactive Story & Playground:** [https://mcroydon.github.io/FactoryFactoryImpl/](https://mcroydon.github.io/FactoryFactoryImpl/) — explore the interactive architecture comparator, edit `factory.yml` live with shareable permalinks, inject chaos faults, and run `@ffimpl/core` directly in your browser with zero setup.
+
 ## Core Idea
 
 ```text
@@ -24,11 +26,13 @@ npm test
 
 ### Run the Interactive Side-by-Side Web Story
 
+Try the hosted version directly at **[mcroydon.github.io/FactoryFactoryImpl](https://mcroydon.github.io/FactoryFactoryImpl/)**, or run it locally:
+
 ```bash
 npm run story:dev
 ```
 
-Open the local URL to step through the full story arc (`00 Foundations` → `01–06` live side-by-side growing `factory.yml` + real engine → `07 DevOps Bridge` summary).
+Open the local URL to step through the full story arc (`00 Foundations` + interactive architecture comparator → `01–06` live editable `factory.yml` playground + chaos toggles → `07 DevOps Bridge` summary → Bonus `08–11`).
 
 ### Run the CLI Against Real Local Chapters
 
@@ -67,7 +71,7 @@ npm run ffimpl -- plan examples/cdk-example
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree`, `backlog.jsonl`, shell & live LLM workers, shell/holdout/policy/human gates, local releases, health probes, GitHub Issues adapter, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `factory` CLI (`plan`, `run`, `tick`, `graph`, `status`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`plan`, `doctor`, `run`, `tick`, `watch`, `approve`, `graph`, `status`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
