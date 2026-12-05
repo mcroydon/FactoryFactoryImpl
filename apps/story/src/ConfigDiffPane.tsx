@@ -1,36 +1,86 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import type { FactoryConfig } from "@ffimpl/core";
 import type { StoryChapter } from "./chapters";
+import {
+  analyzeSafeguards,
+  PLAYGROUND_SNIPPETS,
+  type SafeguardKey,
+} from "./playground";
 
 interface ConfigDiffPaneProps {
   chapter: StoryChapter;
   prevChapter?: StoryChapter;
   yaml: string;
+  parsedConfig?: FactoryConfig;
   onChangeYaml: (next: string) => void;
   onResetYaml: () => void;
+  onCopyShareLink: () => void;
+  shareCopied: boolean;
   parseError?: string;
   warnings: string[];
+  /** Optional external signal to switch into edit mode (e.g. when loading a shared custom spec) */
+  forceEditToken?: number;
 }
 
 export function ConfigDiffPane({
   chapter,
   prevChapter,
   yaml,
+  parsedConfig,
   onChangeYaml,
   onResetYaml,
+  onCopyShareLink,
+  shareCopied,
   parseError,
   warnings,
+  forceEditToken,
 }: ConfigDiffPaneProps) {
   const [mode, setMode] = useState<"diff" | "edit">("diff");
+  const [diffBase, setDiffBase] = useState<"prev" | "default">("prev");
   const isDirty = yaml.trim() !== chapter.yaml.trim();
 
+  useEffect(() => {
+    if (forceEditToken && forceEditToken > 0) {
+      setMode("edit");
+    }
+  }, [forceEditToken]);
+
+  useEffect(() => {
+    setDiffBase("prev");
+  }, [chapter.id]);
+
+  const safeguards = useMemo(
+    () => (parsedConfig ? analyzeSafeguards(parsedConfig) : null),
+    [parsedConfig]
+  );
+
+  const baselineYaml = useMemo(() => {
+    if (isDirty && (diffBase === "default" || !prevChapter)) {
+      return chapter.yaml;
+    }
+    return prevChapter?.yaml ?? "";
+  }, [isDirty, diffBase, prevChapter, chapter.yaml]);
+
   const diffLines = useMemo(() => {
-    const prevSet = new Set((prevChapter?.yaml ?? "").split("\n").map((l) => l.trim()));
+    const hasBaseline = baselineYaml.length > 0;
+    const prevSet = new Set(baselineYaml.split("\n").map((l) => l.trim()));
     return yaml.split("\n").map((line, i) => {
       const trimmed = line.trim();
-      const isAdded = Boolean(prevChapter) && trimmed.length > 0 && !prevSet.has(trimmed);
+      const isAdded = hasBaseline && trimmed.length > 0 && !prevSet.has(trimmed);
       return { num: i + 1, line, isAdded };
     });
-  }, [yaml, prevChapter]);
+  }, [yaml, baselineYaml]);
+
+  const applySnippet = (id: SafeguardKey) => {
+    if (!parsedConfig) return;
+    const snippet = PLAYGROUND_SNIPPETS.find((s) => s.id === id);
+    if (!snippet) return;
+    const next = snippet.apply(yaml, parsedConfig);
+    if (next !== yaml) {
+      onChangeYaml(next);
+      setMode("edit");
+    }
+  };
 
   return (
     <section className="pane left-pane">
@@ -54,7 +104,7 @@ export function ConfigDiffPane({
 
       <div className="editor-bar">
         <div className="editor-title">
-          <span className="dot green" />
+          <span className={`dot ${parseError ? "red" : "green"}`} />
           <code>factory.yml</code>
           <span className="line-count">{yaml.split("\n").length} lines</span>
           {isDirty && <span className="dirty-tag">modified</span>}
@@ -74,13 +124,56 @@ export function ConfigDiffPane({
           >
             Live Edit
           </button>
+          {mode === "diff" && isDirty && prevChapter && (
+            <button
+              type="button"
+              className="seg-btn"
+              onClick={() => setDiffBase((b) => (b === "prev" ? "default" : "prev"))}
+              title="Switch diff baseline between previous chapter and this chapter's default YAML"
+            >
+              {diffBase === "prev" ? `vs Ch ${prevChapter.number}` : "vs Default"}
+            </button>
+          )}
           {isDirty && (
             <button type="button" className="seg-btn" onClick={onResetYaml}>
               Reset
             </button>
           )}
+          <button
+            type="button"
+            className={`seg-btn ${shareCopied ? "copied" : ""}`}
+            onClick={onCopyShareLink}
+            title="Copy a shareable permalink encoding this chapter, custom YAML edits, and chaos toggles"
+          >
+            {shareCopied ? "✓ Copied" : "Share"}
+          </button>
         </div>
       </div>
+
+      {safeguards && (
+        <div className="safeguards-bar" aria-label="Playground safeguard composer">
+          <span className="exp-label">Safeguards:</span>
+          {PLAYGROUND_SNIPPETS.map((snip) => {
+            const active = safeguards[snip.id];
+            return (
+              <button
+                key={snip.id}
+                type="button"
+                className={`safeguard-chip ${active ? "present" : "missing"}`}
+                disabled={active}
+                title={
+                  active
+                    ? `${snip.label.replace(/^\+\s*/, "")} is active in this factory.yml`
+                    : snip.description
+                }
+                onClick={() => applySnippet(snip.id)}
+              >
+                {active ? `✓ ${snip.label.replace(/^\+\s*/, "")}` : snip.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {chapter.experiments.length > 0 && (
         <div className="experiments-bar">
@@ -117,7 +210,11 @@ export function ConfigDiffPane({
 
       <div className="code-surface">
         {mode === "diff" ? (
-          <div className="diff-viewer" onDoubleClick={() => setMode("edit")} title="Double-click to edit live">
+          <div
+            className="diff-viewer"
+            onDoubleClick={() => setMode("edit")}
+            title="Double-click to edit live"
+          >
             {diffLines.map((row) => (
               <div key={row.num} className={`diff-row ${row.isAdded ? "added" : ""}`}>
                 <span className="ln">{row.num}</span>
@@ -131,6 +228,20 @@ export function ConfigDiffPane({
             className="yaml-editor"
             value={yaml}
             onChange={(e) => onChangeYaml(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Tab") {
+                e.preventDefault();
+                const el = e.currentTarget;
+                const start = el.selectionStart;
+                const end = el.selectionEnd;
+                const next = `${yaml.slice(0, start)}  ${yaml.slice(end)}`;
+                onChangeYaml(next);
+                requestAnimationFrame(() => {
+                  el.selectionStart = start + 2;
+                  el.selectionEnd = start + 2;
+                });
+              }
+            }}
             spellCheck={false}
             aria-label="Editable factory.yml configuration"
           />

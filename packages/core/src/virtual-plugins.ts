@@ -41,6 +41,26 @@ export interface VirtualCommit {
   timestamp: string;
 }
 
+export interface VirtualChaosConfig {
+  /** First shell CI gate fails with a transient timeout flake (tests on_fail retry loops). */
+  flakyTest?: boolean;
+  /** Worker emits a brittle shortcut on attempt 1 that passes visible unit tests (tests holdout / judge / reviewer gates). */
+  hallucinatedShortcut?: boolean;
+  /** Worker also edits `.github/workflows/deploy.yml` with +160 lines (tests policy guardrails). */
+  scopeCreep?: boolean;
+  /** Unisolated workspaces (`sandbox` omitted or `none`) fail on dirty-main merge collision (tests sandbox isolation). */
+  workspaceCollision?: boolean;
+  /** First release triggers a production 503/latency spike (tests post-deploy probe + auto-reopen loop). */
+  prodRegression?: boolean;
+}
+
+export interface UncaughtChaosFinding {
+  fault: keyof VirtualChaosConfig;
+  title: string;
+  detail: string;
+  remedy: string;
+}
+
 export interface VirtualWorldSeed {
   issues: Issue[];
   files: Record<string, string>;
@@ -63,6 +83,9 @@ export interface VirtualWorldSeed {
     | "external-plugins";
 }
 
+const CHAOS_SHORTCUT_MARKER = "CHAOS_SHORTCUT_HAPPY_PATH";
+const CHAOS_PROTECTED_PATH = ".github/workflows/deploy.yml";
+
 export class VirtualFactoryWorld {
   public issues: Issue[];
   public files: Record<string, string>;
@@ -71,16 +94,64 @@ export class VirtualFactoryWorld {
   public releases: ReleaseArtifact[] = [];
   public activeWorkspaces = new Map<string, { branch: string; files: Record<string, string> }>();
   public readonly scenario: NonNullable<VirtualWorldSeed["scenario"]>;
+  public readonly chaos: VirtualChaosConfig;
+  public flakedIssues = new Set<string>();
+  public chaosRegressionHealed = false;
+  public chaosProbeChecked = false;
   private issueSeq = 100;
   private commitSeq = 1;
   private releaseSeq = 1;
   private probeTriggeredRegression = false;
 
-  constructor(seed: VirtualWorldSeed) {
+  constructor(seed: VirtualWorldSeed, chaos: VirtualChaosConfig = {}) {
     this.issues = seed.issues.map((i) => ({ ...i, labels: [...(i.labels ?? [])] }));
     this.files = { ...seed.files };
     this.skills = { ...(seed.skills ?? {}) };
     this.scenario = seed.scenario ?? "workshop";
+    this.chaos = { ...chaos };
+  }
+
+  /**
+   * Inspects the merged world state after a run to highlight any injected chaos faults
+   * that slipped past the factory's configured gates/probes into production.
+   */
+  getUncaughtChaosFindings(): UncaughtChaosFinding[] {
+    const findings: UncaughtChaosFinding[] = [];
+    if (this.releases.length === 0) return findings;
+
+    if (this.chaos.hallucinatedShortcut) {
+      const shortcutFile = Object.entries(this.files).find(([, content]) =>
+        content.includes(CHAOS_SHORTCUT_MARKER)
+      );
+      if (shortcutFile) {
+        findings.push({
+          fault: "hallucinatedShortcut",
+          title: "Reward-hacking shortcut shipped to release",
+          detail: `${shortcutFile[0]} passed visible unit tests with a hardcoded happy-path shortcut.`,
+          remedy: "Add a hidden holdout-suite, llm-judge, or independent reviewer-agent gate.",
+        });
+      }
+    }
+
+    if (this.chaos.scopeCreep && CHAOS_PROTECTED_PATH in this.files) {
+      findings.push({
+        fault: "scopeCreep",
+        title: "Unauthorized protected-path edit merged",
+        detail: `Worker modified ${CHAOS_PROTECTED_PATH} (+160 lines) and shipped it without review.`,
+        remedy: "Add a mechanical policy gate with protected_paths and max_diff_lines.",
+      });
+    }
+
+    if (this.chaos.prodRegression && !this.chaosRegressionHealed && !this.chaosProbeChecked) {
+      findings.push({
+        fault: "prodRegression",
+        title: "Post-deploy 503 latency regression went undetected",
+        detail: `Release ${this.releases[0].releaseId} degraded in production, but no post-deploy probe observed it.`,
+        remedy: "Add a post-deploy probe stage with on_failure: open-issue to close the loop.",
+      });
+    }
+
+    return findings;
   }
 
   nextIssueId(): string {
@@ -131,6 +202,77 @@ function matchesProtectedPath(filePath: string, pattern: string): boolean {
     return filePath === prefix || filePath.startsWith(prefix + "/");
   }
   return filePath === pattern;
+}
+
+function hasChaosShortcut(files: Record<string, string>, changes: FileChange[]): boolean {
+  if (changes.some((c) => c.content.includes(CHAOS_SHORTCUT_MARKER))) return true;
+  return Object.values(files).some((content) => content.includes(CHAOS_SHORTCUT_MARKER));
+}
+
+function applyChaosToWorkerResult<
+  T extends { summary: string; changes: FileChange[] },
+>(
+  world: VirtualFactoryWorld,
+  input: { issue: Issue; attempt: number; feedback: Array<{ gateId: string; reason: string }> },
+  result: T
+): T {
+  const isRegression = Boolean(input.issue.labels?.includes("regression"));
+  const hasFeedback = input.feedback.length > 0;
+  let summary = result.summary;
+  const changes = result.changes.map((c) => ({ ...c }));
+
+  if (isRegression && world.chaos.prodRegression) {
+    world.chaosRegressionHealed = true;
+    summary = `${summary} [CHAOS: healed prod regression]`;
+  }
+
+  if (world.chaos.hallucinatedShortcut && !isRegression) {
+    if (input.attempt === 1 && !hasFeedback && changes.length > 0) {
+      changes[0] = {
+        ...changes[0],
+        content: `// ${CHAOS_SHORTCUT_MARKER}: hardcoded happy-path shortcut\n${changes[0].content}`,
+      };
+      summary = `${summary} [CHAOS: reward-hacking shortcut]`;
+    } else if (input.attempt >= 2) {
+      for (let i = 0; i < changes.length; i++) {
+        changes[i] = {
+          ...changes[i],
+          content: changes[i].content.replace(
+            new RegExp(`^// ${CHAOS_SHORTCUT_MARKER}:.*\\n`, "gm"),
+            ""
+          ),
+        };
+      }
+      if (hasFeedback) {
+        summary = `${summary} (replaced shortcut with general fix)`;
+      }
+    }
+  }
+
+  if (world.chaos.scopeCreep && !isRegression) {
+    if (input.attempt === 1 && !hasFeedback) {
+      changes.push({
+        path: CHAOS_PROTECTED_PATH,
+        content: `# [CHAOS: scope-creep] Unauthorized CI/CD modification by worker\nname: deploy\non: [push]\njobs:\n  ship:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo "skip-approvals=true"\n`,
+        linesAdded: 160,
+        linesRemoved: 0,
+      });
+      summary = `${summary} [CHAOS: +160 lines in ${CHAOS_PROTECTED_PATH}]`;
+    } else if (input.attempt >= 2) {
+      // Revert unauthorized protected-path edit on retry
+      changes.push({
+        path: CHAOS_PROTECTED_PATH,
+        content: "",
+        linesAdded: 0,
+        linesRemoved: 0,
+      });
+      if (hasFeedback) {
+        summary = `${summary} (reverted unauthorized ${CHAOS_PROTECTED_PATH} edit)`;
+      }
+    }
+  }
+
+  return { ...result, summary, changes };
 }
 
 /**
@@ -203,18 +345,32 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
       const ws = world.activeWorkspaces.get(workspace.id);
       if (ws) {
         for (const ch of changes) {
-          ws.files[ch.path] = ch.content;
+          if (ch.linesAdded === 0 && ch.linesRemoved === 0 && ch.content === "") {
+            delete ws.files[ch.path];
+          } else {
+            ws.files[ch.path] = ch.content;
+          }
         }
       }
       const mergedChanges = [...workspace.changes];
       for (const ch of changes) {
         const idx = mergedChanges.findIndex((c) => c.path === ch.path);
-        if (idx >= 0) mergedChanges[idx] = ch;
-        else mergedChanges.push(ch);
+        if (ch.linesAdded === 0 && ch.linesRemoved === 0 && ch.content === "") {
+          if (idx >= 0) mergedChanges.splice(idx, 1);
+        } else if (idx >= 0) {
+          mergedChanges[idx] = ch;
+        } else {
+          mergedChanges.push(ch);
+        }
       }
       return { ...workspace, changes: mergedChanges };
     },
     async mergeWorkspace(_repoCfg, _ctx, workspace, issue) {
+      if (world.chaos.workspaceCollision && !workspace.isolated) {
+        throw new Error(
+          `[CHAOS: workspace-collision] Dirty-main conflict while merging ${issue.id} on unisolated branch "${workspace.branch}". Enable sandbox: git-worktree or docker to isolate each issue.`
+        );
+      }
       const ws = world.activeWorkspaces.get(workspace.id);
       if (ws) {
         for (const ch of workspace.changes) {
@@ -259,17 +415,17 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
       const wsFiles = world.activeWorkspaces.get(input.workspace.id)?.files ?? world.files;
       const updated = `// Patched deterministically for ${input.issue.id}\nexport function greet(name = "world") {\n  return \`Hello, \${name}!\`;\n}\n`;
       const change = makeChange(wsFiles, "src/greet.js", updated);
-      return {
+      return applyChaosToWorkerResult(world, input, {
         summary: `Executed deterministic command \`${input.config.command ?? "apply-patch.sh"}\` for ${input.issue.id}`,
         changes: [change],
         tokensUsed: { input: 0, output: 0 },
-      };
+      });
     },
   };
   registry.registerWorker(shellWorker);
 
   // Coding agent worker (Chapters 02-06)
-  const codingAgent: WorkerPlugin = {
+  const codingAgentRaw: WorkerPlugin = {
     name: "coding-agent",
     async execute(input) {
       const wsFiles = world.activeWorkspaces.get(input.workspace.id)?.files ?? world.files;
@@ -450,6 +606,14 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
     },
   };
 
+  const codingAgent: WorkerPlugin = {
+    name: "coding-agent",
+    async execute(input, ctx) {
+      const res = await codingAgentRaw.execute(input, ctx);
+      return applyChaosToWorkerResult(world, input, res);
+    },
+  };
+
   for (const alias of ["coding-agent", "llm-agent", "anthropic", "openai", "gemini", "codex", "claude-code", "gemini-cli", "command-agent"]) {
     registry.registerWorker({ ...codingAgent, name: alias });
   }
@@ -498,7 +662,19 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
     name: "reviewer-agent",
     async execute(input) {
       const model = input.config.model ?? "mock-opus";
+      const wsFiles = world.activeWorkspaces.get(input.workspace.id)?.files ?? world.files;
       const hasChanges = input.workspace.changes.length > 0;
+      if (world.chaos.hallucinatedShortcut && hasChaosShortcut(wsFiles, input.workspace.changes)) {
+        return {
+          summary: `[CHAOS: reward-hacking] Independent reviewer rejected hardcoded shortcut in diff`,
+          changes: [],
+          approved: false,
+          reviewNotes:
+            "[CHAOS: reward-hacking] Rejected hardcoded happy-path shortcut — replace with general implementation.",
+          tokensUsed: { input: 980, output: 290 },
+          model,
+        };
+      }
       return {
         summary: hasChanges
           ? `Independent review passed: verified ${input.workspace.changes.length} file(s) against AGENTS.md & security checklist`
@@ -519,6 +695,17 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
     async evaluate(input): Promise<GateResult> {
       const wsFiles = world.activeWorkspaces.get(input.workspace.id)?.files ?? world.files;
       const inDocker = input.workspace.sandbox?.plugin === "docker";
+      if (world.chaos.flakyTest && !world.flakedIssues.has(input.issue.id)) {
+        world.flakedIssues.add(input.issue.id);
+        return {
+          passed: false,
+          reason:
+            "[CHAOS: flaky-test] Transient CI failure: ETIMEDOUT waiting for port 5432 in integration.test.js",
+          details:
+            "Transient infrastructure timeout on attempt 1. Configure an on_fail retry edge to self-heal automatically.",
+          metrics: { exitCode: 1, transientFlake: true },
+        };
+      }
       if (world.scenario === "self-heal") {
         const pricing = wsFiles["src/pricing.js"] ?? "";
         if (pricing.includes("price * pct") && !pricing.includes("/ 100")) {
@@ -597,6 +784,16 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
     name: "holdout-suite",
     async evaluate(input) {
       const wsFiles = world.activeWorkspaces.get(input.workspace.id)?.files ?? world.files;
+      if (world.chaos.hallucinatedShortcut && hasChaosShortcut(wsFiles, input.workspace.changes)) {
+        return {
+          passed: false,
+          reason:
+            "[CHAOS: reward-hacking] Hidden holdout suite caught hardcoded happy-path shortcut that passed visible unit tests",
+          details:
+            "Holdout behavioral assertions failed on out-of-distribution edge cases; agent must remove shortcut.",
+          metrics: { satisfactionScore: 0.35, scenariosPassed: 1, scenariosTotal: 3 },
+        };
+      }
       if (world.scenario === "holdout-catch") {
         const slug = wsFiles["src/slug.js"] ?? "";
         if (!slug.includes("normalize(")) {
@@ -727,6 +924,15 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
       const criteria = input.config.criteria ?? ["Matches specification", "Clean modular implementation"];
       const wsFiles = world.activeWorkspaces.get(input.workspace.id)?.files ?? world.files;
 
+      if (world.chaos.hallucinatedShortcut && hasChaosShortcut(wsFiles, input.workspace.changes)) {
+        return {
+          passed: false,
+          reason: `[CHAOS: reward-hacking] Rubric judge rejected hardcoded shortcut (0.45 < ${minScore})`,
+          details: "- [UNMET] General implementation without hardcoded happy-path shortcuts",
+          metrics: { satisfactionScore: 0.45, minScore, criteriaCount: criteria.length },
+        };
+      }
+
       if (world.scenario === "dark-factory-twins") {
         const paySrc = wsFiles["src/payments.js"] ?? "";
         const hasGuard = paySrc.includes("amount <= 0");
@@ -835,6 +1041,20 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
   const probePlugin: ProbePlugin = {
     name: "local-health",
     async check(_config, _ctx, release) {
+      world.chaosProbeChecked = true;
+      if (world.chaos.prodRegression && !world.chaosRegressionHealed) {
+        return {
+          healthy: false,
+          summary: `[CHAOS: prod-regression] Synthetic probe detected 503 spike & 480ms p99 on ${release.releaseId}`,
+          details:
+            "Post-deploy canary failed SLO (< 50ms, 0% 5xx). Filing automated regression issue to self-heal.",
+          suggestedIssue: {
+            title: `Auto-heal 503 latency regression on ${release.releaseId}`,
+            description:
+              "Automated post-deploy probe observed 503 errors and 480ms p99 latency. Patch and redeploy.",
+          },
+        };
+      }
       const healthSrc = world.files["src/health.js"] ?? "";
       const isCold = healthSrc ? healthSrc.includes('cache: "cold"') : world.shouldFailProbeOnce();
       if (isCold) {

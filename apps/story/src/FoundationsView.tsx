@@ -1,3 +1,5 @@
+import { ArchitectureComparator } from "./ArchitectureComparator";
+
 interface FoundationsViewProps {
   onSelectChapter: (chapterIndex: number) => void;
 }
@@ -329,7 +331,18 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         </section>
 
         <section className="doc-section">
-          <h3>2. Five universal properties</h3>
+          <h3>2. Interactive architecture comparator</h3>
+          <p className="doc-sub">
+            Map the nine production systems—plus <code>ffimpl</code>—onto the eight factory primitives.
+            Filter by scope or required native primitives, inspect individual cells, or compare
+            architectures side-by-side to see where they converge and where they intentionally diverge.
+          </p>
+
+          <ArchitectureComparator onSelectChapter={onSelectChapter} />
+        </section>
+
+        <section className="doc-section">
+          <h3>3. Five universal properties</h3>
           <p className="doc-sub">
             Across different languages, team sizes, and autonomy levels, the working factories converge
             on the same five rules.
@@ -349,7 +362,7 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         </section>
 
         <section className="doc-section">
-          <h3>3. Prompt, harness, loop, and graph engineering</h3>
+          <h3>4. Prompt, harness, loop, and graph engineering</h3>
           <p className="doc-sub">
             Building a software factory shifts engineering effort up four layers. Each layer wraps the
             one below it rather than replacing it.
@@ -394,7 +407,7 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         </section>
 
         <section className="doc-section">
-          <h3>4. Eight primitives in FactoryFactoryImpl</h3>
+          <h3>5. Eight primitives in FactoryFactoryImpl</h3>
           <p className="doc-sub">
             Every primitive is backed by a swappable plugin interface (borrowed from Terraform&apos;s
             provider model) and leans on existing lightweight formats where possible. Select a chapter to

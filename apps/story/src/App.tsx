@@ -9,12 +9,22 @@ import {
   FactoryRunReport,
   MemoryStateStore,
   parseFactoryYaml,
+  VirtualChaosConfig,
   VirtualFactoryWorld,
 } from "@ffimpl/core";
 import { CHAPTERS } from "./chapters";
 import { ConfigDiffPane } from "./ConfigDiffPane";
 import { DevOpsBridgeView } from "./DevOpsBridgeView";
 import { FoundationsView } from "./FoundationsView";
+import {
+  analyzeSafeguards,
+  CHAOS_FAULTS,
+  ChaosFaultKey,
+  decodeShareHash,
+  encodeShareHash,
+  PLAYGROUND_SNIPPETS,
+  SafeguardKey,
+} from "./playground";
 import { TopologyGraph } from "./TopologyGraph";
 
 type InspectorTab = "events" | "backlog" | "workspace" | "export";
@@ -22,6 +32,39 @@ type StoryView =
   | { kind: "foundations" }
   | { kind: "chapter"; index: number }
   | { kind: "bridge" };
+
+function loadInitialState(): {
+  view: StoryView;
+  customYaml?: string;
+  chaos: VirtualChaosConfig;
+  hasCustomSpec: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { view: { kind: "foundations" }, chaos: {}, hasCustomSpec: false };
+  }
+  const decoded = decodeShareHash(window.location.hash);
+  if (!decoded) {
+    return { view: { kind: "foundations" }, chaos: {}, hasCustomSpec: false };
+  }
+  if (decoded.view === "foundations") {
+    return { view: { kind: "foundations" }, chaos: {}, hasCustomSpec: false };
+  }
+  if (decoded.view === "bridge") {
+    return { view: { kind: "bridge" }, chaos: {}, hasCustomSpec: false };
+  }
+  const idx = CHAPTERS.findIndex(
+    (c) => c.id === decoded.chapterId || c.number === decoded.chapterId
+  );
+  if (idx < 0) {
+    return { view: { kind: "foundations" }, chaos: {}, hasCustomSpec: false };
+  }
+  return {
+    view: { kind: "chapter", index: idx },
+    customYaml: decoded.yaml,
+    chaos: decoded.chaos ?? {},
+    hasCustomSpec: Boolean(decoded.yaml),
+  };
+}
 
 function eventToActiveNode(ev: FactoryCloudEvent | undefined): {
   nodeId?: string;
@@ -164,14 +207,24 @@ function summarizeEvent(ev: FactoryCloudEvent): { badge: string; tone: string; t
 }
 
 export function App() {
-  const [view, setView] = useState<StoryView>({ kind: "foundations" });
+  const initialRef = useRef<ReturnType<typeof loadInitialState> | null>(null);
+  if (!initialRef.current) {
+    initialRef.current = loadInitialState();
+  }
+  const initial = initialRef.current;
+
+  const [view, setView] = useState<StoryView>(initial.view);
   const chapterIdx = view.kind === "chapter" ? view.index : 0;
   const chapter = CHAPTERS[chapterIdx];
   const prevChapter = chapterIdx > 0 ? CHAPTERS[chapterIdx - 1] : undefined;
   const coreChapters = CHAPTERS.filter((c) => !c.bonus);
   const bonusChapters = CHAPTERS.filter((c) => c.bonus);
 
-  const [yaml, setYaml] = useState(chapter.yaml);
+  const [yaml, setYaml] = useState(initial.customYaml ?? chapter.yaml);
+  const [chaos, setChaos] = useState<VirtualChaosConfig>(initial.chaos);
+  const [forceEditToken, setForceEditToken] = useState(initial.hasCustomSpec ? 1 : 0);
+  const [shareCopied, setShareCopied] = useState(false);
+
   const [activeTab, setActiveTab] = useState<InspectorTab>("events");
   const [worldSnapshot, setWorldSnapshot] = useState<VirtualFactoryWorld | null>(null);
   const [report, setReport] = useState<FactoryRunReport | null>(null);
@@ -182,14 +235,19 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stateStoreRef = useRef<MemoryStateStore>(new MemoryStateStore());
   const worldRef = useRef<VirtualFactoryWorld | null>(null);
+  const isFirstChapterSync = useRef(true);
 
   const selectChapter = (idx: number) => {
     setView({ kind: "chapter", index: idx });
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  // Sync YAML & reset run whenever active chapter switches
+  // Sync YAML & reset run whenever active chapter switches (preserve initial shared spec on first mount)
   useEffect(() => {
+    if (isFirstChapterSync.current) {
+      isFirstChapterSync.current = false;
+      return;
+    }
     setYaml(chapter.yaml);
     setReport(null);
     setImportedEvents(null);
@@ -201,6 +259,20 @@ export function App() {
     setSelectedEventIdx(null);
   }, [chapter]);
 
+  // Keep browser URL hash subtly synced with view/chapter/chaos/spec
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const hash = encodeShareHash(
+      view.kind === "chapter"
+        ? { view: "chapter", chapterId: chapter.id, yaml, chaos }
+        : { view: view.kind },
+      chapter.yaml
+    );
+    if (window.location.hash !== hash) {
+      window.history.replaceState(null, "", hash);
+    }
+  }, [view, chapter, yaml, chaos]);
+
   // Live parse & graph build on every edit!
   const parsed = useMemo(() => {
     try {
@@ -209,6 +281,16 @@ export function App() {
       return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
     }
   }, [yaml]);
+
+  const safeguards = useMemo(
+    () => (parsed.ok ? analyzeSafeguards(parsed.config) : null),
+    [parsed]
+  );
+
+  const activeChaosCount = useMemo(
+    () => CHAOS_FAULTS.filter((f) => Boolean(chaos[f.key])).length,
+    [chaos]
+  );
 
   const events = importedEvents ?? (report ? [...report.events] : []);
   const shownEvents = events.slice(0, visibleCount);
@@ -230,10 +312,52 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [isPlaying, visibleCount, events.length]);
 
+  const clearRun = () => {
+    setReport(null);
+    setWorldSnapshot(null);
+    worldRef.current = null;
+    setVisibleCount(0);
+    setIsPlaying(false);
+    setSelectedEventIdx(null);
+  };
+
+  const toggleChaosFault = (key: ChaosFaultKey) => {
+    setChaos((prev) => ({ ...prev, [key]: !prev[key] }));
+    clearRun();
+  };
+
+  const applySafeguardFix = (safeguardKey: SafeguardKey) => {
+    if (!parsed.ok) return;
+    const snip = PLAYGROUND_SNIPPETS.find((s) => s.id === safeguardKey);
+    if (!snip) return;
+    const next = snip.apply(yaml, parsed.config);
+    if (next !== yaml) {
+      setYaml(next);
+      setForceEditToken((n) => n + 1);
+      clearRun();
+    }
+  };
+
+  const handleCopyShareLink = () => {
+    const hash = encodeShareHash(
+      view.kind === "chapter"
+        ? { view: "chapter", chapterId: chapter.id, yaml, chaos }
+        : { view: view.kind },
+      chapter.yaml
+    );
+    window.history.replaceState(null, "", hash);
+    const fullUrl = `${window.location.origin}${window.location.pathname}${hash}`;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(fullUrl).catch(() => undefined);
+    }
+    setShareCopied(true);
+    window.setTimeout(() => setShareCopied(false), 2000);
+  };
+
   const runLiveEngine = async (autoPlay: boolean) => {
     if (!parsed.ok) return;
     setImportedEvents(null);
-    const world = new VirtualFactoryWorld(chapter.seed);
+    const world = new VirtualFactoryWorld(chapter.seed, chaos);
     const stateStore = new MemoryStateStore();
     worldRef.current = world;
     stateStoreRef.current = stateStore;
@@ -282,6 +406,17 @@ export function App() {
     () => (worldSnapshot?.issues ?? []).filter((i) => i.status === "in_review"),
     [worldSnapshot, report]
   );
+
+  const uncaughtChaos = useMemo(
+    () => (worldSnapshot ? worldSnapshot.getUncaughtChaosFindings() : []),
+    [worldSnapshot, report]
+  );
+
+  const runCompletedAndVisible = Boolean(report) && visibleCount >= events.length;
+  const allIssuesDone =
+    Boolean(report) &&
+    report!.outcomes.length > 0 &&
+    report!.outcomes.every((o) => o.finalStatus === "done");
 
   const handleImportJsonl = async (file: File) => {
     const text = await file.text();
@@ -417,15 +552,20 @@ export function App() {
               chapter={chapter}
               prevChapter={prevChapter}
               yaml={yaml}
+              parsedConfig={parsed.ok ? parsed.config : undefined}
               onChangeYaml={(next) => {
                 setYaml(next);
-                setReport(null);
-                setVisibleCount(0);
-                setIsPlaying(false);
+                clearRun();
               }}
-              onResetYaml={() => setYaml(chapter.yaml)}
+              onResetYaml={() => {
+                setYaml(chapter.yaml);
+                clearRun();
+              }}
+              onCopyShareLink={handleCopyShareLink}
+              shareCopied={shareCopied}
               parseError={parsed.ok ? undefined : parsed.error}
               warnings={parsed.ok ? parsed.graph.warnings : []}
+              forceEditToken={forceEditToken}
             />
 
             <section className="pane right-pane">
@@ -488,6 +628,63 @@ export function App() {
                 </div>
               </div>
 
+              <div className="chaos-bar" aria-label="Chaos fault injection toggles">
+                <div className="chaos-head">
+                  <span className="chaos-label">
+                    Chaos Injection
+                    {activeChaosCount > 0 && <span className="chaos-count">{activeChaosCount} active</span>}
+                  </span>
+                  <div className="chaos-quick">
+                    {activeChaosCount < CHAOS_FAULTS.length && (
+                      <button
+                        type="button"
+                        className="chaos-mini-btn"
+                        onClick={() => {
+                          const all: VirtualChaosConfig = {};
+                          for (const f of CHAOS_FAULTS) all[f.key] = true;
+                          setChaos(all);
+                          clearRun();
+                        }}
+                      >
+                        Enable all 5
+                      </button>
+                    )}
+                    {activeChaosCount > 0 && (
+                      <button
+                        type="button"
+                        className="chaos-mini-btn"
+                        onClick={() => {
+                          setChaos({});
+                          clearRun();
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="chaos-toggles">
+                  {CHAOS_FAULTS.map((fault) => {
+                    const enabled = Boolean(chaos[fault.key]);
+                    const guarded = safeguards ? safeguards[fault.safeguardKey] : false;
+                    return (
+                      <button
+                        key={fault.key}
+                        type="button"
+                        className={`chaos-toggle ${enabled ? "on" : ""} ${guarded ? "guarded" : "exposed"}`}
+                        aria-pressed={enabled}
+                        title={`${fault.description} (${guarded ? `Guarded by ${fault.safeguardLabel}` : `Exposed — missing ${fault.safeguardLabel}`})`}
+                        onClick={() => toggleChaosFault(fault.key)}
+                      >
+                        <span className="chaos-dot" />
+                        <span>{fault.shortLabel}</span>
+                        <span className="chaos-state">{guarded ? "guarded" : "exposed"}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {parsed.ok && (
                 <TopologyGraph
                   graph={parsed.graph}
@@ -539,6 +736,49 @@ export function App() {
                   </span>
                 </div>
               </div>
+
+              {runCompletedAndVisible && uncaughtChaos.length > 0 && (
+                <div className="chaos-audit-banner warn">
+                  <div className="chaos-audit-title">
+                    ⚠ {uncaughtChaos.length} injected chaos fault{uncaughtChaos.length === 1 ? "" : "s"} slipped past this <code>factory.yml</code>
+                  </div>
+                  <div className="chaos-audit-list">
+                    {uncaughtChaos.map((finding) => {
+                      const meta = CHAOS_FAULTS.find((f) => f.key === finding.fault);
+                      const snip = meta
+                        ? PLAYGROUND_SNIPPETS.find((s) => s.id === meta.safeguardKey)
+                        : undefined;
+                      return (
+                        <div key={finding.fault} className="chaos-audit-row">
+                          <div>
+                            <strong>{finding.title}:</strong> {finding.detail}
+                          </div>
+                          {snip && parsed.ok && !safeguards?.[snip.id] && (
+                            <button
+                              type="button"
+                              className="chaos-fix-btn"
+                              onClick={() => applySafeguardFix(snip.id)}
+                            >
+                              {snip.label}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {runCompletedAndVisible &&
+                activeChaosCount > 0 &&
+                uncaughtChaos.length === 0 &&
+                allIssuesDone && (
+                  <div className="chaos-audit-banner ok">
+                    <strong>✓ Chaos resilience verified:</strong> this <code>factory.yml</code> absorbed
+                    and recovered from all {activeChaosCount} active fault
+                    {activeChaosCount === 1 ? "" : "s"} cleanly.
+                  </div>
+                )}
 
               {pausedIssues.length > 0 && visibleCount >= events.length && (
                 <div className="approve-banner">

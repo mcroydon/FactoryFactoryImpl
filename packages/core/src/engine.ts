@@ -782,6 +782,12 @@ export class FactoryEngine {
 
         stageIdx += 1;
       }
+    } catch (err) {
+      const stageName = this.config.pipeline[stageIdx]?.stage ?? "pipeline";
+      const message = err instanceof Error ? err.message : String(err);
+      bus.emit("factory.stage.completed", { stage: stageName, passed: false, reason: message }, issue.id);
+      finalStatus = "blocked";
+      finalReason = message;
     } finally {
       if (this.config.sandbox?.cleanup !== false) {
         await repoPlugin.cleanupWorkspace(this.config.repo, this.config.sandbox, ctx, workspace);

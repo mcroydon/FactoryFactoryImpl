@@ -200,4 +200,85 @@ pipeline:
     assert.equal(schema.$schema, "https://json-schema.org/draft/2020-12/schema");
     assert.ok(schema.properties);
   });
+
+  it("injects chaos faults that fail/slip without safeguards and recover with safeguards", async () => {
+    const baseSeed = {
+      scenario: "apprentice" as const,
+      issues: [{ id: "ISS-99", title: "Add helper", description: "Implement helper", status: "todo" as const }],
+      files: { "AGENTS.md": "# Rules" },
+    };
+
+    // 1) Unprotected factory: workspaceCollision blocks when no sandbox is configured
+    const noSandboxCfg = defineFactory({
+      name: "unprotected",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      target: { plugin: "local-release" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests" },
+        { stage: "release", target: "default" },
+      ],
+    });
+    const wCollision = new VirtualFactoryWorld(baseSeed, { workspaceCollision: true });
+    const rCollision = await new FactoryEngine(noSandboxCfg, createVirtualPluginRegistry(wCollision)).run();
+    assert.equal(rCollision.outcomes[0].finalStatus, "blocked");
+
+    // 2) Unprotected factory: shortcut + scopeCreep + prodRegression slip through silently and are reported
+    const wSlip = new VirtualFactoryWorld(baseSeed, {
+      hallucinatedShortcut: true,
+      scopeCreep: true,
+      prodRegression: true,
+    });
+    const rSlip = await new FactoryEngine(noSandboxCfg, createVirtualPluginRegistry(wSlip)).run();
+    assert.equal(rSlip.outcomes[0].finalStatus, "done");
+    const findings = wSlip.getUncaughtChaosFindings();
+    assert.equal(findings.length, 3);
+
+    // 3) Hardened factory: sandbox + retries + holdout + policy + probe catch and heal all 5 chaos faults!
+    const hardenedCfg = defineFactory({
+      name: "hardened",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: {
+        tests: { plugin: "shell", command: "node --test" },
+        holdout: { plugin: "holdout-suite", hidden_from_workers: true },
+        policy: { plugin: "policy", max_diff_lines: 100, protected_paths: [".github/workflows/**"] },
+      },
+      target: { plugin: "local-release" },
+      probes: {
+        health: {
+          plugin: "local-health",
+          target: "default",
+          on_failure: { action: "open-issue", labels: ["regression"], priority: "high" },
+        },
+      },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        {
+          stage: "verify",
+          gates: ["tests", "holdout", "policy"],
+          on_fail: { goto: "code", max_retries: 3 },
+        },
+        { stage: "release", target: "default" },
+        { stage: "observe", probe: "health" },
+      ],
+    });
+    const wHardened = new VirtualFactoryWorld(baseSeed, {
+      flakyTest: true,
+      hallucinatedShortcut: true,
+      scopeCreep: true,
+      workspaceCollision: true,
+      prodRegression: true,
+    });
+    const rHardened = await new FactoryEngine(hardenedCfg, createVirtualPluginRegistry(wHardened)).run();
+    assert.equal(rHardened.outcomes.length, 2);
+    assert.equal(rHardened.outcomes[0].finalStatus, "done");
+    assert.equal(rHardened.outcomes[1].finalStatus, "done");
+    assert.equal(wHardened.getUncaughtChaosFindings().length, 0);
+  });
 });
