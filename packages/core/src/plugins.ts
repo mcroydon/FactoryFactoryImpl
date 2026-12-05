@@ -6,6 +6,7 @@ import {
   RepoConfig,
   SandboxConfig,
   TargetConfig,
+  TrustConfig,
   TwinConfig,
   WorkerConfig,
 } from "./schema.js";
@@ -145,6 +146,8 @@ export interface PluginContext {
   twinEnv?: Record<string, string>;
   /** Optional durable StateStore for leases & async approvals */
   stateStore?: StateStore;
+  /** Optional trust / public-repo authorization policy declared in factory.yml */
+  trust?: TrustConfig;
   /** Optional interactive human approval hook (defaults to blocking unless auto-approved) */
   humanApproval?: (gateId: string, issue: Issue, workspace: WorkspaceHandle) => Promise<boolean>;
 }

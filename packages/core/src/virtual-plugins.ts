@@ -13,6 +13,7 @@ import {
   WorkerPlugin,
   WorkspaceHandle,
 } from "./plugins.js";
+import { matchesProtectedPath } from "./security.js";
 
 /**
  * VirtualFactoryWorld
@@ -194,14 +195,6 @@ function makeChange(files: Record<string, string>, path: string, content: string
   const prev = files[path];
   const { added, removed } = diffLines(prev, content);
   return { path, content, previousContent: prev, linesAdded: added, linesRemoved: removed };
-}
-
-function matchesProtectedPath(filePath: string, pattern: string): boolean {
-  if (pattern.endsWith("/**")) {
-    const prefix = pattern.slice(0, -3);
-    return filePath === prefix || filePath.startsWith(prefix + "/");
-  }
-  return filePath === pattern;
 }
 
 function hasChaosShortcut(files: Record<string, string>, changes: FileChange[]): boolean {

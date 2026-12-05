@@ -103,6 +103,8 @@ describe("@ffimpl/plugins (real GitHub + Anthropic/OpenAI/Gemini + CLI agent ada
             title: "Implement add(a, b)",
             body: "Export add(a, b) in src/math.js so tests pass.",
             state: "open",
+            user: { login: "alice" },
+            author_association: "OWNER",
             labels: [{ name: "factory-ready" }],
           },
         ]);

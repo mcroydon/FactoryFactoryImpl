@@ -189,12 +189,55 @@ export const BudgetsConfigSchema = z
     max_tokens_per_run: z.number().int().positive().default(100_000),
     max_issues_per_run: z.number().int().positive().default(10),
     max_stage_executions: z.number().int().positive().default(50),
+    max_cost_usd_per_run: z
+      .number()
+      .positive()
+      .optional()
+      .describe("Hard USD spend circuit breaker per factory run (denial-of-wallet protection)"),
   })
   .default({
     max_tokens_per_run: 100_000,
     max_issues_per_run: 10,
     max_stage_executions: 50,
   });
+
+export const AuthorAssociationSchema = z.enum([
+  "OWNER",
+  "MEMBER",
+  "COLLABORATOR",
+  "CONTRIBUTOR",
+  "FIRST_TIME_CONTRIBUTOR",
+  "FIRST_TIMER",
+  "MANNEQUIN",
+  "NONE",
+]);
+
+export const TrustConfigSchema = z.object({
+  authorized_actors: z
+    .array(z.string().min(1))
+    .default([])
+    .describe("Explicit allowlist of actor logins (e.g. GitHub usernames) authorized to trigger work or /approve"),
+  allowed_associations: z
+    .array(AuthorAssociationSchema)
+    .default(["OWNER", "MEMBER", "COLLABORATOR"])
+    .describe("Repository roles trusted when authorized_actors is empty (default: OWNER, MEMBER, COLLABORATOR)"),
+  issue_policy: z
+    .enum(["authorized-only", "labeled-by-authorized", "locked-only", "any"])
+    .default("authorized-only")
+    .describe("Controls whether public-repo issues from untrusted authors can enter the factory"),
+  require_approver_match: z
+    .boolean()
+    .default(true)
+    .describe("Require GitHub /approve comments to come from an authorized actor or role"),
+  deny_paths: z
+    .array(z.string().min(1))
+    .default([".github/workflows/**", "factory.yml", "AGENTS.md", ".git/**"])
+    .describe("Workspace paths workers are mechanically blocked from modifying"),
+  scrub_host_env: z
+    .boolean()
+    .default(true)
+    .describe("Strip host credentials (GITHUB_TOKEN, *_API_KEY, *_SECRET, etc.) from shell gates and workers"),
+});
 
 export const PluginKindSchema = z.enum([
   "backlog",
@@ -252,6 +295,7 @@ export const FactoryConfigSchema = z.object({
   targets: z.record(z.string(), TargetConfigSchema).default({}),
   probes: z.record(z.string(), ProbeConfigSchema).default({}),
   budgets: BudgetsConfigSchema.optional(),
+  trust: TrustConfigSchema.optional(),
   pipeline: z.array(PipelineStageSchema).min(1).describe("Ordered pipeline stages with optional bounded retry edges"),
 });
 
@@ -267,6 +311,7 @@ export type TargetConfig = z.infer<typeof TargetConfigSchema>;
 export type ProbeConfig = z.infer<typeof ProbeConfigSchema>;
 export type PipelineStageConfig = z.infer<typeof PipelineStageSchema>;
 export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
+export type TrustConfig = z.infer<typeof TrustConfigSchema>;
 export type PluginKind = z.infer<typeof PluginKindSchema>;
 export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
 export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
@@ -507,6 +552,38 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           max_tokens_per_run: { type: "integer", minimum: 1 },
           max_issues_per_run: { type: "integer", minimum: 1 },
           max_stage_executions: { type: "integer", minimum: 1 },
+          max_cost_usd_per_run: { type: "number", exclusiveMinimum: 0 },
+        },
+      },
+      trust: {
+        type: "object",
+        description: "Public-repo authorization, actor allowlist, deny_paths, and host credential scrubbing",
+        properties: {
+          authorized_actors: { type: "array", items: { type: "string" } },
+          allowed_associations: {
+            type: "array",
+            items: {
+              type: "string",
+              enum: [
+                "OWNER",
+                "MEMBER",
+                "COLLABORATOR",
+                "CONTRIBUTOR",
+                "FIRST_TIME_CONTRIBUTOR",
+                "FIRST_TIMER",
+                "MANNEQUIN",
+                "NONE",
+              ],
+            },
+          },
+          issue_policy: {
+            type: "string",
+            enum: ["authorized-only", "labeled-by-authorized", "locked-only", "any"],
+            default: "authorized-only",
+          },
+          require_approver_match: { type: "boolean", default: true },
+          deny_paths: { type: "array", items: { type: "string" } },
+          scrub_host_env: { type: "boolean", default: true },
         },
       },
       pipeline: {

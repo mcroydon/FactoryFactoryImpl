@@ -6,4 +6,5 @@ export * from "./plugins.js";
 export * from "./state.js";
 export * from "./telemetry.js";
 export * from "./engine.js";
+export * from "./security.js";
 export * from "./virtual-plugins.js";

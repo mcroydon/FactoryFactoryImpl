@@ -1,6 +1,6 @@
 import { exec, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { SandboxConfig, WorkspaceHandle } from "@ffimpl/core";
+import { SandboxConfig, scrubHostEnv, WorkspaceHandle } from "@ffimpl/core";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -28,12 +28,23 @@ export function buildDockerRunArgs(
   const image = sandbox.image ?? "node:22-alpine";
   const network = sandbox.network ?? "none";
   const workdir = sandbox.workdir ?? "/workspace";
+  const memory = typeof sandbox.memory === "string" ? sandbox.memory : "1g";
+  const pidsLimit =
+    typeof sandbox.pids_limit === "number" || typeof sandbox.pids_limit === "string"
+      ? String(sandbox.pids_limit)
+      : "128";
 
   const args: string[] = [
     "run",
     "--rm",
     "--network",
     network,
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--pids-limit",
+    pidsLimit,
+    "--memory",
+    memory,
     "-v",
     `${workspaceDir}:${workdir}`,
     "-w",
@@ -56,7 +67,8 @@ export async function runInWorkspaceSandbox(
   workspace: WorkspaceHandle,
   command: string,
   extraEnv: Record<string, string> = {},
-  timeoutMs = 120_000
+  timeoutMs = 120_000,
+  scrubEnv = true
 ): Promise<SandboxExecResult> {
   if (workspace.sandbox?.plugin === "docker") {
     const dockerBin =
@@ -76,7 +88,8 @@ export async function runInWorkspaceSandbox(
     }
   }
 
-  const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
+  const baseEnv: NodeJS.ProcessEnv = scrubEnv ? scrubHostEnv(process.env) : { ...process.env };
+  const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv, ...extraEnv };
   // Prevent nested `node --test` invocations from inheriting a parent test runner context
   delete cleanEnv.NODE_TEST_CONTEXT;
 

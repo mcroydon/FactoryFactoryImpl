@@ -2,19 +2,19 @@ import { exec } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { GateInput, GatePlugin, GateResult, PluginContext } from "@ffimpl/core";
+import {
+  GateInput,
+  GatePlugin,
+  GateResult,
+  isActorAuthorized,
+  matchesProtectedPath,
+  PluginContext,
+  scrubHostEnv,
+} from "@ffimpl/core";
 import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 import { resolveGitHubApiBase, resolveGitHubToken } from "./github-plugin.js";
 
 const execAsync = promisify(exec);
-
-function matchesProtectedPath(filePath: string, pattern: string): boolean {
-  if (pattern.endsWith("/**")) {
-    const prefix = pattern.slice(0, -3);
-    return filePath === prefix || filePath.startsWith(prefix + "/");
-  }
-  return filePath === pattern;
-}
 
 /**
  * Deterministic Shell Gate (CI / Unit Tests / Linter)
@@ -28,11 +28,18 @@ export class ShellGatePlugin implements GatePlugin {
       throw new Error(`Shell gate "${input.gateId}" requires a \`command\` property`);
     }
 
-    const res = await runInWorkspaceSandbox(input.workspace, command, {
-      ...(ctx.twinEnv ?? {}),
-      FACTORY_BASE_DIR: ctx.baseDir,
-      FACTORY_ISSUE_ID: input.issue.id,
-    });
+    const scrub = ctx.trust?.scrub_host_env !== false;
+    const res = await runInWorkspaceSandbox(
+      input.workspace,
+      command,
+      {
+        ...(ctx.twinEnv ?? {}),
+        FACTORY_BASE_DIR: ctx.baseDir,
+        FACTORY_ISSUE_ID: input.issue.id,
+      },
+      120_000,
+      scrub
+    );
 
     if (res.exitCode === 0) {
       return {
@@ -79,13 +86,14 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
     let passedCount = 0;
     const failures: string[] = [];
 
+    const baseEnv = ctx.trust?.scrub_host_env !== false ? scrubHostEnv(process.env) : { ...process.env };
     for (const file of entries.sort()) {
       const scriptPath = path.join(holdoutDir, file);
       try {
         await execAsync(`node "${scriptPath}"`, {
           cwd: ctx.baseDir,
           env: {
-            ...process.env,
+            ...baseEnv,
             ...(ctx.twinEnv ?? {}),
             FACTORY_WORKSPACE_DIR: input.workspace.path,
             FACTORY_ISSUE_ID: input.issue.id,
@@ -181,7 +189,10 @@ export class PolicyGatePlugin implements GatePlugin {
 export class HumanGatePlugin implements GatePlugin {
   readonly name = "human";
 
-  private async checkGitHubApproveComment(input: GateInput): Promise<string | null> {
+  private async checkGitHubApproveComment(
+    input: GateInput,
+    ctx: PluginContext
+  ): Promise<string | null> {
     const ghNum = input.issue.id.match(/^GH-(\d+)$/)?.[1];
     const repo =
       (typeof input.config.repo === "string" ? input.config.repo : undefined) ??
@@ -203,8 +214,22 @@ export class HumanGatePlugin implements GatePlugin {
     }).catch(() => null);
 
     if (!res?.ok) return null;
-    const comments = (await res.json()) as Array<{ body?: string; user?: { login?: string } }>;
-    const approval = comments.find((c) => /^\s*\/approve\b/im.test(c.body ?? ""));
+    const comments = (await res.json()) as Array<{
+      body?: string;
+      user?: { login?: string } | null;
+      author_association?: string;
+    }>;
+
+    const requireMatch = ctx.trust?.require_approver_match !== false;
+    const gateApprovers = Array.isArray(input.config.allowed_approvers)
+      ? input.config.allowed_approvers.map(String)
+      : undefined;
+
+    const approval = comments.find((c) => {
+      if (!/^\s*\/approve\b/im.test(c.body ?? "")) return false;
+      if (!requireMatch) return true;
+      return isActorAuthorized(c.user?.login, c.author_association, ctx.trust, gateApprovers);
+    });
     return approval ? approval.user?.login ?? "github-reviewer" : null;
   }
 
@@ -251,8 +276,8 @@ export class HumanGatePlugin implements GatePlugin {
       };
     }
 
-    // 2. Check GitHub `/approve` comment on the issue/PR
-    const ghApprover = await this.checkGitHubApproveComment(input);
+    // 2. Check GitHub `/approve` comment on the issue/PR (enforcing authorized approvers)
+    const ghApprover = await this.checkGitHubApproveComment(input, ctx);
     if (ghApprover) {
       return {
         passed: true,

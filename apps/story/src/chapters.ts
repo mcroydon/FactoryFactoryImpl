@@ -576,6 +576,15 @@ budgets:
   max_tokens_per_run: 80000
   max_issues_per_run: 3
   max_stage_executions: 25
+  max_cost_usd_per_run: 5.00
+
+trust:
+  authorized_actors: [alice]
+  allowed_associations: [OWNER, MEMBER, COLLABORATOR]
+  issue_policy: authorized-only
+  require_approver_match: true
+  deny_paths: [.github/workflows/**, factory.yml, AGENTS.md, .git/**]
+  scrub_host_env: true
 
 backlog:
   plugin: github-issues

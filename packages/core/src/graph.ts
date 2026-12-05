@@ -151,6 +151,16 @@ export function buildFactoryGraph(config: FactoryConfig): FactoryGraph {
       "Agent worker configured without a sandbox — consider adding `sandbox: { plugin: git-worktree }` to isolate main."
     );
   }
+  if (config.backlog.plugin === "github-issues" && !config.trust) {
+    warnings.push(
+      "GitHub Issues backlog configured without an explicit `trust:` policy — defaults restrict to OWNER/MEMBER/COLLABORATOR; declare `trust.authorized_actors` explicitly for public repos."
+    );
+  }
+  if (config.trust?.issue_policy === "any" && config.backlog.plugin === "github-issues") {
+    warnings.push(
+      "Dangerous public-repo setting: `trust.issue_policy: any` allows any GitHub user to queue untrusted prompts."
+    );
+  }
 
   if (errors.length > 0) {
     throw new GraphValidationError(errors);

@@ -217,6 +217,33 @@ npm run ffimpl -- plan  examples/cdk-example
 npm run ffimpl -- graph examples/06-closed-loop --format dot`}</pre>
         </section>
 
+        <section className="doc-section">
+          <h3>4. Running safely on public GitHub repositories</h3>
+          <p className="doc-sub">
+            Most first-wave software factories assume a private enterprise repo behind corporate SSO.
+            On a public GitHub repo, any stranger can open issues or post comments—so{" "}
+            <code>ffimpl</code> enforces a declarative <code>trust:</code> boundary by default:
+          </p>
+
+          <pre className="doc-code-block">{`trust:
+  authorized_actors: [your-github-handle]       # Explicit allowlist for triggers & /approve
+  allowed_associations: [OWNER, MEMBER, COLLABORATOR]
+  issue_policy: authorized-only                 # authorized-only | locked-only | labeled-by-authorized
+  require_approver_match: true                  # Reject /approve comments from untrusted users
+  deny_paths: [.github/workflows/**, factory.yml, AGENTS.md, .git/**]
+  scrub_host_env: true                          # Strip GITHUB_TOKEN & *_SECRET from gates/workers
+
+budgets:
+  max_cost_usd_per_run: 5.00                    # Hard denial-of-wallet circuit breaker`}</pre>
+
+          <p className="doc-sub">
+            Pair <code>trust:</code> with ephemeral git auth (<code>ffimpl</code> never persists tokens
+            in <code>.git/config</code>), hardened Docker sandboxes (<code>--network none --cap-drop=ALL</code>),
+            Draft PR targets (<code>draft: true</code>, <code>auto_merge: false</code>), and GitHub branch
+            protection on <code>main</code> so an untrusted prompt can never merge code or exfiltrate secrets.
+          </p>
+        </section>
+
         <footer className="doc-footer">
           <button type="button" className="secondary-btn" onClick={onGoToFoundations}>
             ← Back to 00: Foundations

@@ -9,6 +9,7 @@ import {
   GateInput,
   GatePlugin,
   GateResult,
+  isActorAuthorized,
   Issue,
   IssueStatus,
   PluginContext,
@@ -144,7 +145,7 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
     };
   }
 
-  async list(config: BacklogConfig, _ctx: PluginContext): Promise<Issue[]> {
+  async list(config: BacklogConfig, ctx: PluginContext): Promise<Issue[]> {
     const { token, repo, apiBase } = await this.getAuth(config);
     const labelQuery = config.labels?.length
       ? `&labels=${encodeURIComponent(config.labels.join(","))}`
@@ -155,28 +156,72 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
         title: string;
         body: string | null;
         state: string;
+        locked?: boolean;
         pull_request?: unknown;
+        user?: { login?: string } | null;
+        author_association?: string;
         labels: Array<{ name?: string }>;
       }>
     >(apiBase, token, `/repos/${repo}/issues?state=open&per_page=30${labelQuery}`);
 
-    return items
-      .filter((i) => !i.pull_request)
-      .map((i) => {
-        const labels = i.labels.map((l) => l.name ?? "").filter(Boolean);
-        let status: IssueStatus = "todo";
-        if (labels.includes("factory:in-progress")) status = "in_progress";
-        else if (labels.includes("factory:in-review")) status = "in_review";
-        else if (labels.includes("factory:blocked")) status = "blocked";
-        return {
-          id: `GH-${i.number}`,
-          title: i.title,
-          description: i.body ?? "",
-          status,
-          labels,
-          metadata: { githubNumber: i.number, githubRepo: repo },
-        };
+    const issuePolicy = ctx.trust?.issue_policy ?? "authorized-only";
+    const extraActors = Array.isArray(config.authorized_actors)
+      ? config.authorized_actors.map(String)
+      : undefined;
+
+    const authorizedIssues: Issue[] = [];
+    for (const i of items) {
+      if (i.pull_request) continue;
+      const labels = i.labels.map((l) => l.name ?? "").filter(Boolean);
+      const authorLogin = i.user?.login;
+      const authorAssociation = i.author_association;
+      const authorTrusted = isActorAuthorized(
+        authorLogin,
+        authorAssociation,
+        ctx.trust,
+        extraActors
+      );
+
+      let allowed = false;
+      if (issuePolicy === "any") {
+        allowed = true;
+      } else if (issuePolicy === "authorized-only") {
+        allowed = authorTrusted;
+      } else if (issuePolicy === "locked-only") {
+        allowed = authorTrusted || Boolean(i.locked);
+      } else if (issuePolicy === "labeled-by-authorized") {
+        // On GitHub, only users with triage/write access can apply labels
+        const hasRequiredLabels =
+          Boolean(config.labels?.length) &&
+          config.labels!.every((req) => labels.includes(req));
+        allowed = authorTrusted || hasRequiredLabels;
+      }
+
+      if (!allowed) continue;
+
+      let status: IssueStatus = "todo";
+      if (labels.includes("factory:in-progress")) status = "in_progress";
+      else if (labels.includes("factory:in-review")) status = "in_review";
+      else if (labels.includes("factory:blocked")) status = "blocked";
+
+      authorizedIssues.push({
+        id: `GH-${i.number}`,
+        title: i.title,
+        description: i.body ?? "",
+        status,
+        labels,
+        metadata: {
+          githubNumber: i.number,
+          githubRepo: repo,
+          githubAuthor: authorLogin,
+          githubAuthorAssociation: authorAssociation,
+          githubLocked: Boolean(i.locked),
+          untrustedAuthor: !authorTrusted,
+        },
       });
+    }
+
+    return authorizedIssues;
   }
 
   async updateStatus(
@@ -267,13 +312,27 @@ export class GitHubRepoPlugin implements RepoPlugin {
     return path.resolve(ctx.baseDir, ".factory/repos", slug);
   }
 
-  private async resolveRemoteUrl(config: RepoConfig): Promise<string> {
+  private resolveCleanRemoteUrl(config: RepoConfig): string {
     if (config.remote) return config.remote;
     const slug = resolveRepoSlug(config);
+    return `https://github.com/${slug}.git`;
+  }
+
+  /**
+   * Passes GitHub HTTPS auth transiently via `http.<origin>.extraheader` on
+   * clone/fetch/push only — never persisting the token inside `.git/config`.
+   */
+  private async buildGitAuthArgs(remoteUrl: string): Promise<string[]> {
+    if (!/^https?:\/\//i.test(remoteUrl)) return [];
     const token = await resolveGitHubToken();
-    return token
-      ? `https://x-access-token:${token}@github.com/${slug}.git`
-      : `https://github.com/${slug}.git`;
+    if (!token) return [];
+    try {
+      const origin = new URL(remoteUrl).origin;
+      const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+      return ["-c", `http.${origin}/.extraheader=AUTHORIZATION: basic ${basic}`];
+    } catch {
+      return [];
+    }
   }
 
   private async ensureClonedAndFresh(config: RepoConfig, ctx: PluginContext): Promise<string> {
@@ -282,7 +341,8 @@ export class GitHubRepoPlugin implements RepoPlugin {
 
     return this.withLock(repoDir, async () => {
       const gitDir = path.join(repoDir, ".git");
-      const remoteUrl = await this.resolveRemoteUrl(config);
+      const remoteUrl = this.resolveCleanRemoteUrl(config);
+      const authArgs = await this.buildGitAuthArgs(remoteUrl);
       const exists = await fs
         .access(gitDir)
         .then(() => true)
@@ -290,10 +350,10 @@ export class GitHubRepoPlugin implements RepoPlugin {
 
       if (!exists) {
         await fs.mkdir(path.dirname(repoDir), { recursive: true });
-        await runGit(path.dirname(repoDir), ["clone", remoteUrl, repoDir]);
+        await runGit(path.dirname(repoDir), [...authArgs, "clone", remoteUrl, repoDir]);
       } else {
         await runGit(repoDir, ["remote", "set-url", "origin", remoteUrl]).catch(() => undefined);
-        await runGit(repoDir, ["fetch", "origin", defaultBranch]);
+        await runGit(repoDir, [...authArgs, "fetch", "origin", defaultBranch]);
         await runGit(repoDir, ["checkout", defaultBranch]).catch(() => undefined);
         await runGit(repoDir, ["reset", "--hard", `origin/${defaultBranch}`]).catch(() => undefined);
       }
@@ -357,7 +417,9 @@ export class GitHubRepoPlugin implements RepoPlugin {
       const shouldPush = repoConfig.push_branch !== false;
 
       if (shouldPush) {
-        await runGit(workspace.path, ["push", "-u", "origin", workspace.branch]);
+        const remoteUrl = this.resolveCleanRemoteUrl(repoConfig);
+        const authArgs = await this.buildGitAuthArgs(remoteUrl);
+        await runGit(workspace.path, [...authArgs, "push", "-u", "origin", workspace.branch]);
       }
 
       return { commitSha: sha };

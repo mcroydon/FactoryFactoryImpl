@@ -11,6 +11,7 @@ import {
   WorkspaceHandle,
 } from "./plugins.js";
 import { FactoryConfig, PipelineStageConfig, TargetConfig } from "./schema.js";
+import { findDeniedPathViolation } from "./security.js";
 import { StateStore } from "./state.js";
 import { estimateCostUsd } from "./telemetry.js";
 
@@ -87,6 +88,7 @@ export class FactoryEngine {
       baseDir: options.baseDir ?? ".",
       factoryName: this.config.name,
       mcpServers: this.config.mcp_servers,
+      trust: this.config.trust,
     };
 
     const pluginsResolved: FactoryPlan["pluginsResolved"] = [];
@@ -166,6 +168,7 @@ export class FactoryEngine {
       mcpServers: this.config.mcp_servers,
       twinEnv,
       stateStore: options.stateStore,
+      trust: this.config.trust,
       humanApproval: options.humanApproval,
     };
 
@@ -214,6 +217,12 @@ export class FactoryEngine {
 
       while (outcomes.length < issueLimit) {
         if (state.totalTokensUsed >= budgets.max_tokens_per_run) {
+          break;
+        }
+        if (
+          budgets.max_cost_usd_per_run !== undefined &&
+          state.totalCostUsd >= budgets.max_cost_usd_per_run
+        ) {
           break;
         }
         if (state.totalStageExecutions >= budgets.max_stage_executions) {
@@ -331,7 +340,12 @@ export class FactoryEngine {
     ctx: PluginContext,
     bus: EventBus,
     state: { totalTokensUsed: number; totalCostUsd: number; totalStageExecutions: number },
-    budgets: { max_tokens_per_run: number; max_issues_per_run: number; max_stage_executions: number },
+    budgets: {
+      max_tokens_per_run: number;
+      max_issues_per_run: number;
+      max_stage_executions: number;
+      max_cost_usd_per_run?: number;
+    },
     releases: ReleaseArtifact[]
   ): Promise<IssueRunOutcome> {
     const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
@@ -389,6 +403,14 @@ export class FactoryEngine {
           finalReason = `Run budget exceeded: max_tokens_per_run (${budgets.max_tokens_per_run})`;
           break;
         }
+        if (
+          budgets.max_cost_usd_per_run !== undefined &&
+          state.totalCostUsd >= budgets.max_cost_usd_per_run
+        ) {
+          finalStatus = "blocked";
+          finalReason = `Run budget exceeded: max_cost_usd_per_run ($${budgets.max_cost_usd_per_run})`;
+          break;
+        }
 
         const stage = this.config.pipeline[stageIdx];
         state.totalStageExecutions += 1;
@@ -418,6 +440,14 @@ export class FactoryEngine {
           state.totalCostUsd += cost;
 
           if (workerResult.changes.length > 0) {
+            const denyHit = findDeniedPathViolation(workerResult.changes, this.config.trust?.deny_paths);
+            if (denyHit) {
+              const reason = `Trust deny_paths violation: worker "${stage.worker}" attempted to modify "${denyHit.path}" (matched "${denyHit.pattern}")`;
+              bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
+              finalStatus = "blocked";
+              finalReason = reason;
+              break;
+            }
             workspace = await repoPlugin.applyChanges(this.config.repo, ctx, workspace, workerResult.changes);
           }
           if (workerResult.summary) {
@@ -490,6 +520,11 @@ export class FactoryEngine {
             state.totalCostUsd += cost;
 
             if (res.changes.length > 0) {
+              const denyHit = findDeniedPathViolation(res.changes, this.config.trust?.deny_paths);
+              if (denyHit) {
+                teamFailedReason = `Trust deny_paths violation: worker "${memberId}" attempted to modify "${denyHit.path}" (matched "${denyHit.pattern}")`;
+                break;
+              }
               workspace = await repoPlugin.applyChanges(this.config.repo, ctx, workspace, res.changes);
             }
             if (res.summary) {
@@ -682,6 +717,14 @@ export class FactoryEngine {
 
         // --- TARGET / DEPLOY STAGE ---
         if (stage.target) {
+          const denyHit = findDeniedPathViolation(workspace.changes, this.config.trust?.deny_paths);
+          if (denyHit) {
+            const reason = `Trust deny_paths violation before merge: "${denyHit.path}" matched "${denyHit.pattern}"`;
+            bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
+            finalStatus = "blocked";
+            finalReason = reason;
+            break;
+          }
           const targetCfg = this.resolveTarget(stage.target);
           const mergeRes = await repoPlugin.mergeWorkspace(this.config.repo, ctx, workspace, issue);
           commitSha = mergeRes.commitSha;

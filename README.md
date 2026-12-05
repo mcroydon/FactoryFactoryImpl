@@ -75,6 +75,28 @@ npm run ffimpl -- plan examples/cdk-example
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
+## Security & Public GitHub Repositories
+
+Most production factories were built first for private enterprise repos. When pointing `ffimpl` at a **public GitHub repository**, declare an explicit `trust:` boundary (also enforced with secure defaults whenever `github-issues` or GitHub `/approve` is used):
+
+```yaml
+trust:
+  authorized_actors: [your-github-handle]         # Strict allowlist for triggers & /approve
+  allowed_associations: [OWNER, MEMBER, COLLABORATOR]
+  issue_policy: authorized-only                   # authorized-only | locked-only | labeled-by-authorized
+  require_approver_match: true                    # Ignore /approve from untrusted commenters
+  deny_paths: [.github/workflows/**, factory.yml, AGENTS.md, .git/**]
+  scrub_host_env: true                            # Strip GITHUB_TOKEN & *_SECRET from gates/workers
+
+budgets:
+  max_cost_usd_per_run: 5.00                      # Hard USD circuit breaker
+```
+
+Additional built-in hardening:
+- **Ephemeral git auth:** `GitHubRepoPlugin` passes HTTPS tokens transiently via `git -c http.<origin>.extraheader=...` on `clone`/`fetch`/`push` only — tokens are never written to `.git/config`.
+- **Host credential scrubbing & hardened Docker:** Non-Docker shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker` runs with `--network none --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g`.
+- **Safe outputs backstop:** Keep `target.draft: true`, `auto_merge: false`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`.
+
 ## Hosting the Interactive Story
 
 `apps/story` bundles `@ffimpl/core` directly into static HTML/JS/CSS with zero backend required (`base: "./"` in `vite.config.ts`), so it deploys cleanly anywhere static files are served:
