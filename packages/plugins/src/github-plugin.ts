@@ -200,9 +200,11 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
       if (!allowed) continue;
 
       let status: IssueStatus = "todo";
-      if (labels.includes("factory:in-progress")) status = "in_progress";
-      else if (labels.includes("factory:in-review")) status = "in_review";
+      if (labels.includes("factory:done")) status = "done";
+      else if (labels.includes("factory:pr-open")) status = "in_review";
       else if (labels.includes("factory:blocked")) status = "blocked";
+      else if (labels.includes("factory:in-review")) status = "in_review";
+      else if (labels.includes("factory:in-progress")) status = "in_progress";
 
       authorizedIssues.push({
         id: `GH-${i.number}`,
@@ -235,15 +237,42 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
     const num = issueId.replace(/^GH-/, "");
     const closeOnDone = config.close_on_done !== false;
 
+    const statusLabels = [
+      "factory:in-progress",
+      "factory:in-review",
+      "factory:pr-open",
+      "factory:blocked",
+      "factory:done",
+    ];
+    // When close_on_done is false, PR merge closes the issue via `Fixes #N`;
+    // label it `factory:pr-open` while the PR awaits review so `tick`/`watch` won't re-claim it.
+    const targetLabel =
+      status === "todo" || (status === "done" && closeOnDone)
+        ? null
+        : status === "done"
+          ? "factory:pr-open"
+          : `factory:${status.replace("_", "-")}`;
+
+    // Remove stale factory:* status labels so transitions (e.g. in-progress -> blocked/done) stay clean
+    for (const stale of statusLabels) {
+      if (stale === targetLabel) continue;
+      await githubFetch(
+        apiBase,
+        token,
+        `/repos/${repo}/issues/${num}/labels/${encodeURIComponent(stale)}`,
+        { method: "DELETE" }
+      ).catch(() => undefined);
+    }
+
     if (status === "done" && closeOnDone) {
       await githubFetch(apiBase, token, `/repos/${repo}/issues/${num}`, {
         method: "PATCH",
         body: JSON.stringify({ state: "closed" }),
       });
-    } else if (status !== "done") {
+    } else if (targetLabel) {
       await githubFetch(apiBase, token, `/repos/${repo}/issues/${num}/labels`, {
         method: "POST",
-        body: JSON.stringify({ labels: [`factory:${status.replace("_", "-")}`] }),
+        body: JSON.stringify({ labels: [targetLabel] }),
       });
     }
 
@@ -546,12 +575,21 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       });
     }
 
+    const envLabel =
+      config.environment && config.environment !== "local"
+        ? config.environment
+        : autoMerge
+          ? "merged"
+          : draft
+            ? "draft-pr"
+            : "pull-request";
+
     return {
       releaseId: `PR #${prNumber}`,
       issueId: issue.id,
       branch: workspace.branch,
       commitSha,
-      environment: config.environment ?? (autoMerge ? "merged" : draft ? "draft-pr" : "pull-request"),
+      environment: envLabel,
       location: htmlUrl,
       deployedAt: new Date().toISOString(),
       summary: `${autoMerge ? "Merged" : draft ? "Opened draft" : "Opened"} PR #${prNumber} (${htmlUrl})`,
