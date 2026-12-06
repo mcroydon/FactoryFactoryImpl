@@ -30,8 +30,37 @@ export interface Issue {
   labels?: string[];
   priority?: "low" | "medium" | "high" | "critical";
   parentId?: string;
+  /** Issue IDs that must be closed/done before this issue can be claimed (e.g. ["GH-1"] or ["ISS-1"]). */
+  dependsOn?: string[];
+  /** Optional pre-resolved open/unmet dependencies populated by remote backlog adapters (e.g. GitHub Issues). */
+  unmetDependencies?: string[];
   spec?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
+}
+
+/**
+ * Parses issue dependency declarations from freeform Markdown descriptions:
+ *   - "Depends on #1", "Depends on #1, #2"
+ *   - "Blocked by #3", "Requires GH-4", "After ISS-2"
+ */
+export function parseIssueDependencies(text: string | undefined, hashPrefix = "GH-"): string[] {
+  if (!text) return [];
+  const deps = new Set<string>();
+  const lineRe = /\b(?:depends\s+on|blocked\s+by|requires|after)\s*:?\s*([^\n]+)/gi;
+  let lineMatch: RegExpExecArray | null;
+  while ((lineMatch = lineRe.exec(text)) !== null) {
+    const segment = lineMatch[1];
+    const tokenRe = /#(\d+)\b|\b([A-Z]{2,10}-\d+)\b/g;
+    let tok: RegExpExecArray | null;
+    while ((tok = tokenRe.exec(segment)) !== null) {
+      if (tok[1]) {
+        deps.add(`${hashPrefix}${tok[1]}`);
+      } else if (tok[2]) {
+        deps.add(tok[2].toUpperCase());
+      }
+    }
+  }
+  return [...deps];
 }
 
 export interface FileChange {
@@ -148,6 +177,8 @@ export interface PluginContext {
   stateStore?: StateStore;
   /** Optional trust / public-repo authorization policy declared in factory.yml */
   trust?: TrustConfig;
+  /** Optional sandbox configuration (allows post-merge probes/commands to execute inside Docker) */
+  sandbox?: SandboxConfig;
   /** Optional interactive human approval hook (defaults to blocking unless auto-approved) */
   humanApproval?: (gateId: string, issue: Issue, workspace: WorkspaceHandle) => Promise<boolean>;
 }

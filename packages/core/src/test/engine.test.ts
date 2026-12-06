@@ -7,6 +7,7 @@ import {
   FactoryEngine,
   generateFactoryJsonSchema,
   parseFactoryYaml,
+  parseIssueDependencies,
   VirtualFactoryWorld,
   createVirtualPluginRegistry,
 } from "../index.js";
@@ -280,5 +281,92 @@ pipeline:
     assert.equal(rHardened.outcomes[0].finalStatus, "done");
     assert.equal(rHardened.outcomes[1].finalStatus, "done");
     assert.equal(wHardened.getUncaughtChaosFindings().length, 0);
+  });
+
+  it("defers issues with unmet Depends on #N dependencies and auto-unblocks once resolved", async () => {
+    assert.deepEqual(
+      parseIssueDependencies("Depends on #1, #2\nBlocked by ISS-9", "GH-"),
+      ["GH-1", "GH-2", "ISS-9"]
+    );
+
+    const cfg = defineFactory({
+      name: "dep-queue",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      target: { plugin: "local-release" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests" },
+        { stage: "release", target: "default" },
+      ],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      issues: [
+        { id: "ISS-1", title: "Base parser", description: "Implement parser", status: "todo" },
+        { id: "ISS-2", title: "Local checker", description: "Depends on ISS-1\nBuild verifier", status: "todo" },
+      ],
+      files: {},
+    });
+
+    const engine = new FactoryEngine(cfg, createVirtualPluginRegistry(world));
+    const plan1 = await engine.plan();
+    assert.deepEqual(plan1.pendingIssues.map((i) => i.id), ["ISS-1"]);
+    assert.equal(plan1.deferredIssues.length, 1);
+    assert.equal(plan1.deferredIssues[0].issueId, "ISS-2");
+    assert.deepEqual(plan1.deferredIssues[0].waitingOn, ["ISS-1"]);
+
+    // Tick 1 completes ISS-1; ISS-2 was deferred during that pass
+    const run1 = await engine.run({ maxIssues: 1 });
+    assert.deepEqual(run1.outcomes.map((o) => o.issueId), ["ISS-1"]);
+
+    // Plan 2 automatically unblocks ISS-2 with zero manual label edits!
+    const plan2 = await engine.plan();
+    assert.deepEqual(plan2.pendingIssues.map((i) => i.id), ["ISS-2"]);
+    assert.equal(plan2.deferredIssues.length, 0);
+  });
+
+  it("runs post_merge gates and probes and opens deduplicated regression issues on failure", async () => {
+    const cfg = defineFactory({
+      name: "post-merge-factory",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      probes: {
+        health: {
+          plugin: "local-health",
+          target: "default",
+          on_failure: { action: "open-issue", labels: ["regression", "factory:ready"], priority: "high" },
+        },
+      },
+      pipeline: [{ stage: "verify", gate: "tests" }],
+      post_merge: [
+        { stage: "smoke-test", gate: "tests" },
+        { stage: "live-probe", probe: "health" },
+      ],
+    });
+
+    const unhealthyWorld = new VirtualFactoryWorld({
+      scenario: "closed-loop",
+      issues: [],
+      files: { "src/health.js": `export const health = { cache: "cold" };\n` },
+    });
+    const engine = new FactoryEngine(cfg, createVirtualPluginRegistry(unhealthyWorld));
+    const first = await engine.runPostMerge({ commitSha: "abc1234", prNumber: 7 });
+    assert.equal(first.healthy, false);
+    assert.equal(first.openedIssueIds.length, 1);
+    assert.equal(unhealthyWorld.issues.length, 1);
+    assert.ok(unhealthyWorld.issues[0].labels?.includes("factory:ready"));
+
+    // Second post-merge run on same broken main deduplicates instead of spamming issues
+    const second = await engine.runPostMerge({ commitSha: "abc1234", prNumber: 7 });
+    assert.equal(second.healthy, false);
+    assert.equal(second.openedIssueIds.length, 0);
+    assert.equal(unhealthyWorld.issues.length, 1);
   });
 });

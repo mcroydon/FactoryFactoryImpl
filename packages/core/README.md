@@ -2,6 +2,9 @@
 
 Browser- and Node-safe core engine for **[FactoryFactoryImpl](https://github.com/mcroydon/FactoryFactoryImpl)** (`ffimpl/v1alpha1`).
 
+> [!WARNING]
+> **Early development — not suitable for production use.** `@ffimpl/core` (`v0.1.x`) is experimental pre-1.0 software for learning and isolated experimentation. APIs and schemas may change.
+
 - Declarative `factory.yml` parser + CDK-style `defineFactory(...)` TypeScript helper
 - Zod validation + JSON Schema Draft 2020-12 generator
 - Implicit DAG resolution + Graphviz DOT & Mermaid exporters

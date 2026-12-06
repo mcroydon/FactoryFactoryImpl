@@ -44,6 +44,75 @@ body,
   flex-wrap: wrap;
 }
 
+.dev-disclaimer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 20px;
+  background: #13110c;
+  border-bottom: 1px solid #3f2e12;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.dev-disclaimer-tag {
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid #92400e;
+  background: #451a03;
+  color: #fde68a;
+}
+
+.dev-disclaimer-text strong,
+.doc-disclaimer strong {
+  color: #f8fafc;
+  font-weight: 600;
+}
+
+.dev-disclaimer-text code,
+.doc-disclaimer code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #fde68a;
+}
+
+.dev-disclaimer-text a,
+.doc-disclaimer a {
+  color: #fde68a;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.dev-disclaimer-text a:hover,
+.doc-disclaimer a:hover {
+  color: #fef3c7;
+}
+
+.doc-disclaimer {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 14px;
+  background: #13110c;
+  border: 1px solid #3f2e12;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #cbd5e1;
+  max-width: 74ch;
+}
+
+.doc-disclaimer .dev-disclaimer-tag {
+  margin-top: 2px;
+}
+
 .brand {
   display: flex;
   align-items: center;

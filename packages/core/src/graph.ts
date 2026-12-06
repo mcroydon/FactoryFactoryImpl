@@ -162,6 +162,11 @@ export function buildFactoryGraph(config: FactoryConfig): FactoryGraph {
     );
   }
 
+  // Validate post_merge stage references if declared
+  for (const pmStage of config.post_merge ?? []) {
+    resolveStageNode(pmStage, `post_merge:${pmStage.stage}`, config, errors);
+  }
+
   if (errors.length > 0) {
     throw new GraphValidationError(errors);
   }

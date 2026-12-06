@@ -280,6 +280,15 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
             what real-world systems actually do, the five properties they share, and the eight primitives
             we will build with in Chapters 01–06.
           </p>
+          <aside className="doc-disclaimer" role="note">
+            <span className="dev-disclaimer-tag">STATUS: PRE-1.0</span>
+            <span>
+              This interactive story and the accompanying <code>ffimpl</code> engine/CLI are in
+              early development and are <strong>not suitable for production use</strong>. Treat them
+              as an educational reference and isolated experimentation tool while schemas, sandboxing,
+              and guardrails evolve.
+            </span>
+          </aside>
           <div className="doc-actions">
             <button type="button" className="doc-primary-btn" onClick={() => onSelectChapter(0)}>
               Start Chapter 01: The Workshop →

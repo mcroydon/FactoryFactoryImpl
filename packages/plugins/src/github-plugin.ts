@@ -12,6 +12,7 @@ import {
   isActorAuthorized,
   Issue,
   IssueStatus,
+  parseIssueDependencies,
   PluginContext,
   ReleaseArtifact,
   RepoConfig,
@@ -169,6 +170,34 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
       ? config.authorized_actors.map(String)
       : undefined;
 
+    const openStateCache = new Map<string, boolean>();
+    for (const item of items) {
+      if (!item.pull_request) {
+        openStateCache.set(`GH-${item.number}`, item.state === "open");
+      }
+    }
+
+    const isDependencyOpen = async (depId: string): Promise<boolean> => {
+      const m = depId.match(/^GH-(\d+)$/i);
+      if (!m) return false;
+      const key = `GH-${m[1]}`;
+      if (openStateCache.has(key)) return openStateCache.get(key)!;
+      try {
+        const depIssue = await githubFetch<{ state?: string }>(
+          apiBase,
+          token,
+          `/repos/${repo}/issues/${m[1]}`
+        );
+        const isOpen = depIssue.state === "open";
+        openStateCache.set(key, isOpen);
+        return isOpen;
+      } catch {
+        // If dependency issue lookup fails (e.g. 404 or mock API), don't falsely block
+        openStateCache.set(key, false);
+        return false;
+      }
+    };
+
     const authorizedIssues: Issue[] = [];
     for (const i of items) {
       if (i.pull_request) continue;
@@ -206,12 +235,24 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
       else if (labels.includes("factory:in-review")) status = "in_review";
       else if (labels.includes("factory:in-progress")) status = "in_progress";
 
+      const dependsOn = parseIssueDependencies(i.body ?? "", "GH-").filter(
+        (d) => d !== `GH-${i.number}`
+      );
+      const unmetDependencies: string[] = [];
+      for (const dep of dependsOn) {
+        if (await isDependencyOpen(dep)) {
+          unmetDependencies.push(dep);
+        }
+      }
+
       authorizedIssues.push({
         id: `GH-${i.number}`,
         title: i.title,
         description: i.body ?? "",
         status,
         labels,
+        ...(dependsOn.length > 0 ? { dependsOn } : {}),
+        ...(unmetDependencies.length > 0 ? { unmetDependencies } : {}),
         metadata: {
           githubNumber: i.number,
           githubRepo: repo,

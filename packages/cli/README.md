@@ -2,6 +2,9 @@
 
 Command-line interface for **[FactoryFactoryImpl](https://github.com/mcroydon/FactoryFactoryImpl)** — a declarative, tool-agnostic software factory engine (`factory.yml` / `factory.ts`).
 
+> [!WARNING]
+> **Early development — not suitable for production use.** `ffimpl` (`v0.1.x`) is experimental pre-1.0 software for learning and isolated repositories. See [ROADMAP.md](https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md) for known limitations.
+
 ## Install & Use
 
 ```bash
@@ -16,6 +19,7 @@ npx ffimpl plan
 npx ffimpl run
 npx ffimpl tick
 npx ffimpl watch --interval 30
+npx ffimpl post-merge                    # Run post_merge gates/probes on main & file regressions
 npx ffimpl approve <issue-id>
 npx ffimpl graph --format mermaid
 npx ffimpl status

@@ -376,4 +376,50 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("resolves GitHub Depends on #N across open and closed issues", async () => {
+    const originalFetch = globalThis.fetch;
+    const prevToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "ghp_test_token_123";
+    let issue1State = "open";
+
+    globalThis.fetch = async (input: string | URL | Request): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/issues/1")) {
+        return jsonResponse({ number: 1, state: issue1State });
+      }
+      return jsonResponse([
+        {
+          number: 2,
+          title: "Follow-up feature",
+          body: "Depends on #1\nBuild on top of #1.",
+          state: "open",
+          locked: false,
+          user: { login: "alice" },
+          author_association: "OWNER",
+          labels: [{ name: "factory:ready" }],
+        },
+      ]);
+    };
+
+    try {
+      const backlog = new GitHubIssuesBacklogPlugin();
+      const cfg = { plugin: "github-issues", repo: "acme/pub", labels: ["factory:ready"] };
+      const ctx = { baseDir: ".", factoryName: "pub" };
+
+      const whileOpen = await backlog.list(cfg, ctx);
+      assert.deepEqual(whileOpen[0].dependsOn, ["GH-1"]);
+      assert.deepEqual(whileOpen[0].unmetDependencies, ["GH-1"]);
+
+      // Once PR merges and closes #1, #2 immediately has zero unmet dependencies
+      issue1State = "closed";
+      const afterClose = await backlog.list(cfg, ctx);
+      assert.deepEqual(afterClose[0].dependsOn, ["GH-1"]);
+      assert.equal(afterClose[0].unmetDependencies, undefined);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    }
+  });
 });

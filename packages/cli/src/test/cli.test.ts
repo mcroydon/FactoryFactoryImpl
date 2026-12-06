@@ -102,9 +102,14 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       assert.match(docRes.stdout, /Factory Doctor:/);
 
       const planRes = await runCli(["plan", tmpDir]);
-      assert.match(planRes.stdout, /Planned Actions \(1 pending issue/);
+      assert.match(planRes.stdout, /Planned Actions \(1 claimable issue/);
 
-      // 3) schema --out writes valid Draft 2020-12 JSON Schema
+      // 3) post-merge command runs cleanly on local repo (0 stages -> healthy)
+      const pmRes = await runCli(["post-merge", tmpDir]);
+      assert.match(pmRes.stdout, /Post-Merge Healthy/);
+      assert.match(pmRes.stdout, /healthy=true/);
+
+      // 4) schema --out writes valid Draft 2020-12 JSON Schema
       const schemaOut = path.join(tmpDir, "schema.json");
       await runCli(["schema", "--out", schemaOut]);
       const parsed = JSON.parse(await fs.readFile(schemaOut, "utf8")) as { $schema?: string };

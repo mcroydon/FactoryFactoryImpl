@@ -193,6 +193,24 @@ export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsB
             <code>factory.ts</code> compiles into the same IR.
           </p>
 
+          <aside className="doc-disclaimer" role="note">
+            <span className="dev-disclaimer-tag">EXPERIMENTAL</span>
+            <span>
+              <code>ffimpl</code> is in early development (<code>v0.1.x</code>) and{" "}
+              <strong>not suitable for production repositories or unattended production deploys</strong>.
+              Test only on throwaway or isolated repos with strict <code>trust:</code> boundaries,
+              Draft PRs, and low USD budgets. See{" "}
+              <a
+                href="https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md"
+                target="_blank"
+                rel="noreferrer"
+              >
+                ROADMAP.md
+              </a>{" "}
+              for known limitations.
+            </span>
+          </aside>
+
           <pre className="doc-code-block">{`factory.yml  (declarative, diffable)     ──┐
 factory.ts   (CDK-style defineFactory)   ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / CloudEvents) ──▶ Plugins`}</pre>
 
@@ -210,7 +228,7 @@ npm run ffimpl -- watch examples/10-dark-factory-twins --interval 15
 npm run ffimpl -- approve ISS-1 examples/10-dark-factory-twins
 npm run ffimpl -- status  examples/10-dark-factory-twins
 
-# Bonus production chapters & CDK / DOT export:
+# Bonus real-world provider chapters & CDK / DOT export:
 npm run ffimpl -- doctor examples/08-github-and-llms
 npm run ffimpl -- plan   examples/cdk-example
 npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>

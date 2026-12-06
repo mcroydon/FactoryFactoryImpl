@@ -15,6 +15,7 @@ import {
   generateFactoryJsonSchema,
   parseFactoryObject,
   parseFactoryYaml,
+  resolveUnmetDependencies,
 } from "@ffimpl/core";
 import {
   createDefaultPluginRegistry,
@@ -100,6 +101,14 @@ function formatEventLine(ev: FactoryCloudEvent): string {
   switch (ev.type) {
     case "factory.issue.claimed":
       return `${C.bold}→ Claimed${C.reset} ${tag}${String(d.title ?? "")}`;
+    case "factory.issue.deferred":
+      return `${C.dim}⏳ Deferred${C.reset} ${tag}${String(d.title ?? "")} ${C.yellow}(waiting on ${((d.waitingOn as string[]) ?? []).join(", ")})${C.reset}`;
+    case "factory.post_merge.started":
+      return `${C.bold}→ Post-Merge${C.reset} ${C.cyan}${String(d.branch ?? "main")}${C.reset}${d.commitSha ? ` @ ${String(d.commitSha)}` : ""}${d.prNumber ? ` (PR #${String(d.prNumber)})` : ""}`;
+    case "factory.post_merge.completed":
+      return d.healthy
+        ? `${C.green}✓ Post-Merge Healthy${C.reset} (${String(d.stagesRun ?? 0)} stage(s) passed)`
+        : `${C.red}✗ Post-Merge Failed${C.reset}${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""}`;
     case "factory.sandbox.created": {
       const plugin = d.sandboxPlugin ? String(d.sandboxPlugin) : d.isolated ? "git-worktree" : "none";
       const dockerMeta =
@@ -182,6 +191,7 @@ ${C.bold}Usage:${C.reset}
   ffimpl run     [path] [--approve] [--max-issues N]     Reconcile backlog through the factory pipeline
   ffimpl tick    [path] [--approve]                      Reconcile a single backlog issue
   ffimpl watch   [path] [--interval 30] [--approve]      Run continuous Symphony-style reconciliation daemon
+  ffimpl post-merge [path] [--sha S] [--pr N]            Run post_merge gates/probes on main & file regressions
   ffimpl approve <issueId> [path] [--gate id] [--by me]  Record async human approval to resume an in_review issue
   ffimpl graph   [path] [--format mermaid|dot|json]      Export implicit topology graph
   ffimpl status  [path]                                  Inspect backlog, active leases, approvals, and USD cost
@@ -610,6 +620,9 @@ async function main(): Promise<void> {
     const plan = await engine.plan({ baseDir });
     console.log(`\n${C.bold}Factory Plan:${C.reset} ${C.cyan}${plan.factoryName}${C.reset} ${C.dim}(${path.relative(process.cwd(), filePath) || filePath})${C.reset}`);
     console.log(`${C.bold}Pipeline:${C.reset}     ${plan.graph.stages.join(" → ")}`);
+    if (config.post_merge.length > 0) {
+      console.log(`${C.bold}Post-Merge:${C.reset}   ${config.post_merge.map((s) => s.stage).join(" → ")}`);
+    }
     console.log(`${C.bold}Concurrency:${C.reset}  ${config.concurrency}`);
     console.log(`\n${C.bold}Providers Resolved:${C.reset}`);
     for (const p of plan.pluginsResolved) {
@@ -620,9 +633,9 @@ async function main(): Promise<void> {
       console.log(`\n${C.yellow}Warnings:${C.reset}`);
       for (const w of plan.warnings) console.log(`  ⚠ ${w}`);
     }
-    console.log(`\n${C.bold}Planned Actions (${plan.plannedActions.length} pending issue(s)):${C.reset}`);
+    console.log(`\n${C.bold}Planned Actions (${plan.plannedActions.length} claimable issue(s)):${C.reset}`);
     if (plan.plannedActions.length === 0) {
-      console.log(`  ${C.dim}No pending (todo) issues in backlog. Everything is converged.${C.reset}`);
+      console.log(`  ${C.dim}No claimable (todo) issues in backlog.${C.reset}`);
     } else {
       for (const a of plan.plannedActions) {
         console.log(
@@ -630,7 +643,51 @@ async function main(): Promise<void> {
         );
       }
     }
+    if (plan.deferredIssues.length > 0) {
+      console.log(`\n${C.bold}Deferred (${plan.deferredIssues.length} waiting on dependencies):${C.reset}`);
+      for (const d of plan.deferredIssues) {
+        console.log(
+          `  ${C.yellow}⏳${C.reset} ${d.issueId}: ${d.issueTitle} ${C.dim}[waiting on ${d.waitingOn.join(", ")}]${C.reset}`
+        );
+      }
+    }
     console.log("");
+    return;
+  }
+
+  if (cmd === "post-merge") {
+    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const report = await engine.runPostMerge({
+      baseDir,
+      commitSha: typeof flags.sha === "string" ? flags.sha : undefined,
+      prNumber: typeof flags.pr === "string" ? flags.pr : undefined,
+      openIssueOnFailure: !Boolean(flags["no-open-issue"]),
+      stateStore,
+      onEvent: (ev) => {
+        const line = formatEventLine(ev);
+        if (line) console.log(line);
+      },
+    });
+
+    const factoryDir = path.join(baseDir, ".factory");
+    await fs.mkdir(factoryDir, { recursive: true });
+    await fs.writeFile(
+      path.join(factoryDir, "events.jsonl"),
+      report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      "utf8"
+    );
+    await fs.writeFile(
+      path.join(factoryDir, "traces.otlp.json"),
+      JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
+      "utf8"
+    );
+
+    console.log(
+      `\n${C.bold}Post-Merge Summary:${C.reset} healthy=${report.healthy} stages=${report.stages.length} openedIssues=${report.openedIssueIds.length} releases=${report.releases.length}\n`
+    );
+    if (!report.healthy) {
+      process.exit(1);
+    }
     return;
   }
 
@@ -646,15 +703,17 @@ async function main(): Promise<void> {
 
     console.log(`\n${C.bold}Factory Status:${C.reset} ${C.cyan}${config.name}${C.reset}`);
     for (const issue of issues) {
+      const waitingOn = issue.status === "todo" ? resolveUnmetDependencies(issue, issues) : [];
       const color =
         issue.status === "done"
           ? C.green
-          : issue.status === "in_review"
+          : issue.status === "in_review" || waitingOn.length > 0
             ? C.yellow
             : issue.status === "blocked"
               ? C.red
               : C.cyan;
-      console.log(`  ${color}[${issue.status.padEnd(11)}]${C.reset} ${issue.id} — ${issue.title}`);
+      const waitTag = waitingOn.length > 0 ? ` ${C.dim}(waiting on ${waitingOn.join(", ")})${C.reset}` : "";
+      console.log(`  ${color}[${issue.status.padEnd(11)}]${C.reset} ${issue.id} — ${issue.title}${waitTag}`);
     }
 
     const activeLeases = Object.values(st.leases).filter((l) => Date.parse(l.expiresAt) > Date.now());

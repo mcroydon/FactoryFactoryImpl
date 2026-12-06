@@ -2,6 +2,10 @@
 
 A **first-principles, tool-agnostic software factory** built to help engineers understand how modern autonomous software factories ("neo-factories") work from the ground up — and how every primitive evolves directly from classic DevOps.
 
+> [!WARNING]
+> **Early development — not suitable for production use.**
+> `FactoryFactoryImpl` (`ffimpl`, `v0.1.x`) is an experimental reference implementation built for learning, prototyping, and isolated testing. Schemas, plugin APIs, and sandboxing guarantees are still evolving. Do not run it against production repositories or unattended production deployments; see [ROADMAP.md](./ROADMAP.md) for known limitations.
+
 **Live Interactive Story & Playground:** [https://mcroydon.github.io/FactoryFactoryImpl/](https://mcroydon.github.io/FactoryFactoryImpl/) — explore the interactive architecture comparator, edit `factory.yml` live with shareable permalinks, inject chaos faults, and run `@ffimpl/core` directly in your browser with zero setup.
 
 ## Core Idea

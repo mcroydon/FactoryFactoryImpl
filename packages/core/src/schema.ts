@@ -309,6 +309,13 @@ export const FactoryConfigSchema = z.object({
   budgets: BudgetsConfigSchema.optional(),
   trust: TrustConfigSchema.optional(),
   pipeline: z.array(PipelineStageSchema).min(1).describe("Ordered pipeline stages with optional bounded retry edges"),
+  post_merge: z
+    .array(PipelineStageSchema)
+    .default([])
+    .describe("Stages executed after a PR merges to default_branch (smoke tests, hidden holdouts, live probes, releases)"),
+  post_merge_on_failure: ProbeActionSchema.optional().describe(
+    "Action taken when a post_merge gate fails (defaults to opening a regression issue)"
+  ),
 });
 
 export type BacklogConfig = z.infer<typeof BacklogConfigSchema>;
@@ -628,6 +635,31 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
               },
             },
           },
+        },
+      },
+      post_merge: {
+        type: "array",
+        description: "Stages executed after a PR merges to default_branch (smoke gates, holdouts, probes, releases)",
+        items: {
+          type: "object",
+          required: ["stage"],
+          properties: {
+            stage: { type: "string", minLength: 1 },
+            worker: { type: "string" },
+            team: { type: "string" },
+            gate: { type: "string" },
+            gates: { type: "array", items: { type: "string" } },
+            target: { type: "string" },
+            probe: { type: "string" },
+          },
+        },
+      },
+      post_merge_on_failure: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["open-issue", "rollback", "notify"] },
+          labels: { type: "array", items: { type: "string" } },
+          priority: { type: "string", enum: ["low", "medium", "high", "critical"] },
         },
       },
     },

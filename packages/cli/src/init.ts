@@ -163,6 +163,15 @@ pipeline:
       feedback: true
   - stage: open-pr
     target: default
+
+post_merge:
+  - stage: smoke-test
+    gate: unit-tests
+
+post_merge_on_failure:
+  action: open-issue
+  labels: [regression, factory:ready]
+  priority: high
 `;
   }
 

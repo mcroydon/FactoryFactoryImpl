@@ -533,6 +533,22 @@ export function App() {
         </div>
       </header>
 
+      <div className="dev-disclaimer" role="note" aria-label="Early development notice">
+        <span className="dev-disclaimer-tag">EARLY DEVELOPMENT</span>
+        <span className="dev-disclaimer-text">
+          FactoryFactoryImpl (<code>ffimpl</code>) is an experimental, pre-1.0 reference
+          implementation built for learning and exploration —{" "}
+          <strong>not suitable for production use</strong>.{" "}
+          <a
+            href="https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Known limitations &amp; roadmap →
+          </a>
+        </span>
+      </div>
+
       {view.kind === "foundations" && <FoundationsView onSelectChapter={selectChapter} />}
 
       {view.kind === "bridge" && (

@@ -9,10 +9,12 @@ import {
   ProbePlugin,
   ProbeResult,
   ReleaseArtifact,
+  scrubHostEnv,
   TargetConfig,
   TargetPlugin,
   WorkspaceHandle,
 } from "@ffimpl/core";
+import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 
 const execAsync = promisify(exec);
 
@@ -110,11 +112,56 @@ export class LocalHealthProbePlugin implements ProbePlugin {
 
   async check(config: ProbeConfig, ctx: PluginContext, release: ReleaseArtifact): Promise<ProbeResult> {
     if (config.command) {
+      const scrub = ctx.trust?.scrub_host_env !== false;
+      const inDocker = ctx.sandbox?.plugin === "docker";
+      if (inDocker && ctx.sandbox) {
+        const workdir = ctx.sandbox.workdir ?? "/workspace";
+        const res = await runInWorkspaceSandbox(
+          {
+            id: `probe-${release.releaseId}`,
+            branch: release.branch,
+            path: release.location,
+            isolated: true,
+            changes: [],
+            sandbox: ctx.sandbox,
+          },
+          config.command,
+          {
+            ...(ctx.twinEnv ?? {}),
+            FACTORY_RELEASE_DIR: workdir,
+            FACTORY_RELEASE_ID: release.releaseId,
+          },
+          120_000,
+          scrub,
+          { workspaceReadOnly: true }
+        );
+        if (res.exitCode === 0) {
+          return {
+            healthy: true,
+            summary:
+              (res.stdout.trim() || `Probe command passed for ${release.releaseId}`) +
+              " (docker sandbox)",
+          };
+        }
+        const details = [res.stderr, res.stdout].filter(Boolean).join("\n").trim();
+        return {
+          healthy: false,
+          summary: `Health probe failed on ${release.releaseId} (docker sandbox)`,
+          details,
+          suggestedIssue: {
+            title: `[Regression] Post-merge probe failed on ${release.releaseId}`,
+            description: `Post-merge probe \`${config.command}\` failed inside Docker:\n\`\`\`\n${details.slice(0, 800)}\n\`\`\``,
+          },
+        };
+      }
+
+      const baseEnv = scrub ? scrubHostEnv(process.env) : { ...process.env };
       try {
         const { stdout } = await execAsync(config.command, {
           cwd: release.location,
           env: {
-            ...process.env,
+            ...baseEnv,
+            ...(ctx.twinEnv ?? {}),
             FACTORY_BASE_DIR: ctx.baseDir,
             FACTORY_RELEASE_DIR: release.location,
             FACTORY_RELEASE_ID: release.releaseId,

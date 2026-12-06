@@ -3,6 +3,7 @@ import { buildFactoryGraph, FactoryGraph } from "./graph.js";
 import {
   FeedbackItem,
   Issue,
+  parseIssueDependencies,
   PluginContext,
   PluginRegistry,
   ReleaseArtifact,
@@ -22,13 +23,77 @@ export interface PlannedAction {
   isolated: boolean;
 }
 
+export interface DeferredAction {
+  issueId: string;
+  issueTitle: string;
+  waitingOn: string[];
+}
+
 export interface FactoryPlan {
   factoryName: string;
   graph: FactoryGraph;
   pluginsResolved: Array<{ primitive: string; id: string; plugin: string; available: boolean }>;
   pendingIssues: Issue[];
   plannedActions: PlannedAction[];
+  deferredIssues: DeferredAction[];
   warnings: string[];
+}
+
+export interface PostMergeOptions {
+  baseDir?: string;
+  commitSha?: string;
+  prNumber?: string | number;
+  openIssueOnFailure?: boolean;
+  onEvent?: EventSink;
+  stateStore?: StateStore;
+}
+
+export interface PostMergeStageOutcome {
+  stage: string;
+  kind: "gate" | "probe" | "target";
+  passed: boolean;
+  reason: string;
+  openedIssueId?: string;
+}
+
+export interface PostMergeReport {
+  factoryName: string;
+  healthy: boolean;
+  commitSha?: string;
+  prNumber?: string;
+  stages: PostMergeStageOutcome[];
+  openedIssueIds: string[];
+  releases: ReleaseArtifact[];
+  events: readonly FactoryCloudEvent[];
+}
+
+/**
+ * Resolves which dependencies of `issue` are still open/unmet.
+ * Honors pre-resolved `issue.unmetDependencies` from remote trackers (e.g. GitHub API)
+ * and also checks `issue.dependsOn` + description `Depends on #N` against `allIssues`.
+ */
+export function resolveUnmetDependencies(issue: Issue, allIssues: Issue[]): string[] {
+  const unmet = new Set<string>(issue.unmetDependencies ?? []);
+  const byId = new Map<string, Issue>();
+  for (const item of allIssues) {
+    byId.set(item.id.toUpperCase(), item);
+  }
+
+  const hashPrefix = issue.id.startsWith("GH-") ? "GH-" : "ISS-";
+  const declared = new Set<string>([
+    ...(issue.dependsOn ?? []),
+    ...parseIssueDependencies(issue.description, hashPrefix),
+  ]);
+
+  for (const dep of declared) {
+    if (dep.toUpperCase() === issue.id.toUpperCase()) continue;
+    const found = byId.get(dep.toUpperCase());
+    if (found && found.status !== "done") {
+      unmet.add(found.id);
+    }
+  }
+
+  return [...unmet];
 }
 
 export interface IssueRunOutcome {
@@ -89,6 +154,7 @@ export class FactoryEngine {
       factoryName: this.config.name,
       mcpServers: this.config.mcp_servers,
       trust: this.config.trust,
+      sandbox: this.config.sandbox,
     };
 
     const pluginsResolved: FactoryPlan["pluginsResolved"] = [];
@@ -125,7 +191,23 @@ export class FactoryEngine {
 
     const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
     const allIssues = await backlogPlugin.list(this.config.backlog, ctx);
-    const pendingIssues = allIssues.filter((i) => i.status === "todo");
+    const todoIssues = allIssues.filter((i) => i.status === "todo");
+    const pendingIssues: Issue[] = [];
+    const deferredIssues: DeferredAction[] = [];
+
+    for (const issue of todoIssues) {
+      const waitingOn = resolveUnmetDependencies(issue, allIssues);
+      if (waitingOn.length > 0) {
+        deferredIssues.push({
+          issueId: issue.id,
+          issueTitle: issue.title,
+          waitingOn,
+        });
+      } else {
+        pendingIssues.push(issue);
+      }
+    }
+
     const maxIssues = this.config.budgets?.max_issues_per_run ?? 10;
 
     const plannedActions: PlannedAction[] = pendingIssues.slice(0, maxIssues).map((issue) => ({
@@ -141,6 +223,7 @@ export class FactoryEngine {
       pluginsResolved,
       pendingIssues,
       plannedActions,
+      deferredIssues,
       warnings: graph.warnings,
     };
   }
@@ -169,6 +252,7 @@ export class FactoryEngine {
       twinEnv,
       stateStore: options.stateStore,
       trust: this.config.trust,
+      sandbox: this.config.sandbox,
       humanApproval: options.humanApproval,
     };
 
@@ -235,6 +319,16 @@ export class FactoryEngine {
         for (const issue of currentIssues) {
           if (processedIds.has(issue.id)) continue;
           if (issue.status === "todo") {
+            const waitingOn = resolveUnmetDependencies(issue, currentIssues);
+            if (waitingOn.length > 0) {
+              processedIds.add(issue.id);
+              bus.emit(
+                "factory.issue.deferred",
+                { issueId: issue.id, title: issue.title, waitingOn },
+                issue.id
+              );
+              continue;
+            }
             candidates.push(issue);
           } else if (
             issue.status === "in_review" &&
@@ -993,6 +1087,380 @@ export class FactoryEngine {
       issueId
     );
     return targetIdx;
+  }
+
+  /**
+   * Executes declared `post_merge:` stages (smoke gates, hidden holdouts, live probes,
+   * and optional post-merge delivery targets) against a fresh checkout of `default_branch`.
+   *
+   * Automatically files a deduplicated `regression` issue back into the backlog when a
+   * post-merge gate or probe fails, closing the outer self-healing loop after PR merge.
+   */
+  async runPostMerge(options: PostMergeOptions = {}): Promise<PostMergeReport> {
+    const bus = new EventBus(`factory://${this.config.name}`);
+    if (options.onEvent) {
+      bus.subscribe(options.onEvent);
+    }
+
+    const stagesCfg = this.config.post_merge ?? [];
+    const defaultBranch = this.config.repo.default_branch ?? "main";
+    const commitSha = options.commitSha;
+    const prNumber = options.prNumber !== undefined ? String(options.prNumber) : undefined;
+    const openIssueOnFailure = options.openIssueOnFailure !== false;
+
+    bus.emit("factory.post_merge.started", {
+      factoryName: this.config.name,
+      branch: defaultBranch,
+      commitSha,
+      prNumber,
+      stageCount: stagesCfg.length,
+    });
+
+    if (stagesCfg.length === 0) {
+      bus.emit("factory.post_merge.completed", {
+        factoryName: this.config.name,
+        healthy: true,
+        stagesRun: 0,
+        openedIssueIds: [],
+      });
+      return {
+        factoryName: this.config.name,
+        healthy: true,
+        commitSha,
+        prNumber,
+        stages: [],
+        openedIssueIds: [],
+        releases: [],
+        events: bus.all(),
+      };
+    }
+
+    const twinEnv: Record<string, string> = {};
+    const runningTwins: TwinHandle[] = [];
+    const ctx: PluginContext = {
+      baseDir: options.baseDir ?? ".",
+      factoryName: this.config.name,
+      mcpServers: this.config.mcp_servers,
+      twinEnv,
+      stateStore: options.stateStore,
+      trust: this.config.trust,
+      sandbox: this.config.sandbox,
+    };
+
+    const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
+    const repoPlugin = this.registry.getRepo(this.config.repo.plugin);
+    const refLabel = commitSha ?? defaultBranch;
+    const syntheticIssue: Issue = {
+      id: `POST-MERGE-${refLabel.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12) || "MAIN"}`,
+      title: `Post-merge verification on ${defaultBranch}${prNumber ? ` (PR #${prNumber})` : ""}`,
+      description: `Automated post-merge verification for ${refLabel}`,
+      status: "in_progress",
+      labels: ["post-merge"],
+    };
+
+    const stageOutcomes: PostMergeStageOutcome[] = [];
+    const openedIssueIds: string[] = [];
+    const releases: ReleaseArtifact[] = [];
+    let healthy = true;
+
+    const openRegressionIfNotDuplicate = async (input: {
+      title: string;
+      description: string;
+      labels: string[];
+      priority: "low" | "medium" | "high" | "critical";
+      sourceStage: string;
+    }): Promise<string | undefined> => {
+      if (!openIssueOnFailure) return undefined;
+      const existing = await backlogPlugin.list(this.config.backlog, ctx).catch(() => []);
+      const dup = existing.find(
+        (i) =>
+          i.status !== "done" &&
+          i.title.trim().toLowerCase() === input.title.trim().toLowerCase()
+      );
+      if (dup) return dup.id;
+
+      const created = await backlogPlugin.create(this.config.backlog, ctx, {
+        title: input.title,
+        description: input.description,
+        labels: input.labels,
+        priority: input.priority,
+        status: "todo",
+        metadata: {
+          source: "post-merge",
+          sourceStage: input.sourceStage,
+          commitSha,
+          prNumber,
+        },
+      });
+      openedIssueIds.push(created.id);
+      bus.emit(
+        "factory.issue.opened",
+        {
+          issueId: created.id,
+          title: created.title,
+          labels: created.labels ?? [],
+          sourceStage: input.sourceStage,
+          commitSha,
+        },
+        created.id
+      );
+      return created.id;
+    };
+
+    let workspace: WorkspaceHandle | undefined;
+    try {
+      for (const [twinName, twinCfg] of Object.entries(this.config.twins ?? {})) {
+        const twinPlugin = this.registry.getTwin(twinCfg.plugin);
+        const handle = await twinPlugin.start(twinName, twinCfg, ctx);
+        runningTwins.push(handle);
+        Object.assign(twinEnv, handle.env);
+        bus.emit("factory.twin.started", {
+          twinName,
+          plugin: twinCfg.plugin,
+          url: handle.url,
+          envKeys: Object.keys(handle.env),
+        });
+      }
+
+      workspace = await repoPlugin.createWorkspace(
+        this.config.repo,
+        this.config.sandbox,
+        ctx,
+        syntheticIssue
+      );
+      if (!workspace.sandbox && this.config.sandbox) {
+        workspace = { ...workspace, sandbox: this.config.sandbox };
+      }
+      bus.emit(
+        "factory.sandbox.created",
+        {
+          workspaceId: workspace.id,
+          branch: workspace.branch,
+          isolated: workspace.isolated,
+          sandboxPlugin: workspace.sandbox?.plugin ?? (workspace.isolated ? "git-worktree" : "none"),
+          sandboxImage: workspace.sandbox?.image,
+          sandboxAgentImage: workspace.sandbox?.agent_image,
+          sandboxNetwork: workspace.sandbox?.network,
+          hasAgentsMd: Boolean(workspace.agentsMd),
+          hasCatalogInfo: Boolean(workspace.catalogInfo),
+        },
+        syntheticIssue.id
+      );
+
+      let activeRelease: ReleaseArtifact = {
+        releaseId: prNumber ? `${defaultBranch}@PR-${prNumber}` : `${defaultBranch}@${refLabel}`,
+        issueId: syntheticIssue.id,
+        branch: defaultBranch,
+        commitSha,
+        environment: defaultBranch,
+        location: workspace.path,
+        deployedAt: new Date().toISOString(),
+        summary: `Merged ${defaultBranch} (${refLabel})`,
+      };
+
+      const defaultFailAction = this.config.post_merge_on_failure ?? {
+        action: "open-issue" as const,
+        labels: ["regression", "factory:ready"],
+        priority: "high" as const,
+      };
+
+      for (const stage of stagesCfg) {
+        bus.emit("factory.stage.started", { stage: stage.stage, attempt: 1 }, syntheticIssue.id);
+
+        if (stage.gate || stage.gates) {
+          const gateIds = stage.gates ?? [stage.gate!];
+          let failed: { gateId: string; reason: string; details?: string } | null = null;
+
+          for (const gateId of gateIds) {
+            const gateCfg = this.config.gates[gateId];
+            const gatePlugin = this.registry.getGate(gateCfg.plugin);
+            const result = await gatePlugin.evaluate(
+              {
+                gateId,
+                config: gateCfg,
+                issue: syntheticIssue,
+                workspace,
+                attempt: 1,
+                tokensSpentOnIssue: 0,
+              },
+              ctx
+            );
+            bus.emit(
+              "factory.gate.evaluated",
+              {
+                stage: stage.stage,
+                gateId,
+                plugin: gateCfg.plugin,
+                hiddenFromWorkers: gateCfg.hidden_from_workers,
+                passed: result.passed,
+                needsHuman: Boolean(result.needsHuman),
+                reason: result.reason,
+                details: result.details,
+                metrics: result.metrics,
+                "gen_ai.operation.name": "evaluate",
+              },
+              syntheticIssue.id
+            );
+            if (!result.passed) {
+              failed = { gateId, reason: result.reason, details: result.details };
+              break;
+            }
+          }
+
+          if (failed) {
+            healthy = false;
+            let openedId: string | undefined;
+            if (defaultFailAction.action === "open-issue") {
+              openedId = await openRegressionIfNotDuplicate({
+                title: `[Regression] Post-merge gate "${failed.gateId}" failed on ${defaultBranch}${prNumber ? ` (PR #${prNumber})` : ""}`,
+                description: [
+                  `Post-merge verification gate \`${failed.gateId}\` failed on \`${defaultBranch}\`${commitSha ? ` at commit \`${commitSha}\`` : ""}${prNumber ? ` after merging PR #${prNumber}` : ""}.`,
+                  "",
+                  `**Reason:** ${failed.reason}`,
+                  failed.details ? `\n\`\`\`\n${failed.details}\n\`\`\`` : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+                labels: defaultFailAction.labels,
+                priority: defaultFailAction.priority,
+                sourceStage: stage.stage,
+              });
+            }
+            stageOutcomes.push({
+              stage: stage.stage,
+              kind: "gate",
+              passed: false,
+              reason: failed.reason,
+              openedIssueId: openedId,
+            });
+            bus.emit(
+              "factory.stage.completed",
+              { stage: stage.stage, passed: false, reason: failed.reason },
+              syntheticIssue.id
+            );
+            break;
+          }
+
+          stageOutcomes.push({
+            stage: stage.stage,
+            kind: "gate",
+            passed: true,
+            reason: `Passed [${gateIds.join(", ")}]`,
+          });
+          bus.emit("factory.stage.completed", { stage: stage.stage, passed: true }, syntheticIssue.id);
+          continue;
+        }
+
+        if (stage.probe) {
+          const probeCfg = this.config.probes[stage.probe];
+          const probePlugin = this.registry.getProbe(probeCfg.plugin);
+          const probeRes = await probePlugin.check(probeCfg, ctx, activeRelease);
+          bus.emit(
+            "factory.probe.evaluated",
+            {
+              stage: stage.stage,
+              probeId: stage.probe,
+              plugin: probeCfg.plugin,
+              releaseId: activeRelease.releaseId,
+              healthy: probeRes.healthy,
+              summary: probeRes.summary,
+              details: probeRes.details,
+            },
+            syntheticIssue.id
+          );
+
+          let openedId: string | undefined;
+          if (!probeRes.healthy) {
+            healthy = false;
+            if (probeCfg.on_failure.action === "open-issue") {
+              openedId = await openRegressionIfNotDuplicate({
+                title:
+                  probeRes.suggestedIssue?.title ??
+                  `[Regression] Post-merge probe "${stage.probe}" failed on ${defaultBranch}`,
+                description:
+                  probeRes.suggestedIssue?.description ??
+                  `Post-merge probe \`${stage.probe}\` failed on \`${defaultBranch}\`${commitSha ? ` (${commitSha})` : ""}:\n${probeRes.details ?? probeRes.summary}`,
+                labels: probeCfg.on_failure.labels,
+                priority: probeCfg.on_failure.priority,
+                sourceStage: stage.stage,
+              });
+            }
+          }
+
+          stageOutcomes.push({
+            stage: stage.stage,
+            kind: "probe",
+            passed: probeRes.healthy,
+            reason: probeRes.summary,
+            openedIssueId: openedId,
+          });
+          bus.emit(
+            "factory.stage.completed",
+            { stage: stage.stage, passed: probeRes.healthy, reason: probeRes.summary },
+            syntheticIssue.id
+          );
+          if (!probeRes.healthy) break;
+          continue;
+        }
+
+        if (stage.target) {
+          const targetCfg = this.resolveTarget(stage.target);
+          const targetPlugin = this.registry.getTarget(targetCfg.plugin);
+          const rel = await targetPlugin.deploy(targetCfg, ctx, syntheticIssue, workspace, commitSha);
+          activeRelease = rel;
+          releases.push(rel);
+          bus.emit(
+            "factory.deploy.completed",
+            {
+              stage: stage.stage,
+              target: stage.target,
+              plugin: targetCfg.plugin,
+              releaseId: rel.releaseId,
+              environment: rel.environment,
+              location: rel.location,
+              commitSha,
+            },
+            syntheticIssue.id
+          );
+          stageOutcomes.push({
+            stage: stage.stage,
+            kind: "target",
+            passed: true,
+            reason: rel.summary,
+          });
+          bus.emit("factory.stage.completed", { stage: stage.stage, passed: true }, syntheticIssue.id);
+        }
+      }
+    } finally {
+      if (workspace && this.config.sandbox?.cleanup !== false) {
+        await repoPlugin.cleanupWorkspace(this.config.repo, this.config.sandbox, ctx, workspace).catch(() => undefined);
+        bus.emit("factory.sandbox.cleaned", { workspaceId: workspace.id, branch: workspace.branch }, syntheticIssue.id);
+      }
+      for (const twin of runningTwins.reverse()) {
+        await twin.stop().catch(() => undefined);
+        bus.emit("factory.twin.stopped", { twinName: twin.name, plugin: twin.plugin });
+      }
+    }
+
+    bus.emit("factory.post_merge.completed", {
+      factoryName: this.config.name,
+      healthy,
+      commitSha,
+      prNumber,
+      stagesRun: stageOutcomes.length,
+      openedIssueIds,
+    });
+
+    return {
+      factoryName: this.config.name,
+      healthy,
+      commitSha,
+      prNumber,
+      stages: stageOutcomes,
+      openedIssueIds,
+      releases,
+      events: bus.all(),
+    };
   }
 
   private resolveTarget(targetName: string): TargetConfig {
