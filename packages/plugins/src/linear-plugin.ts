@@ -1,4 +1,11 @@
-import { BacklogConfig, BacklogPlugin, Issue, IssueStatus, PluginContext } from "@ffimpl/core";
+import {
+  BacklogConfig,
+  BacklogPlugin,
+  Issue,
+  IssueStatus,
+  parseIssueDependencies,
+  PluginContext,
+} from "@ffimpl/core";
 
 /**
  * Linear GraphQL Backlog Plugin (`plugin: linear`) — OpenAI Symphony pattern!
@@ -8,6 +15,14 @@ import { BacklogConfig, BacklogPlugin, Issue, IssueStatus, PluginContext } from 
  * progress comments, and creates sub-issues or auto-filed regressions.
  */
 
+interface LinearIssueRelationNode {
+  type: string;
+  issue: {
+    identifier: string;
+    state?: { type: string };
+  };
+}
+
 interface LinearIssueNode {
   id: string;
   identifier: string;
@@ -16,6 +31,7 @@ interface LinearIssueNode {
   priority: number;
   state: { id: string; name: string; type: string };
   labels: { nodes: Array<{ name: string }> };
+  inverseRelations?: { nodes: LinearIssueRelationNode[] };
 }
 
 interface LinearTeamState {
@@ -141,15 +157,58 @@ export class LinearBacklogPlugin implements BacklogPlugin {
             priority
             state { id name type }
             labels { nodes { name } }
+            inverseRelations {
+              nodes {
+                type
+                issue {
+                  identifier
+                  state { type }
+                }
+              }
+            }
           }
         }
       }`,
       { teamKey }
     );
 
+    const openIdentifiers = new Set(
+      data.issues.nodes
+        .filter((n) => n.state.type !== "completed")
+        .map((n) => n.identifier.toUpperCase())
+    );
+    const hashPrefix = `${teamKey.toUpperCase()}-`;
+
     const issues = data.issues.nodes.map((node) => {
       this.issueUuidByIdentifier.set(node.identifier, node.id);
       const labels = node.labels.nodes.map((l) => l.name);
+      const selfId = node.identifier.toUpperCase();
+
+      const dependsOnSet = new Set<string>();
+      const unmetSet = new Set<string>();
+
+      for (const rel of node.inverseRelations?.nodes ?? []) {
+        if (rel.type.toLowerCase() !== "blocks") continue;
+        const blockerId = rel.issue?.identifier?.toUpperCase();
+        if (!blockerId || blockerId === selfId) continue;
+        dependsOnSet.add(blockerId);
+        if (rel.issue.state?.type !== "completed") {
+          unmetSet.add(blockerId);
+        }
+      }
+
+      for (const parsedDep of parseIssueDependencies(node.description ?? "", hashPrefix)) {
+        const depId = parsedDep.toUpperCase();
+        if (depId === selfId) continue;
+        dependsOnSet.add(depId);
+        if (openIdentifiers.has(depId)) {
+          unmetSet.add(depId);
+        }
+      }
+
+      const dependsOn = [...dependsOnSet];
+      const unmetDependencies = [...unmetSet];
+
       return {
         id: node.identifier,
         title: node.title,
@@ -157,6 +216,8 @@ export class LinearBacklogPlugin implements BacklogPlugin {
         status: this.mapStateTypeToStatus(node.state.name, node.state.type),
         labels,
         priority: this.mapPriority(node.priority),
+        ...(dependsOn.length > 0 ? { dependsOn } : {}),
+        ...(unmetDependencies.length > 0 ? { unmetDependencies } : {}),
         metadata: { linearId: node.id, linearState: node.state.name },
       };
     });

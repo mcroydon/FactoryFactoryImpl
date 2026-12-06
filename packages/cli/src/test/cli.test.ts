@@ -109,7 +109,13 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       assert.match(pmRes.stdout, /Post-Merge Healthy/);
       assert.match(pmRes.stdout, /healthy=true/);
 
-      // 4) schema --out writes valid Draft 2020-12 JSON Schema
+      // 4) merge command on local-release target fails with a clear unsupported-target message
+      await assert.rejects(
+        () => runCli(["merge", "9", tmpDir]),
+        /does not support `merge`/
+      );
+
+      // 5) schema --out writes valid Draft 2020-12 JSON Schema
       const schemaOut = path.join(tmpDir, "schema.json");
       await runCli(["schema", "--out", schemaOut]);
       const parsed = JSON.parse(await fs.readFile(schemaOut, "utf8")) as { $schema?: string };

@@ -30,20 +30,29 @@ export interface Issue {
   labels?: string[];
   priority?: "low" | "medium" | "high" | "critical";
   parentId?: string;
-  /** Issue IDs that must be closed/done before this issue can be claimed (e.g. ["GH-1"] or ["ISS-1"]). */
+  /** Issue IDs that must be closed/done before this issue can be claimed (e.g. ["ISS-1"], ["ENG-42"], ["GH-1"]). */
   dependsOn?: string[];
-  /** Optional pre-resolved open/unmet dependencies populated by remote backlog adapters (e.g. GitHub Issues). */
+  /** Optional pre-resolved open/unmet dependencies populated by remote backlog adapters (e.g. GitHub, Linear). */
   unmetDependencies?: string[];
   spec?: Record<string, unknown>;
   metadata?: Record<string, unknown>;
 }
 
 /**
- * Parses issue dependency declarations from freeform Markdown descriptions:
- *   - "Depends on #1", "Depends on #1, #2"
- *   - "Blocked by #3", "Requires GH-4", "After ISS-2"
+ * Derives the tracker prefix from an issue ID so bare `#N` references resolve generically
+ * without hardcoding any single tracker (e.g. "ENG-42" -> "ENG-", "GH-5" -> "GH-", "ISS-1" -> "ISS-", "42" -> "").
  */
-export function parseIssueDependencies(text: string | undefined, hashPrefix = "GH-"): string[] {
+export function extractIssueIdPrefix(issueId: string): string {
+  const match = /^([A-Za-z][A-Za-z0-9]*-)/.exec(issueId.trim());
+  return match ? match[1].toUpperCase() : "";
+}
+
+/**
+ * Parses issue dependency declarations from freeform Markdown descriptions:
+ *   - "Depends on #1", "Depends on #1, #2" (expanded with `hashPrefix` when provided)
+ *   - "Blocked by ENG-3", "Requires GH-4", "After ISS-2"
+ */
+export function parseIssueDependencies(text: string | undefined, hashPrefix = ""): string[] {
   if (!text) return [];
   const deps = new Set<string>();
   const lineRe = /\b(?:depends\s+on|blocked\s+by|requires|after)\s*:?\s*([^\n]+)/gi;
@@ -253,6 +262,30 @@ export interface GatePlugin {
   evaluate(input: GateInput, ctx: PluginContext): Promise<GateResult>;
 }
 
+export interface TargetMergeInput {
+  config: TargetConfig;
+  ctx: PluginContext;
+  /** PR number (e.g. "9" or "#9"), issue ID (e.g. "GH-7"), or target-specific staged change ref */
+  ref: string;
+  mergeMethod?: "squash" | "merge" | "rebase";
+  deleteBranch?: boolean;
+  dryRun?: boolean;
+}
+
+export interface TargetMergeResult {
+  merged: boolean;
+  alreadyMerged?: boolean;
+  dryRun?: boolean;
+  ref: string;
+  prNumber?: number;
+  issueId?: string;
+  branch?: string;
+  baseBranch?: string;
+  commitSha?: string;
+  url?: string;
+  summary: string;
+}
+
 export interface TargetPlugin {
   readonly name: string;
   deploy(
@@ -262,6 +295,8 @@ export interface TargetPlugin {
     workspace: WorkspaceHandle,
     commitSha?: string
   ): Promise<ReleaseArtifact>;
+  /** Optional provider-neutral hook to land/merge a staged change (e.g. a Draft PR or MR). */
+  merge?(input: TargetMergeInput): Promise<TargetMergeResult>;
 }
 
 export interface ProbePlugin {

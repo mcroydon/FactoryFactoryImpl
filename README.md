@@ -22,6 +22,19 @@ factory.ts   (optional CDK-style defineFactory(...))    ──┼──▶ Canon
 
 ## Quickstart
 
+### Bootstrap in Any Repo via npm
+
+```bash
+npm install -D @ffimpl/cli
+npx ffimpl init --template github   # or `npx ffimpl init` for local-only mode
+npx ffimpl doctor                   # verify git, Docker, credentials, and CLI tools
+npx ffimpl plan                     # preview claimable & dependency-deferred issues
+npx ffimpl tick                     # claim 1 issue → sandbox → gates → Draft PR
+npx ffimpl merge <pr|issue>         # ready & merge PR, then run post_merge checks on main
+```
+
+### Build & Explore This Monorepo
+
 ```bash
 npm install
 npm run build
@@ -73,9 +86,9 @@ npm run ffimpl -- plan examples/cdk-example
 
 ## Monorepo Layout
 
-- `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
-- `packages/plugins` — Real local `git` / `git worktree`, `backlog.jsonl`, shell & live LLM workers, shell/holdout/policy/human gates, local releases, health probes, GitHub Issues adapter, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `approve`, `graph`, `status`, `schema`).
+- `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
+- `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers, shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, and stdio JSON-RPC 2.0 plugin bridge.
+- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `merge`, `post-merge`, `approve`, `graph`, `status`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
@@ -98,7 +111,7 @@ budgets:
 
 Additional built-in hardening:
 - **Ephemeral git auth:** `GitHubRepoPlugin` passes HTTPS tokens transiently via `git -c http.<origin>.extraheader=...` on `clone`/`fetch`/`push` only — tokens are never written to `.git/config`.
-- **Host credential scrubbing & hardened Docker:** Non-Docker shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker` runs with `--network none --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g`.
+- **Host credential scrubbing & hardened Docker:** Non-Docker shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker` (`node:26-alpine`) runs shell gates, hidden `holdout-suite` checks, and `local-health` probes with `--network none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g` (plus optional containerized CLI workers via `sandbox.agent_image` and an ephemeral host-side LLM egress proxy).
 - **Safe outputs backstop:** Keep `target.draft: true`, `auto_merge: false`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`.
 
 ## Hosting the Interactive Story

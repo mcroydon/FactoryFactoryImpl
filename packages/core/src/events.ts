@@ -18,6 +18,8 @@ export type FactoryEventType =
   | "factory.issue.completed"
   | "factory.issue.blocked"
   | "factory.issue.opened"
+  | "factory.merge.started"
+  | "factory.merge.completed"
   | "factory.post_merge.started"
   | "factory.post_merge.completed"
   | "factory.sandbox.created"

@@ -20,6 +20,8 @@ import {
   SandboxConfig,
   SkillDocument,
   TargetConfig,
+  TargetMergeInput,
+  TargetMergeResult,
   TargetPlugin,
   WorkspaceHandle,
 } from "@ffimpl/core";
@@ -634,6 +636,189 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       location: htmlUrl,
       deployedAt: new Date().toISOString(),
       summary: `${autoMerge ? "Merged" : draft ? "Opened draft" : "Opened"} PR #${prNumber} (${htmlUrl})`,
+    };
+  }
+
+  async merge(input: TargetMergeInput): Promise<TargetMergeResult> {
+    const token = await resolveGitHubToken();
+    if (!token) {
+      throw new Error("github-pr merge requires GITHUB_TOKEN / GH_TOKEN or `gh auth login`.");
+    }
+
+    const repo = resolveRepoSlug(input.config);
+    const apiBase = resolveGitHubApiBase(input.config);
+    const rawRef = input.ref.trim();
+    const configuredMethod =
+      input.config.merge_method === "merge" ||
+      input.config.merge_method === "rebase" ||
+      input.config.merge_method === "squash"
+        ? input.config.merge_method
+        : "squash";
+    const mergeMethod = input.mergeMethod ?? configuredMethod;
+
+    interface GitHubPullRecord {
+      number: number;
+      node_id?: string;
+      title: string;
+      body?: string | null;
+      state: string;
+      draft?: boolean;
+      merged?: boolean;
+      merged_at?: string | null;
+      merge_commit_sha?: string | null;
+      html_url: string;
+      head: { ref: string; sha: string; repo?: { full_name?: string } | null };
+      base: { ref: string };
+    }
+
+    let pr: GitHubPullRecord | undefined;
+    const prNumMatch = /^(?:PR\s*)?#?(\d+)$/i.exec(rawRef);
+
+    if (prNumMatch) {
+      pr = await githubFetch<GitHubPullRecord>(apiBase, token, `/repos/${repo}/pulls/${prNumMatch[1]}`);
+    } else {
+      const openPrs = await githubFetch<GitHubPullRecord[]>(
+        apiBase,
+        token,
+        `/repos/${repo}/pulls?state=open&per_page=100`
+      );
+      const upperRef = rawRef.toUpperCase();
+      const lowerRef = rawRef.toLowerCase();
+      const ghNum = /^GH-(\d+)$/i.exec(rawRef)?.[1];
+      const fixesRe = ghNum ? new RegExp(`(?:fixes|closes|resolves)\\s+#${ghNum}\\b`, "i") : null;
+
+      pr = openPrs.find(
+        (cand) =>
+          cand.head.ref.toLowerCase() === lowerRef ||
+          cand.title.toUpperCase().startsWith(`${upperRef}:`) ||
+          cand.head.ref.toLowerCase().startsWith(`factory/${lowerRef}-`) ||
+          (fixesRe ? fixesRe.test(cand.body ?? "") : false)
+      );
+
+      if (!pr) {
+        const available =
+          openPrs.length > 0
+            ? ` Open PRs: ${openPrs.map((p) => `#${p.number} (${p.title})`).join(", ")}`
+            : " No open PRs found.";
+        throw new Error(`No open GitHub PR matched "${rawRef}" in ${repo}.${available}`);
+      }
+    }
+
+    const issueId =
+      /^([A-Z]{2,10}-\d+):/.exec(pr.title)?.[1] ??
+      (/(?:fixes|closes|resolves)\s+#(\d+)\b/i.exec(pr.body ?? "")?.[1]
+        ? `GH-${/(?:fixes|closes|resolves)\s+#(\d+)\b/i.exec(pr.body ?? "")![1]}`
+        : undefined);
+
+    if (pr.merged || pr.merged_at) {
+      return {
+        merged: true,
+        alreadyMerged: true,
+        ref: `PR #${pr.number}`,
+        prNumber: pr.number,
+        issueId,
+        branch: pr.head.ref,
+        baseBranch: pr.base.ref,
+        commitSha: pr.merge_commit_sha ?? pr.head.sha,
+        url: pr.html_url,
+        summary: `PR #${pr.number} was already merged into ${pr.base.ref} (${pr.html_url})`,
+      };
+    }
+
+    if (pr.state !== "open") {
+      throw new Error(`PR #${pr.number} is ${pr.state} (not merged) and cannot be merged.`);
+    }
+
+    if (input.dryRun) {
+      const draftNote = pr.draft ? "mark ready for review and " : "";
+      return {
+        merged: false,
+        dryRun: true,
+        ref: `PR #${pr.number}`,
+        prNumber: pr.number,
+        issueId,
+        branch: pr.head.ref,
+        baseBranch: pr.base.ref,
+        commitSha: pr.head.sha,
+        url: pr.html_url,
+        summary: `[dry-run] Would ${draftNote}${mergeMethod}-merge PR #${pr.number} (${pr.head.ref} → ${pr.base.ref})`,
+      };
+    }
+
+    if (pr.draft) {
+      if (!pr.node_id) {
+        throw new Error(`PR #${pr.number} is a draft and missing node_id required to mark ready for review.`);
+      }
+      const graphqlUrl = `${apiBase.replace(/\/$/, "")}/graphql`;
+      const gqlRes = await fetch(graphqlUrl, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: "application/vnd.github+json",
+          "content-type": "application/json",
+          "user-agent": "FactoryFactoryImpl",
+        },
+        body: JSON.stringify({
+          query: `mutation MarkPullRequestReadyForReview($id: ID!) {
+            markPullRequestReadyForReview(input: { pullRequestId: $id }) {
+              pullRequest { id isDraft }
+            }
+          }`,
+          variables: { id: pr.node_id },
+        }),
+      });
+      if (!gqlRes.ok) {
+        const text = await gqlRes.text();
+        throw new Error(`GitHub GraphQL markPullRequestReadyForReview failed (HTTP ${gqlRes.status}): ${text}`);
+      }
+      const gqlJson = (await gqlRes.json()) as { errors?: Array<{ message: string }> };
+      if (gqlJson.errors?.length) {
+        throw new Error(
+          `GitHub refused to mark PR #${pr.number} ready for review: ${gqlJson.errors.map((e) => e.message).join("; ")}`
+        );
+      }
+    }
+
+    const mergeRes = await githubFetch<{ sha?: string; merged?: boolean; message?: string }>(
+      apiBase,
+      token,
+      `/repos/${repo}/pulls/${pr.number}/merge`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ merge_method: mergeMethod }),
+      }
+    );
+
+    if (mergeRes.merged === false) {
+      throw new Error(`GitHub refused to merge PR #${pr.number}: ${mergeRes.message ?? "unknown reason"}`);
+    }
+
+    const shouldDeleteBranch =
+      input.deleteBranch !== false &&
+      pr.head.ref !== pr.base.ref &&
+      (!pr.head.repo?.full_name || pr.head.repo.full_name.toLowerCase() === repo.toLowerCase());
+
+    if (shouldDeleteBranch) {
+      const encodedRef = pr.head.ref
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+      await githubFetch(apiBase, token, `/repos/${repo}/git/refs/heads/${encodedRef}`, {
+        method: "DELETE",
+      }).catch(() => undefined);
+    }
+
+    const commitSha = mergeRes.sha ? mergeRes.sha.slice(0, 7) : undefined;
+    return {
+      merged: true,
+      ref: `PR #${pr.number}`,
+      prNumber: pr.number,
+      issueId,
+      branch: pr.head.ref,
+      baseBranch: pr.base.ref,
+      commitSha: mergeRes.sha,
+      url: pr.html_url,
+      summary: `Merged PR #${pr.number} (${mergeMethod}) ${pr.head.ref} → ${pr.base.ref}${commitSha ? ` (${commitSha})` : ""} (${pr.html_url})`,
     };
   }
 }

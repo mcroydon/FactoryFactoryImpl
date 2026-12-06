@@ -219,6 +219,10 @@ npm install -D @ffimpl/cli
 npx ffimpl init --template github   # or \`npx ffimpl init\` for local-only mode
 npx ffimpl doctor && npx ffimpl plan && npx ffimpl tick
 
+# Land a reviewed Draft PR (marks ready, merges, cleans branch, runs post_merge on main):
+npx ffimpl merge <pr-or-issue>      # e.g. \`npx ffimpl merge 9\` or \`npx ffimpl merge GH-7\`
+npx ffimpl post-merge               # or run post_merge gates/probes standalone (e.g. from CI)
+
 # Or explore the bundled chapter examples in this repo:
 npm run ffimpl -- plan  examples/03-verification-loop
 npm run ffimpl -- run   examples/03-verification-loop

@@ -35,11 +35,17 @@ Remaining sandbox work:
 - [ ] **Zero-trust pluggable sandbox backends:** First-class sandbox plugins for Rootless Podman, macOS lightweight VMs (Apple `container` / Virtualization.framework), and cloud microVMs (Firecracker, E2B, Modal, Cloudflare Sandbox).
 - [ ] **Shallow-clone / container-native `.git` handling:** Support running git commands cleanly inside containers without referencing host `.git/worktrees/*` paths.
 
-### 2. Durable Runtime & Economics
-- **`SqliteStateStore` (and optional Postgres adapter):** ACID leases with heartbeats/TTL expiry, multi-host `ffimpl watch` safety, and queryable run history.
-- **Rolling spend & blast-radius limits:** `budgets.max_cost_usd_per_day`, `max_wall_time_ms`, and `max_files_changed` enforced inside `FactoryEngine`.
-- **Speculative merge queue & auto-rebase:** Automatically rebase/re-verify `factory/*` branches when `main` advances mid-run.
-- **Deterministic replay & benchmark harness (`ffimpl replay` / `ffimpl bench`):** Record LLM/tool/gate boundaries so failed runs can be replayed deterministically against new prompts, models, or harnesses to measure pass rate, latency, and USD/issue.
+### 2. Post-Merge Lifecycle, Queue Progression & Durable Runtime
+Progress made:
+- [x] **Tracker-agnostic issue dependency queues:** `Issue.dependsOn` / `unmetDependencies` with automatic deferral (`factory.issue.deferred`) and unblocking across local JSONL, GitHub Issues (`Depends on #N`), and Linear native `blocks` relations.
+- [x] **Post-merge verification (`post_merge:` & `ffimpl post-merge`):** Run gates, smoke probes, and release targets on `main` after landing a PR, with deduplicated auto-regression issue filing on failure.
+- [x] **CLI landing (`ffimpl merge <pr|issue>`):** Provider-neutral `TargetPlugin.merge()` hook (implemented for `github-pr` with GraphQL draft-to-ready, squash/merge/rebase, branch cleanup, and automatic `post_merge` chaining).
+
+Remaining runtime & economics work:
+- [ ] **`SqliteStateStore` (and optional Postgres adapter):** ACID leases with heartbeats/TTL expiry, multi-host `ffimpl watch` safety, and queryable run history.
+- [ ] **Rolling spend & blast-radius limits:** `budgets.max_cost_usd_per_day`, `max_wall_time_ms`, and `max_files_changed` enforced inside `FactoryEngine`.
+- [ ] **Speculative merge queue & auto-rebase:** Automatically rebase/re-verify `factory/*` branches when `main` advances mid-run.
+- [ ] **Deterministic replay & benchmark harness (`ffimpl replay` / `ffimpl bench`):** Record LLM/tool/gate boundaries so failed runs can be replayed deterministically against new prompts, models, or harnesses to measure pass rate, latency, and USD/issue.
 
 ### 3. Ecosystem, Tooling & Spec
 - **Multi-target transpiler (`ffimpl export`):** Compile a single `factory.yml` into native GitHub Actions workflows, Docker Compose stacks for Digital Twins, or Temporal workflow skeletons.

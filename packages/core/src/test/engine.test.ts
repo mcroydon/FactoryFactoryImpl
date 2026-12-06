@@ -4,10 +4,12 @@ import {
   defineFactory,
   exportGraphToDot,
   exportGraphToMermaid,
+  extractIssueIdPrefix,
   FactoryEngine,
   generateFactoryJsonSchema,
   parseFactoryYaml,
   parseIssueDependencies,
+  resolveUnmetDependencies,
   VirtualFactoryWorld,
   createVirtualPluginRegistry,
 } from "../index.js";
@@ -283,10 +285,39 @@ pipeline:
     assert.equal(wHardened.getUncaughtChaosFindings().length, 0);
   });
 
-  it("defers issues with unmet Depends on #N dependencies and auto-unblocks once resolved", async () => {
+  it("defers issues with unmet dependencies across tracker-agnostic ID formats and auto-unblocks once resolved", async () => {
+    assert.equal(extractIssueIdPrefix("ENG-42"), "ENG-");
+    assert.equal(extractIssueIdPrefix("GH-5"), "GH-");
+    assert.equal(extractIssueIdPrefix("ISS-1"), "ISS-");
+    assert.equal(extractIssueIdPrefix("42"), "");
+
     assert.deepEqual(
       parseIssueDependencies("Depends on #1, #2\nBlocked by ISS-9", "GH-"),
       ["GH-1", "GH-2", "ISS-9"]
+    );
+    assert.deepEqual(
+      parseIssueDependencies("Depends on #1\nBlocked by ENG-9"),
+      ["1", "ENG-9"]
+    );
+    assert.deepEqual(
+      resolveUnmetDependencies(
+        { id: "ENG-2", title: "Follow-up", description: "Depends on #1", status: "todo" },
+        [
+          { id: "ENG-1", title: "Base", description: "", status: "todo" },
+          { id: "ENG-2", title: "Follow-up", description: "Depends on #1", status: "todo" },
+        ]
+      ),
+      ["ENG-1"]
+    );
+    assert.deepEqual(
+      resolveUnmetDependencies(
+        { id: "2", title: "Numeric follow-up", description: "Depends on #1", status: "todo" },
+        [
+          { id: "1", title: "Numeric base", description: "", status: "todo" },
+          { id: "2", title: "Numeric follow-up", description: "Depends on #1", status: "todo" },
+        ]
+      ),
+      ["1"]
     );
 
     const cfg = defineFactory({
@@ -368,5 +399,71 @@ pipeline:
     assert.equal(second.healthy, false);
     assert.equal(second.openedIssueIds.length, 0);
     assert.equal(unhealthyWorld.issues.length, 1);
+  });
+
+  it("merges via provider-neutral TargetPlugin.merge and chains post_merge automatically", async () => {
+    const cfg = defineFactory({
+      name: "merge-chain-factory",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      target: { plugin: "mock-pr" },
+      pipeline: [{ stage: "verify", gate: "tests" }],
+      post_merge: [{ stage: "verify-main", gate: "tests" }],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "workshop",
+      issues: [],
+      files: { "src/greet.js": `export function greet(name = "world") { return \`Hello, \${name}!\`; }\n` },
+    });
+    const registry = createVirtualPluginRegistry(world);
+    registry.registerTarget({
+      name: "mock-pr",
+      async deploy() {
+        throw new Error("not used");
+      },
+      async merge(input) {
+        return {
+          merged: !input.dryRun,
+          dryRun: input.dryRun,
+          ref: `PR #9`,
+          prNumber: 9,
+          issueId: "GH-7",
+          branch: "factory/gh-7-abc",
+          baseBranch: "main",
+          commitSha: "deadbeef",
+          summary: input.dryRun ? "[dry-run] Would merge PR #9" : "Merged PR #9",
+        };
+      },
+    });
+
+    const engine = new FactoryEngine(cfg, registry);
+
+    // Dry-run does not trigger post_merge
+    const dry = await engine.merge({ ref: "GH-7", dryRun: true });
+    assert.equal(dry.result.merged, false);
+    assert.equal(dry.result.dryRun, true);
+    assert.equal(dry.postMerge, undefined);
+
+    // Real merge emits merge events and runs post_merge automatically
+    const real = await engine.merge({ ref: "GH-7", mergeMethod: "squash" });
+    assert.equal(real.result.merged, true);
+    assert.equal(real.result.prNumber, 9);
+    assert.ok(real.postMerge);
+    assert.equal(real.postMerge.healthy, true);
+    assert.ok(real.events.some((e) => e.type === "factory.merge.completed"));
+    assert.ok(real.events.some((e) => e.type === "factory.post_merge.completed"));
+
+    // Targets without merge() fail with a clear error
+    const unsupportedCfg = defineFactory({
+      ...cfg,
+      target: { plugin: "local-release" },
+    });
+    await assert.rejects(
+      () => new FactoryEngine(unsupportedCfg, registry).merge({ ref: "9" }),
+      /does not support `merge`/
+    );
   });
 });

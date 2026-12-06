@@ -103,6 +103,14 @@ function formatEventLine(ev: FactoryCloudEvent): string {
       return `${C.bold}→ Claimed${C.reset} ${tag}${String(d.title ?? "")}`;
     case "factory.issue.deferred":
       return `${C.dim}⏳ Deferred${C.reset} ${tag}${String(d.title ?? "")} ${C.yellow}(waiting on ${((d.waitingOn as string[]) ?? []).join(", ")})${C.reset}`;
+    case "factory.merge.started":
+      return `${C.bold}→ Merging${C.reset} ${C.cyan}${String(d.ref ?? "")}${C.reset}${d.dryRun ? ` ${C.yellow}(dry-run)${C.reset}` : ""} ${C.dim}(via ${String(d.plugin ?? "target")})${C.reset}`;
+    case "factory.merge.completed":
+      return d.dryRun
+        ? `${C.yellow}○${C.reset} ${String(d.summary ?? "")}`
+        : d.merged
+          ? `${C.green}⎇${C.reset} ${String(d.summary ?? "")}`
+          : `${C.red}✗${C.reset} ${String(d.summary ?? "")}`;
     case "factory.post_merge.started":
       return `${C.bold}→ Post-Merge${C.reset} ${C.cyan}${String(d.branch ?? "main")}${C.reset}${d.commitSha ? ` @ ${String(d.commitSha)}` : ""}${d.prNumber ? ` (PR #${String(d.prNumber)})` : ""}`;
     case "factory.post_merge.completed":
@@ -157,6 +165,15 @@ function formatEventLine(ev: FactoryCloudEvent): string {
   }
 }
 
+const BOOLEAN_FLAGS = new Set([
+  "approve",
+  "force",
+  "dry-run",
+  "no-post-merge",
+  "no-delete-branch",
+  "no-open-issue",
+]);
+
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
@@ -164,7 +181,16 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg.startsWith("--")) {
+      const eqIdx = arg.indexOf("=");
+      if (eqIdx > 2) {
+        flags[arg.slice(2, eqIdx)] = arg.slice(eqIdx + 1);
+        continue;
+      }
       const key = arg.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
         flags[key] = next;
@@ -184,18 +210,20 @@ function printHelp(): void {
 ${C.bold}ffimpl${C.reset} — First-principles, tool-agnostic software factory CLI
 
 ${C.bold}Usage:${C.reset}
-  ffimpl init    [dir] [--template local|github] [--repo owner/name] [--worker ...] [--actor user]
-                                                         Scaffold factory.yml, AGENTS.md, and .gitignore
-  ffimpl doctor  [path]                                  Check environment, credentials, Docker, and CLI binaries
-  ffimpl plan    [path]                                  Validate config, resolve plugins, preview execution plan
-  ffimpl run     [path] [--approve] [--max-issues N]     Reconcile backlog through the factory pipeline
-  ffimpl tick    [path] [--approve]                      Reconcile a single backlog issue
-  ffimpl watch   [path] [--interval 30] [--approve]      Run continuous Symphony-style reconciliation daemon
-  ffimpl post-merge [path] [--sha S] [--pr N]            Run post_merge gates/probes on main & file regressions
-  ffimpl approve <issueId> [path] [--gate id] [--by me]  Record async human approval to resume an in_review issue
-  ffimpl graph   [path] [--format mermaid|dot|json]      Export implicit topology graph
-  ffimpl status  [path]                                  Inspect backlog, active leases, approvals, and USD cost
-  ffimpl schema  [--out file]                            Print or write JSON Schema (Draft 2020-12) for factory.yml
+  ffimpl init       [dir] [--template local|github] [--repo owner/name] [--worker ...] [--actor user]
+                                                             Scaffold factory.yml, AGENTS.md, and .gitignore
+  ffimpl doctor     [path]                                   Check environment, credentials, Docker, and CLI binaries
+  ffimpl plan       [path]                                   Validate config, resolve plugins, preview execution plan
+  ffimpl run        [path] [--approve] [--max-issues N]      Reconcile backlog through the factory pipeline
+  ffimpl tick       [path] [--approve]                       Reconcile a single backlog issue
+  ffimpl watch      [path] [--interval 30] [--approve]       Run continuous Symphony-style reconciliation daemon
+  ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
+                                                             Ready & merge a staged PR via target plugin, then run post_merge
+  ffimpl post-merge [path] [--sha S] [--pr N]                Run post_merge gates/probes on main & file regressions
+  ffimpl approve    <issueId> [path] [--gate id] [--by me]   Record async human approval to resume an in_review issue
+  ffimpl graph      [path] [--format mermaid|dot|json]       Export implicit topology graph
+  ffimpl status     [path]                                   Inspect backlog, active leases, approvals, and USD cost
+  ffimpl schema     [--out file]                             Print or write JSON Schema (Draft 2020-12) for factory.yml
 `);
 }
 
@@ -597,7 +625,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { config, filePath, baseDir } = await loadFactoryConfig(positional[0]);
+  if (cmd === "merge" && !positional[0]) {
+    throw new Error(
+      "Usage: ffimpl merge <pr-number|issue-id> [path] [--method squash|merge|rebase] [--no-post-merge] [--no-delete-branch] [--dry-run]"
+    );
+  }
+
+  const configPathArg = cmd === "merge" ? positional[1] : positional[0];
+  const { config, filePath, baseDir } = await loadFactoryConfig(configPathArg);
 
   const registry = createDefaultPluginRegistry();
   await loadExternalPlugins(config, registry, baseDir);
@@ -652,6 +687,57 @@ async function main(): Promise<void> {
       }
     }
     console.log("");
+    return;
+  }
+
+  if (cmd === "merge") {
+    const ref = positional[0]!;
+    const methodFlag = typeof flags.method === "string" ? flags.method : undefined;
+    if (methodFlag && methodFlag !== "squash" && methodFlag !== "merge" && methodFlag !== "rebase") {
+      throw new Error(`Invalid --method "${methodFlag}". Expected "squash", "merge", or "rebase".`);
+    }
+    const dryRun = Boolean(flags["dry-run"]);
+    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const report = await engine.merge({
+      baseDir,
+      ref,
+      target: typeof flags.target === "string" ? flags.target : undefined,
+      mergeMethod: methodFlag as "squash" | "merge" | "rebase" | undefined,
+      deleteBranch: !Boolean(flags["no-delete-branch"]),
+      dryRun,
+      runPostMerge: !Boolean(flags["no-post-merge"]),
+      openIssueOnFailure: !Boolean(flags["no-open-issue"]),
+      stateStore,
+      onEvent: (ev) => {
+        const line = formatEventLine(ev);
+        if (line) console.log(line);
+      },
+    });
+
+    if (!dryRun) {
+      const factoryDir = path.join(baseDir, ".factory");
+      await fs.mkdir(factoryDir, { recursive: true });
+      await fs.writeFile(
+        path.join(factoryDir, "events.jsonl"),
+        report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(factoryDir, "traces.otlp.json"),
+        JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
+        "utf8"
+      );
+    }
+
+    const pmSummary = report.postMerge
+      ? ` postMerge=${report.postMerge.healthy ? "healthy" : "FAILED"}`
+      : "";
+    console.log(
+      `\n${C.bold}Merge Summary:${C.reset} ref=${report.result.ref} merged=${report.result.merged}${dryRun ? " (dry-run)" : ""}${pmSummary}\n`
+    );
+    if (report.postMerge && !report.postMerge.healthy) {
+      process.exit(1);
+    }
     return;
   }
 

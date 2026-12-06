@@ -1,6 +1,7 @@
 import { EventBus, EventSink, FactoryCloudEvent } from "./events.js";
 import { buildFactoryGraph, FactoryGraph } from "./graph.js";
 import {
+  extractIssueIdPrefix,
   FeedbackItem,
   Issue,
   parseIssueDependencies,
@@ -8,6 +9,7 @@ import {
   PluginRegistry,
   ReleaseArtifact,
   SkillDocument,
+  TargetMergeResult,
   TwinHandle,
   WorkspaceHandle,
 } from "./plugins.js";
@@ -67,10 +69,36 @@ export interface PostMergeReport {
   events: readonly FactoryCloudEvent[];
 }
 
+export interface MergeOptions {
+  baseDir?: string;
+  /** Target name from factory.yml (default "default") */
+  target?: string;
+  /** PR number (e.g. "9" or "#9") or issue ID (e.g. "GH-7") */
+  ref: string;
+  mergeMethod?: "squash" | "merge" | "rebase";
+  deleteBranch?: boolean;
+  dryRun?: boolean;
+  /** Automatically run `post_merge` stages after merging (default true when `post_merge` is configured) */
+  runPostMerge?: boolean;
+  /** Whether a failed post_merge stage may open a regression issue (default true) */
+  openIssueOnFailure?: boolean;
+  stateStore?: StateStore;
+  onEvent?: EventSink;
+}
+
+export interface MergeReport {
+  factoryName: string;
+  ref: string;
+  target: string;
+  result: TargetMergeResult;
+  postMerge?: PostMergeReport;
+  events: readonly FactoryCloudEvent[];
+}
+
 /**
  * Resolves which dependencies of `issue` are still open/unmet.
- * Honors pre-resolved `issue.unmetDependencies` from remote trackers (e.g. GitHub API)
- * and also checks `issue.dependsOn` + description `Depends on #N` against `allIssues`.
+ * Honors pre-resolved `issue.unmetDependencies` from remote trackers (e.g. GitHub, Linear)
+ * and also checks `issue.dependsOn` + description dependency references against `allIssues`.
  */
 export function resolveUnmetDependencies(issue: Issue, allIssues: Issue[]): string[] {
   const unmet = new Set<string>(issue.unmetDependencies ?? []);
@@ -79,7 +107,7 @@ export function resolveUnmetDependencies(issue: Issue, allIssues: Issue[]): stri
     byId.set(item.id.toUpperCase(), item);
   }
 
-  const hashPrefix = issue.id.startsWith("GH-") ? "GH-" : "ISS-";
+  const hashPrefix = extractIssueIdPrefix(issue.id);
   const declared = new Set<string>([
     ...(issue.dependsOn ?? []),
     ...parseIssueDependencies(issue.description, hashPrefix),
@@ -1460,6 +1488,94 @@ export class FactoryEngine {
       openedIssueIds,
       releases,
       events: bus.all(),
+    };
+  }
+
+  /**
+   * Land/merge a staged change (e.g. a Draft PR or MR) via the configured target plugin,
+   * and optionally run `post_merge` verification immediately on the landed commit.
+   */
+  async merge(options: MergeOptions): Promise<MergeReport> {
+    const baseDir = options.baseDir ?? ".";
+    const targetName = options.target ?? "default";
+    const targetCfg = this.resolveTarget(targetName);
+    const targetPlugin = this.registry.getTarget(targetCfg.plugin);
+    if (!targetPlugin.merge) {
+      throw new Error(
+        `Target plugin "${targetCfg.plugin}" does not support \`merge\` (available for PR/MR targets such as \`github-pr\`).`
+      );
+    }
+
+    const ctx: PluginContext = {
+      baseDir,
+      factoryName: this.config.name,
+      trust: this.config.trust,
+    };
+    const bus = new EventBus(`ffimpl://${this.config.name}`);
+    if (options.onEvent) bus.subscribe(options.onEvent);
+
+    bus.emit("factory.merge.started", {
+      factoryName: this.config.name,
+      ref: options.ref,
+      target: targetName,
+      plugin: targetCfg.plugin,
+      mergeMethod: options.mergeMethod,
+      dryRun: Boolean(options.dryRun),
+    });
+
+    const result = await targetPlugin.merge({
+      config: targetCfg,
+      ctx,
+      ref: options.ref,
+      mergeMethod: options.mergeMethod,
+      deleteBranch: options.deleteBranch,
+      dryRun: options.dryRun,
+    });
+
+    bus.emit(
+      "factory.merge.completed",
+      {
+        factoryName: this.config.name,
+        ref: result.ref,
+        merged: result.merged,
+        alreadyMerged: Boolean(result.alreadyMerged),
+        dryRun: Boolean(result.dryRun),
+        prNumber: result.prNumber,
+        issueId: result.issueId,
+        branch: result.branch,
+        baseBranch: result.baseBranch,
+        commitSha: result.commitSha,
+        url: result.url,
+        summary: result.summary,
+      },
+      result.issueId ?? result.ref
+    );
+
+    let postMerge: PostMergeReport | undefined;
+    const shouldRunPostMerge =
+      result.merged &&
+      !result.dryRun &&
+      options.runPostMerge !== false &&
+      Boolean(this.config.post_merge && this.config.post_merge.length > 0);
+
+    if (shouldRunPostMerge) {
+      postMerge = await this.runPostMerge({
+        baseDir,
+        commitSha: result.commitSha,
+        prNumber: result.prNumber ? String(result.prNumber) : undefined,
+        openIssueOnFailure: options.openIssueOnFailure,
+        stateStore: options.stateStore,
+        onEvent: options.onEvent,
+      });
+    }
+
+    return {
+      factoryName: this.config.name,
+      ref: options.ref,
+      target: targetName,
+      result,
+      postMerge,
+      events: postMerge ? [...bus.all(), ...postMerge.events] : bus.all(),
     };
   }
 

@@ -15,7 +15,8 @@ import {
 } from "@ffimpl/core";
 import { buildDockerRunArgs, runInWorkspaceSandbox } from "../docker-sandbox.js";
 import { CliAgentWorkerPlugin, shouldContainerizeCliWorker } from "../cli-agent-worker.js";
-import { GitHubIssuesBacklogPlugin } from "../github-plugin.js";
+import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin } from "../github-plugin.js";
+import { LinearBacklogPlugin } from "../linear-plugin.js";
 import { HoldoutSuiteGatePlugin, HumanGatePlugin } from "../local-gate.js";
 import { LocalGitRepoPlugin } from "../local-git.js";
 
@@ -416,6 +417,171 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       const afterClose = await backlog.list(cfg, ctx);
       assert.deepEqual(afterClose[0].dependsOn, ["GH-1"]);
       assert.equal(afterClose[0].unmetDependencies, undefined);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    }
+  });
+
+  it("resolves native Linear inverseRelations (blocks) and Markdown fallback dependencies", async () => {
+    const originalFetch = globalThis.fetch;
+    const prevKey = process.env.LINEAR_API_KEY;
+    process.env.LINEAR_API_KEY = "lin_api_test_key";
+    let blockerStateType = "started";
+
+    globalThis.fetch = async (): Promise<Response> =>
+      jsonResponse({
+        data: {
+          issues: {
+            nodes: [
+              {
+                id: "uuid-1",
+                identifier: "ENG-1",
+                title: "Build core parser",
+                description: "Foundational task",
+                priority: 2,
+                state: { id: "st-1", name: "Todo", type: "unstarted" },
+                labels: { nodes: [{ name: "factory:ready" }] },
+                inverseRelations: { nodes: [] },
+              },
+              {
+                id: "uuid-2",
+                identifier: "ENG-2",
+                title: "Build CLI on top",
+                description: "Also depends on #1",
+                priority: 2,
+                state: { id: "st-1", name: "Todo", type: "unstarted" },
+                labels: { nodes: [{ name: "factory:ready" }] },
+                inverseRelations: {
+                  nodes: [
+                    {
+                      type: "blocks",
+                      issue: { identifier: "ENG-9", state: { type: blockerStateType } },
+                    },
+                    {
+                      type: "related",
+                      issue: { identifier: "ENG-99", state: { type: "unstarted" } },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      });
+
+    try {
+      const backlog = new LinearBacklogPlugin();
+      const cfg = { plugin: "linear", team: "ENG", labels: ["factory:ready"] };
+      const ctx = { baseDir: ".", factoryName: "linear-test" };
+
+      const whileBlocked = await backlog.list(cfg, ctx);
+      const eng2 = whileBlocked.find((i) => i.id === "ENG-2")!;
+      assert.deepEqual(eng2.dependsOn, ["ENG-9", "ENG-1"]);
+      assert.deepEqual(eng2.unmetDependencies, ["ENG-9", "ENG-1"]);
+
+      // Once cross-team/native blocker ENG-9 completes, only open ENG-1 remains unmet
+      blockerStateType = "completed";
+      const partiallyUnblocked = await backlog.list(cfg, ctx);
+      const eng2After = partiallyUnblocked.find((i) => i.id === "ENG-2")!;
+      assert.deepEqual(eng2After.dependsOn, ["ENG-9", "ENG-1"]);
+      assert.deepEqual(eng2After.unmetDependencies, ["ENG-1"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevKey === undefined) delete process.env.LINEAR_API_KEY;
+      else process.env.LINEAR_API_KEY = prevKey;
+    }
+  });
+
+  it("marks Draft PR ready via GraphQL, squash-merges, and deletes remote branch in GitHubPullRequestTargetPlugin.merge", async () => {
+    const originalFetch = globalThis.fetch;
+    const prevToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "ghp_test_merge_token";
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    let isDraft = true;
+    let isMerged = false;
+
+    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" ? init.body : undefined;
+      calls.push({ method, url, body });
+
+      if (url.endsWith("/graphql")) {
+        isDraft = false;
+        return jsonResponse({
+          data: { markPullRequestReadyForReview: { pullRequest: { id: "PR_node_9", isDraft: false } } },
+        });
+      }
+      if (method === "GET" && url.includes("/pulls?state=open")) {
+        return jsonResponse([
+          {
+            number: 9,
+            node_id: "PR_node_9",
+            title: "GH-7: Add findings reporters",
+            body: "Fixes #7",
+            state: "open",
+            draft: isDraft,
+            merged: isMerged,
+            html_url: "https://github.com/acme/repo/pull/9",
+            head: { ref: "factory/gh-7-s76t7u", sha: "abc1111", repo: { full_name: "acme/repo" } },
+            base: { ref: "main" },
+          },
+        ]);
+      }
+      if (method === "GET" && url.endsWith("/pulls/9")) {
+        return jsonResponse({
+          number: 9,
+          node_id: "PR_node_9",
+          title: "GH-7: Add findings reporters",
+          body: "Fixes #7",
+          state: isMerged ? "closed" : "open",
+          draft: isDraft,
+          merged: isMerged,
+          merge_commit_sha: isMerged ? "9999999abcdef" : null,
+          html_url: "https://github.com/acme/repo/pull/9",
+          head: { ref: "factory/gh-7-s76t7u", sha: "abc1111", repo: { full_name: "acme/repo" } },
+          base: { ref: "main" },
+        });
+      }
+      if (method === "PUT" && url.endsWith("/pulls/9/merge")) {
+        isMerged = true;
+        return jsonResponse({ sha: "9999999abcdef", merged: true, message: "Pull Request successfully merged" });
+      }
+      if (method === "DELETE" && url.endsWith("/git/refs/heads/factory/gh-7-s76t7u")) {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected GitHub call: ${method} ${url}`);
+    };
+
+    try {
+      const target = new GitHubPullRequestTargetPlugin();
+      const cfg = { plugin: "github-pr", environment: "local", repo: "acme/repo", base: "main", draft: true };
+      const ctx = { baseDir: ".", factoryName: "linkrot-patrol" };
+
+      // 1) dry-run resolves by issue ID GH-7 without mutating
+      const dry = await target.merge({ config: cfg, ctx, ref: "GH-7", dryRun: true });
+      assert.equal(dry.merged, false);
+      assert.equal(dry.dryRun, true);
+      assert.equal(dry.prNumber, 9);
+      assert.equal(dry.issueId, "GH-7");
+      assert.equal(calls.length, 1);
+
+      // 2) real merge marks draft ready, squash-merges, and deletes branch
+      const res = await target.merge({ config: cfg, ctx, ref: "GH-7" });
+      assert.equal(res.merged, true);
+      assert.equal(res.prNumber, 9);
+      assert.equal(res.issueId, "GH-7");
+      assert.equal(res.commitSha, "9999999abcdef");
+      assert.ok(calls.some((c) => c.url.endsWith("/graphql") && c.body?.includes("markPullRequestReadyForReview")));
+      assert.ok(calls.some((c) => c.method === "PUT" && c.url.endsWith("/pulls/9/merge") && c.body?.includes("squash")));
+      assert.ok(calls.some((c) => c.method === "DELETE" && c.url.endsWith("/git/refs/heads/factory/gh-7-s76t7u")));
+
+      // 3) calling merge again on PR #9 is idempotent
+      const again = await target.merge({ config: cfg, ctx, ref: "#9" });
+      assert.equal(again.merged, true);
+      assert.equal(again.alreadyMerged, true);
     } finally {
       globalThis.fetch = originalFetch;
       if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
