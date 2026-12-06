@@ -5,9 +5,11 @@ import {
   FeedbackItem,
   Issue,
   parseIssueDependencies,
+  parseScoutProposals,
   PluginContext,
   PluginRegistry,
   ReleaseArtifact,
+  ScoutProposal,
   SkillDocument,
   TargetMergeResult,
   TwinHandle,
@@ -118,6 +120,41 @@ export interface ProbeRunReport {
   healthy: boolean;
   checks: ProbeCheckOutcome[];
   openedIssueIds: string[];
+  events: readonly FactoryCloudEvent[];
+}
+
+export interface ScoutRunOptions {
+  baseDir?: string;
+  /** Preview proposals without creating backlog issues or advancing cooldown */
+  dryRun?: boolean;
+  /** Bypass `cooldown_minutes` check (useful for manual `ffimpl scout --force`) */
+  force?: boolean;
+  /** Override `scout.mode` ("propose" or "auto") for this run */
+  mode?: "propose" | "auto";
+  /** Optional pre-read contents of `scout.sources` (injected by CLI so core stays browser-safe) */
+  sourceContents?: Record<string, string>;
+  stateStore?: StateStore;
+  onEvent?: EventSink;
+}
+
+export interface ScoutCreatedIssue {
+  id: string;
+  title: string;
+  priority: "low" | "medium" | "high" | "critical";
+  labels: string[];
+  rationale?: string;
+}
+
+export interface ScoutRunReport {
+  factoryName: string;
+  mode: "propose" | "auto";
+  dryRun: boolean;
+  skipped: boolean;
+  skipReason?: string;
+  proposals: ScoutProposal[];
+  createdIssues: ScoutCreatedIssue[];
+  tokensUsed: number;
+  costUsd: number;
   events: readonly FactoryCloudEvent[];
 }
 
@@ -2018,6 +2055,385 @@ export class FactoryEngine {
       healthy,
       checks,
       openedIssueIds,
+      events: bus.all(),
+    };
+  }
+
+  /**
+   * Proactive read-only discovery loop (`ffimpl scout` / `ffimpl watch --scout-on-idle`).
+   * Inspects north-star sources (`ROADMAP.md`, `README.md`, telemetry traces) and the codebase
+   * via an existing worker in `readOnly: true` mode, deduplicates against open/completed/prior
+   * titles, and files bounded `factory:proposed` (or `factory:ready` in `auto` mode) issues.
+   */
+  async runScout(options: ScoutRunOptions = {}): Promise<ScoutRunReport> {
+    const scoutCfg = this.config.scout;
+    if (!scoutCfg) {
+      throw new Error("No `scout:` configuration found in factory.yml. Add a `scout: { worker: ... }` block first.");
+    }
+    const workerCfg = this.config.workers[scoutCfg.worker];
+    if (!workerCfg) {
+      throw new Error(`Scout references unknown worker "${scoutCfg.worker}".`);
+    }
+
+    const baseDir = options.baseDir ?? ".";
+    const mode = options.mode ?? scoutCfg.mode;
+    const dryRun = Boolean(options.dryRun);
+    const bus = new EventBus(`ffimpl://${this.config.name}`);
+    if (options.onEvent) bus.subscribe(options.onEvent);
+
+    const budgets = this.config.budgets ?? {
+      max_tokens_per_run: 100_000,
+      max_issues_per_run: 10,
+      max_stage_executions: 50,
+    };
+
+    const skip = (reason: string, emitBudgetHalt = false): ScoutRunReport => {
+      if (emitBudgetHalt) {
+        bus.emit("factory.budget.halted", { factoryName: this.config.name, kind: "scout_guard", reason });
+      } else {
+        bus.emit("factory.scout.skipped", { factoryName: this.config.name, mode, reason });
+      }
+      return {
+        factoryName: this.config.name,
+        mode,
+        dryRun,
+        skipped: true,
+        skipReason: reason,
+        proposals: [],
+        createdIssues: [],
+        tokensUsed: 0,
+        costUsd: 0,
+        events: bus.all(),
+      };
+    };
+
+    // 1. Enforce persistent spend & failure circuit breakers + cooldown before invoking any LLM
+    let persistedState: Awaited<ReturnType<StateStore["load"]>> | undefined;
+    if (options.stateStore) {
+      persistedState = await options.stateStore.load(this.config.name);
+      if (budgets.max_cost_usd_per_day !== undefined) {
+        const dailySpent = computeRollingSpendUsd(persistedState);
+        if (dailySpent >= budgets.max_cost_usd_per_day) {
+          return skip(
+            `Rolling 24h USD budget cap reached ($${dailySpent.toFixed(4)} >= $${budgets.max_cost_usd_per_day.toFixed(2)})`,
+            true
+          );
+        }
+      }
+      if (budgets.max_consecutive_failures !== undefined) {
+        const streak = countRecentConsecutiveFailures(persistedState);
+        if (streak >= budgets.max_consecutive_failures) {
+          return skip(
+            `Circuit breaker tripped after ${streak} consecutive failed/blocked issue(s)`,
+            true
+          );
+        }
+      }
+      if (!options.force && scoutCfg.cooldown_minutes > 0 && persistedState.lastScoutAt) {
+        const elapsedMs = Date.now() - Date.parse(persistedState.lastScoutAt);
+        const cooldownMs = scoutCfg.cooldown_minutes * 60_000;
+        if (!Number.isNaN(elapsedMs) && elapsedMs < cooldownMs) {
+          const remainMin = Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 60_000));
+          return skip(`Scout cooldown active (${remainMin}m remaining; pass --force to override)`);
+        }
+      }
+    }
+
+    const ctx: PluginContext = {
+      baseDir,
+      factoryName: this.config.name,
+      trust: this.config.trust,
+      sandbox: this.config.sandbox,
+      stateStore: options.stateStore,
+    };
+
+    const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
+    const repoPlugin = this.registry.getRepo(this.config.repo.plugin);
+    const workerPlugin = this.registry.getWorker(workerCfg.plugin);
+
+    const effectiveLabels =
+      mode === "auto"
+        ? (scoutCfg.auto_labels && scoutCfg.auto_labels.length > 0
+            ? scoutCfg.auto_labels
+            : this.config.backlog.labels && this.config.backlog.labels.length > 0
+              ? this.config.backlog.labels
+              : ["factory:ready"])
+        : scoutCfg.proposal_labels;
+
+    // 2. Inspect existing open backlog & open proposals to enforce `max_open_proposals` + anti-churn dedup
+    const readyIssues = await backlogPlugin.list(this.config.backlog, ctx);
+    const sameLabelFilter =
+      JSON.stringify([...(this.config.backlog.labels ?? [])].sort()) ===
+      JSON.stringify([...effectiveLabels].sort());
+    const proposalIssues = sameLabelFilter
+      ? readyIssues
+      : await backlogPlugin
+          .list({ ...this.config.backlog, labels: effectiveLabels }, ctx)
+          .catch(() => [] as Issue[]);
+
+    const openProposalCount = proposalIssues.filter(
+      (i) =>
+        i.status !== "done" &&
+        effectiveLabels.every((lbl) => (i.labels ?? []).includes(lbl))
+    ).length;
+
+    if (openProposalCount >= scoutCfg.max_open_proposals) {
+      return skip(
+        `Open proposal cap reached (${openProposalCount}/${scoutCfg.max_open_proposals} open issue(s) with [${effectiveLabels.join(", ")}])`
+      );
+    }
+
+    const remainingSlots = Math.min(
+      scoutCfg.max_proposals_per_run,
+      scoutCfg.max_open_proposals - openProposalCount
+    );
+
+    const knownOpenById = new Map<string, Issue>();
+    for (const i of [...readyIssues, ...proposalIssues]) {
+      if (i.status !== "done") knownOpenById.set(i.id, i);
+    }
+    const knownOpen = [...knownOpenById.values()];
+    const recentHistoryTitles = (persistedState?.history ?? []).slice(-30).map((h) => h.title);
+    const priorScoutedTitles = persistedState?.scoutedTitles ?? [];
+
+    const seenTitles = new Set<string>([
+      ...knownOpen.map((i) => i.title.trim().toLowerCase()),
+      ...recentHistoryTitles.map((t) => t.trim().toLowerCase()),
+      ...priorScoutedTitles.map((t) => t.trim().toLowerCase()),
+    ]);
+
+    bus.emit("factory.scout.started", {
+      factoryName: this.config.name,
+      workerId: scoutCfg.worker,
+      mode,
+      dryRun,
+      sources: scoutCfg.sources,
+      maxProposals: remainingSlots,
+    });
+
+    const maxDiffLimit = Object.values(this.config.gates ?? {})
+      .map((g) => (typeof g.max_diff_lines === "number" ? g.max_diff_lines : undefined))
+      .find((n) => n !== undefined);
+
+    const sourceSections: string[] = [];
+    for (const src of scoutCfg.sources) {
+      const content = options.sourceContents?.[src];
+      if (content && content.trim()) {
+        sourceSections.push(`### ${src}\n\`\`\`\n${content.slice(0, 6000)}\n\`\`\``);
+      }
+    }
+
+    const scoutPrompt = [
+      `You are the read-only Backlog Scout for software factory "${this.config.name}".`,
+      `Your job is to answer: "What are the highest-leverage next issues we should work on?"`,
+      "",
+      `## Rules`,
+      `- DO NOT modify, create, or delete any files and DO NOT run shell commands.`,
+      `- Propose between 0 and ${remainingSlots} tightly scoped, high-value issues grounded in the repository, its docs/roadmap, and real codebase gaps.`,
+      maxDiffLimit
+        ? `- Keep every proposed issue comfortably under ${maxDiffLimit} diff lines with clear deterministic test requirements.`
+        : `- Keep every proposed issue tightly scoped with clear deterministic test requirements.`,
+      `- Never propose changes to protected files (${(this.config.trust?.deny_paths ?? []).join(", ") || "factory.yml, AGENTS.md, .github/workflows/**"}).`,
+      `- Never duplicate any open, recently completed, or previously proposed issue listed below.`,
+      `- If the roadmap/codebase has no high-leverage work right now, return {"proposals": []}.`,
+      scoutCfg.instructions ? `- Additional guidance: ${scoutCfg.instructions}` : "",
+      "",
+      `## Declared Sources to Inspect (${scoutCfg.sources.join(", ")})`,
+      sourceSections.length > 0
+        ? sourceSections.join("\n\n")
+        : `Inspect these files in the workspace if present: ${scoutCfg.sources.join(", ")}.`,
+      "",
+      `## Currently Open Issues (${knownOpen.length})`,
+      knownOpen.length > 0
+        ? knownOpen.map((i) => `- [${i.id}] (${i.status}) ${i.title}`).join("\n")
+        : "- (none)",
+      "",
+      `## Recently Completed / Previously Proposed Titles (do not duplicate)`,
+      recentHistoryTitles.length + priorScoutedTitles.length > 0
+        ? [...new Set([...recentHistoryTitles, ...priorScoutedTitles])].slice(-40).map((t) => `- ${t}`).join("\n")
+        : "- (none)",
+      "",
+      `## Required Output Format`,
+      `Return ONLY valid JSON matching this schema (no markdown commentary outside the JSON):`,
+      `{`,
+      `  "proposals": [`,
+      `    {`,
+      `      "title": "Concise imperative issue title",`,
+      `      "description": "Actionable spec with target files, behavior, and deterministic test expectations.",`,
+      `      "priority": "low | medium | high | critical",`,
+      `      "dependsOn": ["optional existing issue ID or earlier proposal title in this list"],`,
+      `      "rationale": "1-sentence explanation of why this is the highest-leverage next step"`,
+      `    }`,
+      `  ]`,
+      `}`,
+    ]
+      .filter((line) => line !== "")
+      .join("\n");
+
+    const syntheticIssue: Issue = {
+      id: `SCOUT-${Date.now().toString(36)}`,
+      title: `Scout next backlog work for ${this.config.name}`,
+      description: scoutPrompt,
+      status: "in_progress",
+    };
+
+    let workspace: WorkspaceHandle | undefined;
+    let tokensUsed = 0;
+    let costUsd = 0;
+    let proposals: ScoutProposal[] = [];
+    const createdIssues: ScoutCreatedIssue[] = [];
+
+    try {
+      workspace = await repoPlugin.createWorkspace(
+        this.config.repo,
+        this.config.sandbox,
+        ctx,
+        syntheticIssue
+      );
+      if (!workspace.sandbox && this.config.sandbox) {
+        workspace = { ...workspace, sandbox: this.config.sandbox };
+      }
+
+      bus.emit("factory.worker.invoked", {
+        stage: "scout",
+        workerId: scoutCfg.worker,
+        plugin: workerCfg.plugin,
+        attempt: 1,
+        readOnly: true,
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": scoutCfg.worker,
+        "gen_ai.request.model": workerCfg.model ?? workerCfg.plugin,
+      });
+
+      const workerRes = await workerPlugin.execute(
+        {
+          issue: syntheticIssue,
+          workspace,
+          attempt: 1,
+          feedback: [],
+          skills: [],
+          workerId: scoutCfg.worker,
+          config: workerCfg,
+          readOnly: true,
+        },
+        ctx
+      );
+
+      tokensUsed = workerRes.tokensUsed.input + workerRes.tokensUsed.output;
+      costUsd = estimateCostUsd(
+        workerRes.model ?? workerCfg.model,
+        workerRes.tokensUsed.input,
+        workerRes.tokensUsed.output
+      );
+
+      bus.emit("factory.worker.completed", {
+        stage: "scout",
+        workerId: scoutCfg.worker,
+        summary: workerRes.summary.slice(0, 240),
+        filesChanged: 0,
+        "gen_ai.usage.input_tokens": workerRes.tokensUsed.input,
+        "gen_ai.usage.output_tokens": workerRes.tokensUsed.output,
+        "gen_ai.usage.cost_usd": costUsd,
+      });
+
+      const parsed = parseScoutProposals(workerRes.rawOutput ?? workerRes.summary, remainingSlots * 2);
+      const deduped: ScoutProposal[] = [];
+      for (const p of parsed) {
+        const norm = p.title.trim().toLowerCase();
+        if (seenTitles.has(norm)) continue;
+        seenTitles.add(norm);
+        deduped.push(p);
+        if (deduped.length >= remainingSlots) break;
+      }
+      proposals = deduped;
+
+      if (!dryRun && proposals.length > 0) {
+        const createdIdByTitle = new Map<string, string>();
+        for (const p of proposals) {
+          const depLines: string[] = [];
+          for (const rawDep of p.dependsOn ?? []) {
+            const matchedId = createdIdByTitle.get(rawDep.trim().toLowerCase()) ?? rawDep.trim();
+            const ghNum = /^GH-(\d+)$/i.exec(matchedId)?.[1];
+            const formatted = ghNum ? `#${ghNum}` : matchedId;
+            if (!new RegExp(`depends\\s+on\\s+${formatted.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i").test(p.description)) {
+              depLines.push(`Depends on ${formatted}`);
+            }
+          }
+
+          const fullDescription = [
+            ...depLines,
+            depLines.length > 0 ? "" : "",
+            p.description,
+            p.rationale ? `\n---\n*Scout rationale:* ${p.rationale}` : "",
+          ]
+            .filter((line, idx, arr) => !(line === "" && (idx === 0 || arr[idx - 1] === "")))
+            .join("\n");
+
+          const labels = [...new Set([...effectiveLabels, ...(p.labels ?? [])])];
+          const priority = p.priority ?? "medium";
+          const created = await backlogPlugin.create(this.config.backlog, ctx, {
+            title: p.title,
+            description: fullDescription,
+            labels,
+            priority,
+          });
+          createdIdByTitle.set(p.title.trim().toLowerCase(), created.id);
+          createdIssues.push({
+            id: created.id,
+            title: created.title,
+            priority,
+            labels,
+            rationale: p.rationale,
+          });
+          bus.emit(
+            "factory.issue.opened",
+            {
+              issueId: created.id,
+              title: created.title,
+              sourceStage: "scout",
+              labels,
+            },
+            created.id
+          );
+        }
+      }
+
+      if (!dryRun && options.stateStore?.recordScoutRun) {
+        await options.stateStore.recordScoutRun(
+          this.config.name,
+          createdIssues.map((c) => c.title)
+        );
+      }
+    } finally {
+      if (workspace && this.config.sandbox?.cleanup !== false) {
+        await repoPlugin.cleanupWorkspace(this.config.repo, this.config.sandbox, ctx, workspace).catch(() => undefined);
+        bus.emit(
+          "factory.sandbox.cleaned",
+          { workspaceId: workspace.id, branch: workspace.branch },
+          syntheticIssue.id
+        );
+      }
+    }
+
+    bus.emit("factory.scout.completed", {
+      factoryName: this.config.name,
+      mode,
+      dryRun,
+      proposedCount: proposals.length,
+      createdIds: createdIssues.map((c) => c.id),
+      tokensUsed,
+      costUsd,
+    });
+
+    return {
+      factoryName: this.config.name,
+      mode,
+      dryRun,
+      skipped: false,
+      proposals,
+      createdIssues,
+      tokensUsed,
+      costUsd,
       events: bus.all(),
     };
   }

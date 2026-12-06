@@ -3,7 +3,7 @@
 Provider plugins for **[FactoryFactoryImpl](https://github.com/mcroydon/FactoryFactoryImpl)** (`@ffimpl/core`).
 
 > [!WARNING]
-> **Early development — not suitable for production use.** `@ffimpl/plugins` (`v0.1.x`) is experimental pre-1.0 software for learning and isolated repositories. See [ROADMAP.md](https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md) for known limitations.
+> **Early development — not suitable for production use.** `@ffimpl/plugins` (`v0.x`) is experimental pre-1.0 software for learning and isolated repositories. See [ROADMAP.md](https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md) for known limitations.
 
 - **Backlogs:** `local-jsonl`, `github-issues` (with public-repo `trust:` actor authorization & `Depends on #N` dependency resolution), `linear` (with native `blocks` relations + Markdown fallback)
 - **Repos & Sandboxes:** `local-git` + `git worktree` (serialized merge queue & symlink escape guard), `github` (ephemeral HTTPS auth — never writes tokens to `.git/config`), hardened `docker` (`node:26-alpine`, `--network none --read-only --cap-drop=ALL`, optional `agent_image` + ephemeral host LLM egress proxy)

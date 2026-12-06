@@ -14,7 +14,12 @@ import {
   VirtualFactoryWorld,
 } from "@ffimpl/core";
 import { buildDockerRunArgs, runInWorkspaceSandbox } from "../docker-sandbox.js";
-import { CliAgentWorkerPlugin, shouldContainerizeCliWorker } from "../cli-agent-worker.js";
+import {
+  buildCliAgentCommand,
+  CliAgentWorkerPlugin,
+  DEFAULT_CLAUDE_READONLY_TOOLS,
+  shouldContainerizeCliWorker,
+} from "../cli-agent-worker.js";
 import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin } from "../github-plugin.js";
 import { LinearBacklogPlugin } from "../linear-plugin.js";
 import { HoldoutSuiteGatePlugin, HumanGatePlugin } from "../local-gate.js";
@@ -664,5 +669,18 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
       else process.env.GITHUB_TOKEN = prevToken;
     }
+  });
+
+  it("strips edit/write permissions in buildCliAgentCommand when readOnly is true (scout mode)", () => {
+    const claudeRo = buildCliAgentCommand("claude-code", "scout prompt", {}, { readOnly: true });
+    assert.ok(claudeRo.args.includes("--restricted"));
+    assert.ok(claudeRo.args.includes(DEFAULT_CLAUDE_READONLY_TOOLS));
+    assert.ok(!claudeRo.args.includes("acceptEdits"));
+    assert.ok(!claudeRo.args.some((a) => a.includes("Edit") || a.includes("Write") || a.includes("Bash")));
+
+    const codexRo = buildCliAgentCommand("codex", "scout prompt", {}, { readOnly: true });
+    assert.ok(codexRo.args.includes("--sandbox"));
+    assert.ok(codexRo.args.includes("read-only"));
+    assert.ok(!codexRo.args.includes("--full-auto"));
   });
 });

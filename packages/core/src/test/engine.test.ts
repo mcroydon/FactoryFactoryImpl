@@ -12,6 +12,7 @@ import {
   MemoryStateStore,
   parseFactoryYaml,
   parseIssueDependencies,
+  parseScoutProposals,
   resolveUnmetDependencies,
   VirtualFactoryWorld,
   createVirtualPluginRegistry,
@@ -718,5 +719,103 @@ pipeline:
     assert.equal(haltedFail.outcomes.length, 0);
     assert.match(haltedFail.haltedReason ?? "", /Circuit breaker tripped/);
     assert.ok(haltedFail.events.some((e) => e.type === "factory.budget.halted"));
+  });
+
+  it("runs read-only scout proposals with intra-batch Depends on wiring, anti-churn dedup, cooldown, and open-cap enforcement", async () => {
+    const fenced = parseScoutProposals(
+      'Here are the next tasks:\n```json\n{"proposals":[{"title":"Add SARIF formatter","description":"Export formatSarif()","priority":"high"}]}\n```'
+    );
+    assert.equal(fenced.length, 1);
+    assert.equal(fenced[0].title, "Add SARIF formatter");
+    assert.equal(fenced[0].priority, "high");
+
+    const cfg = defineFactory({
+      name: "scout-factory",
+      backlog: { plugin: "local-jsonl", labels: ["factory:ready"] },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      pipeline: [{ stage: "code", worker: "coder" }],
+      scout: {
+        worker: "coder",
+        sources: ["ROADMAP.md"],
+        mode: "propose",
+        proposal_labels: ["factory:proposed"],
+        max_open_proposals: 2,
+        max_proposals_per_run: 2,
+        cooldown_minutes: 60,
+      },
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      issues: [
+        { id: "ISS-1", title: "Already open task", description: "Open", status: "todo", labels: ["factory:ready"] },
+      ],
+      files: { "ROADMAP.md": "# Roadmap\n- SARIF output\n- CLI --sarif flag\n" },
+    });
+
+    let sawReadOnly = false;
+    const registry = createVirtualPluginRegistry(world);
+    registry.registerWorker({
+      name: "coding-agent",
+      async execute(input) {
+        sawReadOnly = Boolean(input.readOnly);
+        return {
+          summary: "Scout proposed 2 tasks",
+          rawOutput: JSON.stringify({
+            proposals: [
+              { title: "Already open task", description: "Should be deduped!", priority: "low" },
+              {
+                title: "Add SARIF output formatter",
+                description: "Implement src/sarif.js + tests.",
+                priority: "high",
+                rationale: "Next unchecked item in ROADMAP.md",
+              },
+              {
+                title: "Wire --format sarif into CLI",
+                description: "Connect src/sarif.js to src/cli.js.",
+                priority: "medium",
+                dependsOn: ["Add SARIF output formatter"],
+              },
+            ],
+          }),
+          changes: [],
+          tokensUsed: { input: 500, output: 180 },
+          model: "mock-sonnet",
+        };
+      },
+    });
+
+    const store = new MemoryStateStore();
+    const engine = new FactoryEngine(cfg, registry);
+
+    // 1) Dry-run previews deduped proposals without creating issues or triggering cooldown
+    const dry = await engine.runScout({ dryRun: true, stateStore: store });
+    assert.equal(sawReadOnly, true);
+    assert.equal(dry.skipped, false);
+    assert.equal(dry.proposals.length, 2);
+    assert.equal(dry.createdIssues.length, 0);
+    assert.equal(world.issues.length, 1);
+
+    // 2) Real run creates 2 proposed issues, wiring intra-batch Depends on ISS-2 -> ISS-3
+    const real = await engine.runScout({ stateStore: store });
+    assert.equal(real.skipped, false);
+    assert.equal(real.createdIssues.length, 2);
+    assert.ok(real.createdIssues[0].labels.includes("factory:proposed"));
+    const secondCreated = world.issues.find((i) => i.title === "Wire --format sarif into CLI")!;
+    assert.match(secondCreated.description, new RegExp(`Depends on ${real.createdIssues[0].id}`));
+
+    // 3) Second immediate run is skipped by cooldown (0 tokens)
+    const cooled = await engine.runScout({ stateStore: store });
+    assert.equal(cooled.skipped, true);
+    assert.match(cooled.skipReason ?? "", /cooldown/i);
+    assert.equal(cooled.tokensUsed, 0);
+
+    // 4) Even with --force, open proposal cap (2/2) skips safely
+    const capped = await engine.runScout({ force: true, stateStore: store });
+    assert.equal(capped.skipped, true);
+    assert.match(capped.skipReason ?? "", /Open proposal cap/);
   });
 });

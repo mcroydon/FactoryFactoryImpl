@@ -127,6 +127,12 @@ function formatEventLine(ev: FactoryCloudEvent): string {
       return d.healthy
         ? `${C.green}✓ Probes Healthy${C.reset} (${String(d.checked ?? 0)} checked)`
         : `${C.red}✗ Probes Failed${C.reset} (${String(d.failed ?? 0)}/${String(d.checked ?? 0)} failed${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""})`;
+    case "factory.scout.started":
+      return `${C.bold}→ Scouting${C.reset} ${C.cyan}${String(d.workerId ?? "scout")}${C.reset} ${C.dim}(mode=${String(d.mode ?? "propose")}${d.dryRun ? ", dry-run" : ""}, max=${String(d.maxProposals ?? 2)})${C.reset}`;
+    case "factory.scout.skipped":
+      return `${C.dim}⏸ Scout${C.reset}   ${String(d.reason ?? "skipped")}`;
+    case "factory.scout.completed":
+      return `${C.green}✓ Scout Complete${C.reset} (proposed=${String(d.proposedCount ?? 0)}${((d.createdIds as string[]) ?? []).length ? `, created=${((d.createdIds as string[]) ?? []).join(", ")}` : ""}${d.dryRun ? ", dry-run" : ""})`;
     case "factory.budget.halted":
       return `${C.red}⛔ Circuit Breaker${C.reset} ${String(d.reason ?? "budget/failure limit reached")}`;
     case "factory.sandbox.created": {
@@ -184,6 +190,7 @@ const BOOLEAN_FLAGS = new Set([
   "no-post-merge",
   "no-delete-branch",
   "no-open-issue",
+  "scout-on-idle",
 ]);
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
@@ -228,9 +235,11 @@ ${C.bold}Usage:${C.reset}
   ffimpl plan       [path]                                   Validate config, resolve plugins, preview execution plan
   ffimpl run        [path] [--approve] [--max-issues N]      Reconcile backlog through the factory pipeline
   ffimpl tick       [path] [--approve]                       Reconcile a single backlog issue
-  ffimpl watch      [path] [--interval 30] [--probe-interval 300] [--approve]
-                                                             Run continuous reconciliation daemon (+ optional outer probes)
+  ffimpl watch      [path] [--interval 30] [--probe-interval 300] [--scout-on-idle] [--approve]
+                                                             Run continuous reconciliation daemon (+ optional probes & idle scout)
   ffimpl probe      [path] [--probe id] [--no-open-issue]    Run configured outer-loop probes & auto-file drift/regressions
+  ffimpl scout      [path] [--dry-run] [--force] [--mode propose|auto]
+                                                             Proactively inspect ROADMAP/codebase/traces and propose next issues
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
                                                              Ready & merge a staged PR via target plugin, then run post_merge
   ffimpl post-merge [path] [--sha S] [--pr N]                Run post_merge gates/probes on main & file regressions
@@ -530,6 +539,19 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
   return checks.filter((c) => !c.optional).every((c) => c.ok);
 }
 
+async function readScoutSources(baseDir: string, sources: string[]): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  const root = path.resolve(baseDir);
+  for (const rel of sources) {
+    const abs = path.resolve(root, rel);
+    if (!abs.startsWith(root + path.sep) && abs !== root) continue;
+    const raw = await fs.readFile(abs, "utf8").catch(() => null);
+    if (!raw) continue;
+    out[rel] = rel.endsWith(".jsonl") ? raw.slice(-6000) : raw.slice(0, 6000);
+  }
+  return out;
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
@@ -791,6 +813,61 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "scout") {
+    const modeFlag = typeof flags.mode === "string" ? flags.mode : undefined;
+    if (modeFlag && modeFlag !== "propose" && modeFlag !== "auto") {
+      throw new Error(`Invalid --mode "${modeFlag}". Expected "propose" or "auto".`);
+    }
+    const dryRun = Boolean(flags["dry-run"]);
+    const force = Boolean(flags.force);
+    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const sourceContents = await readScoutSources(baseDir, config.scout?.sources ?? []);
+    const report = await engine.runScout({
+      baseDir,
+      dryRun,
+      force,
+      mode: modeFlag as "propose" | "auto" | undefined,
+      sourceContents,
+      stateStore,
+      onEvent: (ev) => {
+        const line = formatEventLine(ev);
+        if (line) console.log(line);
+      },
+    });
+
+    if (report.proposals.length > 0) {
+      console.log(`\n${C.bold}${dryRun ? "Proposed Issues (dry-run):" : "Scouted Issues:"}${C.reset}`);
+      for (let i = 0; i < report.proposals.length; i += 1) {
+        const p = report.proposals[i];
+        const created = report.createdIssues[i];
+        const idTag = created ? `${C.cyan}[${created.id}]${C.reset} ` : `${C.yellow}[dry-run]${C.reset} `;
+        console.log(`  ${idTag}${C.bold}${p.title}${C.reset} ${C.dim}(priority=${p.priority ?? "medium"})${C.reset}`);
+        if (p.rationale) console.log(`    ${C.dim}${p.rationale}${C.reset}`);
+      }
+    }
+
+    if (!dryRun && !report.skipped) {
+      const factoryDir = path.join(baseDir, ".factory");
+      await fs.mkdir(factoryDir, { recursive: true });
+      await fs.writeFile(
+        path.join(factoryDir, "events.jsonl"),
+        report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(factoryDir, "traces.otlp.json"),
+        JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
+        "utf8"
+      );
+    }
+
+    const skipMeta = report.skipped ? ` skipped=true (${report.skipReason})` : "";
+    console.log(
+      `\n${C.bold}Scout Summary:${C.reset} mode=${report.mode} proposed=${report.proposals.length} created=${report.createdIssues.length} tokens=${report.tokensUsed} cost=$${report.costUsd.toFixed(4)}${skipMeta}\n`
+    );
+    return;
+  }
+
   if (cmd === "probe") {
     const probeIds =
       typeof flags.probe === "string"
@@ -942,8 +1019,10 @@ async function main(): Promise<void> {
         probeIntervalSec > 0 && Object.keys(config.probes ?? {}).length > 0
           ? `, probes every ${probeIntervalSec}s`
           : "";
+      const scoutOnIdle = Boolean(flags["scout-on-idle"]) || Boolean(config.scout?.on_idle);
+      const scoutMeta = scoutOnIdle && config.scout ? `, scout-on-idle (${config.scout.mode})` : "";
       console.log(
-        `\n${C.bold}Watching Factory:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(poll every ${intervalSec}s${probeMeta}, Ctrl+C to stop)${C.reset}`
+        `\n${C.bold}Watching Factory:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(poll every ${intervalSec}s${probeMeta}${scoutMeta}, Ctrl+C to stop)${C.reset}`
       );
       while (!stopping) {
         if (
@@ -973,6 +1052,21 @@ async function main(): Promise<void> {
           break;
         }
         if (rep.outcomes.length === 0 && rep.merges.length === 0) {
+          if (scoutOnIdle && config.scout) {
+            const sourceContents = await readScoutSources(baseDir, config.scout.sources ?? []);
+            const scoutRep = await engine.runScout({
+              baseDir,
+              sourceContents,
+              stateStore,
+              onEvent: (ev) => {
+                const line = formatEventLine(ev);
+                if (line) console.log(line);
+              },
+            });
+            if (!scoutRep.skipped && scoutRep.createdIssues.length > 0) {
+              await persistObservability(scoutRep.events);
+            }
+          }
           console.log(`${C.dim}[${new Date().toLocaleTimeString()}] Idle — no claimable issues${C.reset}`);
         }
         if (stopping) break;

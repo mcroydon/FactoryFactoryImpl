@@ -132,4 +132,19 @@ export class FileStateStore implements StateStore {
       await this.writeDisk(st);
     });
   }
+
+  async recordScoutRun(factoryName: string, titles: string[], ranAt = new Date().toISOString()): Promise<void> {
+    return this.withLock(async () => {
+      const st = await this.readDisk(factoryName);
+      st.lastScoutAt = ranAt;
+      const seen = new Set(st.scoutedTitles ?? []);
+      for (const t of titles) {
+        const norm = t.trim().toLowerCase();
+        if (norm) seen.add(norm);
+      }
+      st.scoutedTitles = [...seen].slice(-200);
+      st.updatedAt = new Date().toISOString();
+      await this.writeDisk(st);
+    });
+  }
 }

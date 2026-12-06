@@ -167,6 +167,18 @@ export function buildFactoryGraph(config: FactoryConfig): FactoryGraph {
     resolveStageNode(pmStage, `post_merge:${pmStage.stage}`, config, errors);
   }
 
+  // Validate scout configuration if declared
+  if (config.scout) {
+    if (!config.workers[config.scout.worker]) {
+      errors.push(`Scout references unknown worker "${config.scout.worker}"`);
+    }
+    if (config.scout.mode === "auto" && config.budgets?.max_cost_usd_per_day === undefined) {
+      warnings.push(
+        "Scout is set to `mode: auto` without `budgets.max_cost_usd_per_day` — consider adding a rolling 24h USD cap."
+      );
+    }
+  }
+
   if (errors.length > 0) {
     throw new GraphValidationError(errors);
   }

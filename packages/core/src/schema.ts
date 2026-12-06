@@ -325,6 +325,52 @@ export const MergePolicySchema = z
   })
   .passthrough();
 
+export const ScoutConfigSchema = z
+  .object({
+    worker: z.string().min(1).describe("Worker ID from `workers:` invoked in read-only mode to propose next work"),
+    sources: z
+      .array(z.string().min(1))
+      .default(["ROADMAP.md", "README.md"])
+      .describe("Repo-relative files read as north-star/telemetry inputs (e.g. ROADMAP.md, README.md, .factory/events.jsonl)"),
+    mode: z
+      .enum(["propose", "auto"])
+      .default("propose")
+      .describe("'propose' files issues for human review; 'auto' files directly with backlog ready labels"),
+    proposal_labels: z
+      .array(z.string().min(1))
+      .default(["factory:proposed"])
+      .describe("Labels applied to scouted issues when mode is 'propose'"),
+    auto_labels: z
+      .array(z.string().min(1))
+      .optional()
+      .describe("Labels applied when mode is 'auto' (defaults to backlog.labels or ['factory:ready'])"),
+    max_open_proposals: z
+      .number()
+      .int()
+      .min(1)
+      .max(20)
+      .default(3)
+      .describe("Skip scouting when this many open proposal/ready issues already exist"),
+    max_proposals_per_run: z
+      .number()
+      .int()
+      .min(1)
+      .max(10)
+      .default(2)
+      .describe("Maximum number of new issues to propose per scout invocation"),
+    cooldown_minutes: z
+      .number()
+      .min(0)
+      .default(60)
+      .describe("Minimum minutes between scout runs (persisted in StateStore)"),
+    on_idle: z
+      .boolean()
+      .default(false)
+      .describe("Run scout automatically inside `ffimpl watch` when backlog has 0 claimable issues"),
+    instructions: z.string().optional().describe("Optional prioritization guidance for the scout worker"),
+  })
+  .passthrough();
+
 export const FactoryConfigSchema = z.object({
   apiVersion: z.literal("ffimpl/v1alpha1").default("ffimpl/v1alpha1"),
   name: z.string().min(1).describe("Human-readable factory name"),
@@ -355,6 +401,9 @@ export const FactoryConfigSchema = z.object({
   merge_policy: MergePolicySchema.optional().describe(
     "Level 4 merge reconciliation policy for landing ready `in_review` PRs inside `run` / `watch`"
   ),
+  scout: ScoutConfigSchema.optional().describe(
+    "Proactive read-only discovery loop that proposes next bounded issues from ROADMAP.md, codebase, and traces"
+  ),
 });
 
 export type BacklogConfig = z.infer<typeof BacklogConfigSchema>;
@@ -371,6 +420,7 @@ export type PipelineStageConfig = z.infer<typeof PipelineStageSchema>;
 export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type TrustConfig = z.infer<typeof TrustConfigSchema>;
 export type MergePolicyConfig = z.infer<typeof MergePolicySchema>;
+export type ScoutConfig = z.infer<typeof ScoutConfigSchema>;
 export type PluginKind = z.infer<typeof PluginKindSchema>;
 export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
 export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
@@ -715,6 +765,23 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           merge_method: { type: "string", enum: ["squash", "merge", "rebase"], default: "squash" },
           delete_branch: { type: "boolean", default: true },
           target: { type: "string", default: "default" },
+        },
+      },
+      scout: {
+        type: "object",
+        description: "Proactive read-only discovery loop proposing next issues from ROADMAP.md, codebase, and traces",
+        required: ["worker"],
+        properties: {
+          worker: { type: "string", minLength: 1 },
+          sources: { type: "array", items: { type: "string" }, default: ["ROADMAP.md", "README.md"] },
+          mode: { type: "string", enum: ["propose", "auto"], default: "propose" },
+          proposal_labels: { type: "array", items: { type: "string" }, default: ["factory:proposed"] },
+          auto_labels: { type: "array", items: { type: "string" } },
+          max_open_proposals: { type: "integer", minimum: 1, maximum: 20, default: 3 },
+          max_proposals_per_run: { type: "integer", minimum: 1, maximum: 10, default: 2 },
+          cooldown_minutes: { type: "number", minimum: 0, default: 60 },
+          on_idle: { type: "boolean", default: false },
+          instructions: { type: "string" },
         },
       },
     },

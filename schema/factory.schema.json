@@ -757,6 +757,76 @@
           "default": "default"
         }
       }
+    },
+    "scout": {
+      "type": "object",
+      "description": "Proactive read-only discovery loop proposing next issues from ROADMAP.md, codebase, and traces",
+      "required": [
+        "worker"
+      ],
+      "properties": {
+        "worker": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "ROADMAP.md",
+            "README.md"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "propose",
+            "auto"
+          ],
+          "default": "propose"
+        },
+        "proposal_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "factory:proposed"
+          ]
+        },
+        "auto_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "max_open_proposals": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 3
+        },
+        "max_proposals_per_run": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 2
+        },
+        "cooldown_minutes": {
+          "type": "number",
+          "minimum": 0,
+          "default": 60
+        },
+        "on_idle": {
+          "type": "boolean",
+          "default": false
+        },
+        "instructions": {
+          "type": "string"
+        }
+      }
     }
   }
 }

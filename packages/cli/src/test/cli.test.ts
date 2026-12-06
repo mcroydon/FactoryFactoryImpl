@@ -113,6 +113,18 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       assert.match(probeRes.stdout, /Probes Healthy/);
       assert.match(probeRes.stdout, /healthy=true/);
 
+      // 3b) scout command runs cleanly in dry-run mode when scout: is configured
+      const factoryYmlPath = path.join(tmpDir, "factory.yml");
+      const origYml = await fs.readFile(factoryYmlPath, "utf8");
+      await fs.writeFile(
+        factoryYmlPath,
+        `${origYml}\nscout:\n  worker: coder\n  mode: propose\n  sources: [AGENTS.md]\n`,
+        "utf8"
+      );
+      const scoutRes = await runCli(["scout", tmpDir, "--dry-run"]);
+      assert.match(scoutRes.stdout, /Scout Summary:/);
+      assert.match(scoutRes.stdout, /proposed=1 created=0/);
+
       // 4) merge command on local-release target fails with a clear unsupported-target message
       await assert.rejects(
         () => runCli(["merge", "9", tmpDir]),

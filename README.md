@@ -4,7 +4,7 @@ A **first-principles, tool-agnostic software factory** built to help engineers u
 
 > [!WARNING]
 > **Early development — not suitable for production use.**
-> `FactoryFactoryImpl` (`ffimpl`, `v0.1.x`) is an experimental reference implementation built for learning, prototyping, and isolated testing. Schemas, plugin APIs, and sandboxing guarantees are still evolving. Do not run it against production repositories or unattended production deployments; see [ROADMAP.md](./ROADMAP.md) for known limitations.
+> `FactoryFactoryImpl` (`ffimpl`, `v0.x`) is an experimental reference implementation built for learning, prototyping, and isolated testing. Schemas, plugin APIs, and sandboxing guarantees are still evolving. Do not run it against production repositories or unattended production deployments; see [ROADMAP.md](./ROADMAP.md) for known limitations.
 
 **Live Interactive Story & Playground:** [https://mcroydon.github.io/FactoryFactoryImpl/](https://mcroydon.github.io/FactoryFactoryImpl/) — explore the interactive architecture comparator, edit `factory.yml` live with shareable permalinks, inject chaos faults, and run `@ffimpl/core` directly in your browser with zero setup.
 
@@ -32,7 +32,8 @@ npx ffimpl plan                     # preview claimable & dependency-deferred is
 npx ffimpl tick                     # claim 1 issue → sandbox → gates → Draft PR
 npx ffimpl merge <pr|issue>         # ready & merge PR, then run post_merge checks on main
 npx ffimpl probe                    # run outer-loop probes on main & auto-file regressions
-npx ffimpl watch --interval 60 --probe-interval 300   # closed-loop self-feedback daemon
+npx ffimpl scout --dry-run          # read-only discovery: propose next issues from ROADMAP/code/traces
+npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 ```
 
 ### Build & Explore This Monorepo
@@ -90,7 +91,7 @@ npm run ffimpl -- plan examples/cdk-example
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers, shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `merge`, `post-merge`, `approve`, `graph`, `status`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 

@@ -429,6 +429,27 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
         summary: `Called ${t} for ${input.issue.id}`,
       }));
 
+      if (input.readOnly) {
+        const rawOutput = JSON.stringify({
+          proposals: [
+            {
+              title: "Add input validation and edge-case tests",
+              description: "Add deterministic tests covering empty and malformed inputs.",
+              priority: "medium",
+              rationale: "Strengthens coverage without touching protected paths.",
+            },
+          ],
+        });
+        return {
+          summary: "Scout proposed 1 follow-up task",
+          rawOutput,
+          changes: [],
+          tokensUsed: { input: 380, output: 120 },
+          model,
+          toolCalls,
+        };
+      }
+
       // Self-healing scenario: attempt 1 deliberately introduces a subtle off-by-one/null bug,
       // CI gate catches it and feeds stderr back, attempt 2 fixes it cleanly!
       if (world.scenario === "self-heal" && input.attempt === 1 && !hasFeedback) {

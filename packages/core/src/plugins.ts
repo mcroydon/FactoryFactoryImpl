@@ -117,11 +117,15 @@ export interface WorkerInput {
   priorNotes?: string[];
   workerId: string;
   config: WorkerConfig;
+  /** When true (e.g. `ffimpl scout`), worker must run read-only without editing files or running shell commands */
+  readOnly?: boolean;
 }
 
 export interface WorkerResult {
   summary: string;
   changes: FileChange[];
+  /** Optional untruncated text/JSON output returned by read-only analytical/scout workers */
+  rawOutput?: string;
   /** Optional sub-issues created when a planner decomposes an epic */
   subIssues?: Array<Pick<Issue, "title" | "description" | "labels" | "priority" | "spec">>;
   /** Optional review verdict when acting as an evaluator/reviewer */
@@ -133,6 +137,87 @@ export interface WorkerResult {
   };
   model?: string;
   toolCalls?: Array<{ tool: string; summary: string }>;
+}
+
+export interface ScoutProposal {
+  title: string;
+  description: string;
+  priority?: "low" | "medium" | "high" | "critical";
+  labels?: string[];
+  dependsOn?: string[];
+  rationale?: string;
+}
+
+/**
+ * Extracts and validates structured issue proposals from a scout worker's output
+ * (supports raw JSON array, `{ proposals: [...] }`, or fenced ```json blocks).
+ */
+export function parseScoutProposals(text: string | undefined, maxCount = 5): ScoutProposal[] {
+  if (!text || !text.trim()) return [];
+  const trimmed = text.trim();
+
+  const candidates: string[] = [];
+  const fencedRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fencedRe.exec(trimmed)) !== null) {
+    if (m[1]?.trim()) candidates.push(m[1].trim());
+  }
+  candidates.push(trimmed);
+
+  // Also try extracting the outermost JSON object or array if there's prose around it
+  const firstArr = trimmed.indexOf("[");
+  const lastArr = trimmed.lastIndexOf("]");
+  if (firstArr >= 0 && lastArr > firstArr) {
+    candidates.push(trimmed.slice(firstArr, lastArr + 1));
+  }
+  const firstObj = trimmed.indexOf("{");
+  const lastObj = trimmed.lastIndexOf("}");
+  if (firstObj >= 0 && lastObj > firstObj) {
+    candidates.push(trimmed.slice(firstObj, lastObj + 1));
+  }
+
+  let parsedRaw: unknown;
+  for (const cand of candidates) {
+    try {
+      parsedRaw = JSON.parse(cand);
+      break;
+    } catch {
+      // try next candidate
+    }
+  }
+  if (!parsedRaw) return [];
+
+  const list = Array.isArray(parsedRaw)
+    ? parsedRaw
+    : typeof parsedRaw === "object" && parsedRaw !== null && Array.isArray((parsedRaw as { proposals?: unknown }).proposals)
+      ? (parsedRaw as { proposals: unknown[] }).proposals
+      : [];
+
+  const validPriorities = new Set(["low", "medium", "high", "critical"]);
+  const out: ScoutProposal[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const title = typeof obj.title === "string" ? obj.title.trim() : "";
+    const description = typeof obj.description === "string" ? obj.description.trim() : "";
+    if (!title || !description) continue;
+    const prio =
+      typeof obj.priority === "string" && validPriorities.has(obj.priority.toLowerCase())
+        ? (obj.priority.toLowerCase() as ScoutProposal["priority"])
+        : "medium";
+    const labels = Array.isArray(obj.labels)
+      ? obj.labels.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
+      : undefined;
+    const dependsOn = Array.isArray(obj.dependsOn)
+      ? obj.dependsOn.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+      : Array.isArray(obj.depends_on)
+        ? obj.depends_on.filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+        : undefined;
+    const rationale = typeof obj.rationale === "string" ? obj.rationale.trim() : undefined;
+    out.push({ title, description, priority: prio, labels, dependsOn, rationale });
+    if (out.length >= maxCount) break;
+  }
+  return out;
 }
 
 export interface GateInput {

@@ -46,6 +46,10 @@ export interface FactoryState {
     tokensUsed: number;
     costUsd: number;
   };
+  /** ISO timestamp of the last non-dry-run `ffimpl scout` execution (for cooldown enforcement) */
+  lastScoutAt?: string;
+  /** Lowercased/normalized titles previously proposed by `scout` (anti-churn memory) */
+  scoutedTitles?: string[];
 }
 
 export interface StateStore {
@@ -55,6 +59,7 @@ export interface StateStore {
   recordApproval(factoryName: string, record: ApprovalRecord): Promise<void>;
   hasApproval(factoryName: string, issueId: string, gateId?: string): Promise<boolean>;
   recordOutcome(factoryName: string, outcome: HistoricalOutcome): Promise<void>;
+  recordScoutRun?(factoryName: string, titles: string[], ranAt?: string): Promise<void>;
 }
 
 export function createEmptyState(factoryName: string): FactoryState {
@@ -170,6 +175,18 @@ export class MemoryStateStore implements StateStore {
     if (outcome.finalStatus === "done") st.totals.issuesSucceeded += 1;
     st.totals.tokensUsed += outcome.tokensUsed;
     st.totals.costUsd = Number((st.totals.costUsd + outcome.costUsd).toFixed(6));
+    st.updatedAt = new Date().toISOString();
+  }
+
+  async recordScoutRun(factoryName: string, titles: string[], ranAt = new Date().toISOString()): Promise<void> {
+    const st = await this.load(factoryName);
+    st.lastScoutAt = ranAt;
+    const seen = new Set(st.scoutedTitles ?? []);
+    for (const t of titles) {
+      const norm = t.trim().toLowerCase();
+      if (norm) seen.add(norm);
+    }
+    st.scoutedTitles = [...seen].slice(-200);
     st.updatedAt = new Date().toISOString();
   }
 }

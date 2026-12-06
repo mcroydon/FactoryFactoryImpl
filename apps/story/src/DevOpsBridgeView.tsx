@@ -196,7 +196,7 @@ export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsB
           <aside className="doc-disclaimer" role="note">
             <span className="dev-disclaimer-tag">EXPERIMENTAL</span>
             <span>
-              <code>ffimpl</code> is in early development (<code>v0.1.x</code>) and{" "}
+              <code>ffimpl</code> is in early development (<code>v0.x</code>) and{" "}
               <strong>not suitable for production repositories or unattended production deploys</strong>.
               Test only on throwaway or isolated repos with strict <code>trust:</code> boundaries,
               Draft PRs, and low USD budgets. See{" "}
@@ -223,9 +223,10 @@ npx ffimpl doctor && npx ffimpl plan && npx ffimpl tick
 npx ffimpl merge <pr-or-issue>      # e.g. \`npx ffimpl merge 9\` or \`npx ffimpl merge GH-7\`
 npx ffimpl post-merge               # or run post_merge gates/probes standalone (e.g. from CI)
 
-# Closed-loop outer sensing (detect drift & auto-file deduplicated tickets):
+# Closed-loop outer sensing & proactive discovery (detect drift + propose next work on idle):
 npx ffimpl probe                    # run configured probes on main right now
-npx ffimpl watch --interval 60 --probe-interval 300   # continuous daemon + periodic probes + circuit breakers
+npx ffimpl scout --dry-run          # read-only scout: propose next issues from ROADMAP/code/traces
+npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 
 # Or explore the bundled chapter examples in this repo:
 npm run ffimpl -- plan  examples/03-verification-loop
@@ -267,7 +268,14 @@ merge_policy:
   reconcile_on_run: true                        # Land approved in_review PRs on \`run\` / \`watch\`
   require_approval: true                        # Authorized PR review, /approve, or \`ffimpl approve\`
   require_checks: true                          # Wait for passing GitHub Checks before merging
-  merge_method: squash`}</pre>
+  merge_method: squash
+
+scout:
+  worker: coder                                 # Invoked read-only (Read/Glob/Grep only)
+  sources: [ROADMAP.md, README.md, .factory/events.jsonl]
+  mode: propose                                 # "propose" (human promotes) | "auto" (factory:ready)
+  max_open_proposals: 3
+  cooldown_minutes: 60`}</pre>
 
           <p className="doc-sub">
             Pair <code>trust:</code> with ephemeral git auth (<code>ffimpl</code> never persists tokens

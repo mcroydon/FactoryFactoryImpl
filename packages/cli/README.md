@@ -3,7 +3,7 @@
 Command-line interface for **[FactoryFactoryImpl](https://github.com/mcroydon/FactoryFactoryImpl)** — a declarative, tool-agnostic software factory engine (`factory.yml` / `factory.ts`).
 
 > [!WARNING]
-> **Early development — not suitable for production use.** `ffimpl` (`v0.1.x`) is experimental pre-1.0 software for learning and isolated repositories. See [ROADMAP.md](https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md) for known limitations.
+> **Early development — not suitable for production use.** `ffimpl` (`v0.x`) is experimental pre-1.0 software for learning and isolated repositories. See [ROADMAP.md](https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md) for known limitations.
 
 ## Install & Use
 
@@ -18,8 +18,9 @@ npx ffimpl doctor                        # Works before or after factory.yml exi
 npx ffimpl plan
 npx ffimpl run
 npx ffimpl tick
-npx ffimpl watch --interval 30 --probe-interval 300   # Continuous daemon + periodic outer probes
+npx ffimpl watch --interval 30 --probe-interval 300 --scout-on-idle   # Daemon + probes + idle scout
 npx ffimpl probe                         # Run outer-loop probes on main & auto-file deduplicated issues
+npx ffimpl scout --dry-run               # Read-only discovery: propose next issues from ROADMAP/code/traces
 npx ffimpl merge <pr|issue>              # Ready & merge a staged PR via target plugin, then run post_merge
 npx ffimpl post-merge                    # Run post_merge gates/probes on main & file regressions
 npx ffimpl approve <issue-id>

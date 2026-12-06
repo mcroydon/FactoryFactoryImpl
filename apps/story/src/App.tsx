@@ -77,7 +77,10 @@ function eventToActiveNode(ev: FactoryCloudEvent | undefined): {
     case "factory.issue.deferred":
     case "factory.issue.opened":
     case "factory.merge.skipped":
-      return { nodeId: "backlog", edgeKind: ev.type === "factory.issue.opened" ? "feedback" : "flow" };
+    case "factory.scout.started":
+    case "factory.scout.skipped":
+    case "factory.scout.completed":
+      return { nodeId: "backlog", edgeKind: ev.type === "factory.issue.opened" || ev.type === "factory.scout.completed" ? "feedback" : "flow" };
     case "factory.sandbox.created":
     case "factory.sandbox.cleaned":
       return { nodeId: "sandbox", edgeKind: "flow" };
@@ -170,6 +173,24 @@ function summarizeEvent(ev: FactoryCloudEvent): { badge: string; tone: string; t
         badge: "HALTED",
         tone: "red",
         text: String(d.reason ?? "Budget or failure circuit breaker tripped"),
+      };
+    case "factory.scout.started":
+      return {
+        badge: "SCOUT",
+        tone: "info",
+        text: `Scouting next work via ${String(d.workerId ?? "scout")} (mode=${String(d.mode ?? "propose")}${d.dryRun ? ", dry-run" : ""})`,
+      };
+    case "factory.scout.skipped":
+      return {
+        badge: "SCOUT SKIP",
+        tone: "muted",
+        text: String(d.reason ?? "Scout skipped"),
+      };
+    case "factory.scout.completed":
+      return {
+        badge: "PROPOSED",
+        tone: "teal",
+        text: `Scout proposed ${String(d.proposedCount ?? 0)} issue(s)${((d.createdIds as string[]) ?? []).length ? ` (${((d.createdIds as string[]) ?? []).join(", ")})` : ""}`,
       };
     case "factory.sandbox.created":
       return {

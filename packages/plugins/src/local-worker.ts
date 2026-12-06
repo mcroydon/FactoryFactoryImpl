@@ -133,6 +133,9 @@ export class CodingAgentWorkerPlugin implements WorkerPlugin {
     const baseUrl = getBaseUrl(input.config);
 
     if (isLiveModel(model, baseUrl)) {
+      if (input.readOnly) {
+        return this.executeLiveReadOnly(input, model, baseUrl);
+      }
       const mode = input.config.agent_loop ?? "auto";
       const hasMcp = (input.config.mcp_servers?.length ?? 0) > 0;
       if (mode === "tool-loop" || (mode === "auto" && hasMcp)) {
@@ -140,7 +143,74 @@ export class CodingAgentWorkerPlugin implements WorkerPlugin {
       }
       return this.executeLiveLlm(input, model, baseUrl);
     }
+    if (input.readOnly) {
+      const payload = JSON.stringify({
+        proposals: [
+          {
+            title: "Add edge-case unit tests and error diagnostics",
+            description: "Expand deterministic unit tests covering empty inputs, malformed options, and boundary conditions.",
+            priority: "medium",
+            rationale: "Hardens existing modules with minimal diff footprint.",
+          },
+        ],
+      });
+      return {
+        summary: "Scout proposed 1 follow-up task",
+        rawOutput: payload,
+        changes: [],
+        tokensUsed: { input: 420, output: 140 },
+        model,
+      };
+    }
     return this.executeLocalDeterministicAgent(input, model);
+  }
+
+  private async executeLiveReadOnly(
+    input: WorkerInput,
+    model: string,
+    baseUrl?: string
+  ): Promise<WorkerResult> {
+    const maxContextFiles =
+      typeof input.config.max_context_files === "number" ? input.config.max_context_files : 25;
+    const snapshot = await collectWorkspaceContext(input.workspace.path, {
+      maxFiles: maxContextFiles,
+      hintText: `${input.issue.title}\n${input.issue.description}`,
+    });
+
+    const system = [
+      `You are a read-only software factory scout/analyst (${input.workerId}).`,
+      `Never emit file patches. Return ONLY valid JSON matching the schema specified in the user prompt.`,
+      input.config.instructions ? `Additional instructions:\n${input.config.instructions}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const prompt = [
+      input.issue.description,
+      input.workspace.agentsMd ? `## Repository AGENTS.md\n${input.workspace.agentsMd}` : "",
+      `## Workspace File Tree (${snapshot.tree.length} files)\n${snapshot.tree.slice(0, 120).join("\n") || "(empty repository)"}`,
+      snapshot.files.length
+        ? `## Repository Files\n${snapshot.files.map((f) => `### ${f.path}\n\`\`\`\n${f.content}\n\`\`\``).join("\n\n")}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const res = await callLlmJson<Record<string, unknown>>({
+      model,
+      system,
+      prompt,
+      maxTokens: input.config.max_tokens ?? 2048,
+      baseUrl,
+    });
+    const rawOutput = JSON.stringify(res.data);
+    return {
+      summary: `Scout analysis complete (${res.model})`,
+      rawOutput,
+      changes: [],
+      tokensUsed: res.tokensUsed,
+      model: res.model,
+    };
   }
 
   private async executeLocalDeterministicAgent(input: WorkerInput, model: string): Promise<WorkerResult> {
