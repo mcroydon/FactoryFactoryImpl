@@ -274,7 +274,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
     const args = buildDockerRunArgs(
       "/tmp/worktree-1",
       "npm test",
-      { plugin: "docker", image: "node:22-alpine", network: "none", workdir: "/workspace", cleanup: true },
+      { plugin: "docker", image: "node:26-alpine", network: "none", workdir: "/workspace", cleanup: true },
       { FACTORY_ISSUE_ID: "ISS-1" }
     );
     assert.deepEqual(args, [
@@ -294,7 +294,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
       "/workspace",
       "-e",
       "FACTORY_ISSUE_ID=ISS-1",
-      "node:22-alpine",
+      "node:26-alpine",
       "sh",
       "-c",
       "npm test",
@@ -324,7 +324,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
             changes: [],
             sandbox: {
               plugin: "docker",
-              image: "node:22-alpine",
+              image: "node:26-alpine",
               network: "none",
               workdir: "/workspace",
               cleanup: true,
@@ -340,7 +340,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
       assert.equal(res.passed, true);
       assert.equal(res.metrics?.containerized, true);
       assert.ok(res.details?.includes("--network none"));
-      assert.ok(res.details?.includes("node:22-alpine"));
+      assert.ok(res.details?.includes("node:26-alpine"));
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

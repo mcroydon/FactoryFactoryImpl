@@ -106,7 +106,7 @@ async function runProcess(
 
 async function collectGitChanges(workspaceDir: string): Promise<FileChange[]> {
   const changes: FileChange[] = [];
-  const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain"], {
+  const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain", "-uall"], {
     cwd: workspaceDir,
   }).catch(() => ({ stdout: "" }));
 
@@ -145,6 +145,74 @@ async function collectGitChanges(workspaceDir: string): Promise<FileChange[]> {
   return changes;
 }
 
+export const DEFAULT_CLAUDE_ALLOWED_TOOLS = "Read,Edit,Write,MultiEdit,Glob,Grep";
+
+function hasAnyFlag(args: string[], names: string[]): boolean {
+  return args.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
+}
+
+/**
+ * Builds the headless command & argument vector for CLI coding agent presets,
+ * supplying non-interactive edit permissions by default unless overridden via `config.args`.
+ */
+export function buildCliAgentCommand(
+  preset: CliAgentPreset,
+  prompt: string,
+  config: { command?: string; model?: string; args?: unknown }
+): { bin: string; args: string[]; shell?: boolean; stdin?: string } {
+  const extraArgs = Array.isArray(config.args) ? config.args.map(String) : [];
+
+  if (preset === "claude-code") {
+    const bin = typeof config.command === "string" ? config.command : "claude";
+    const args = ["-p", prompt, "--output-format", "json"];
+    const skipPerms = hasAnyFlag(extraArgs, ["--dangerously-skip-permissions"]);
+    if (!skipPerms && !hasAnyFlag(extraArgs, ["--permission-mode"])) {
+      args.push("--permission-mode", "acceptEdits");
+    }
+    if (!skipPerms && !hasAnyFlag(extraArgs, ["--allowedTools", "--allowed-tools"])) {
+      args.push("--allowedTools", DEFAULT_CLAUDE_ALLOWED_TOOLS);
+    }
+    if (config.model) args.push("--model", config.model);
+    args.push(...extraArgs);
+    return { bin, args };
+  }
+
+  if (preset === "codex") {
+    const bin = typeof config.command === "string" ? config.command : "codex";
+    const args = ["exec"];
+    if (
+      !hasAnyFlag(extraArgs, [
+        "--full-auto",
+        "--sandbox",
+        "-s",
+        "--dangerously-bypass-approvals-and-sandbox",
+      ])
+    ) {
+      args.push("--full-auto");
+    }
+    if (config.model) args.push("-m", config.model);
+    args.push(...extraArgs, prompt);
+    return { bin, args };
+  }
+
+  if (preset === "gemini-cli") {
+    const bin = typeof config.command === "string" ? config.command : "gemini";
+    const args = ["-p", prompt];
+    if (!hasAnyFlag(extraArgs, ["--approval-mode", "-y", "--yolo"])) {
+      args.push("--approval-mode", "auto_edit");
+    }
+    if (config.model) args.push("-m", config.model);
+    args.push(...extraArgs);
+    return { bin, args };
+  }
+
+  const command = config.command;
+  if (!command) {
+    throw new Error(`Worker (command-agent) requires \`command\``);
+  }
+  return { bin: command, args: [], shell: true, stdin: prompt };
+}
+
 /**
  * CLI Coding Agent Harness Plugin (`claude-code`, `codex`, `gemini-cli`, `command-agent`)
  *
@@ -163,7 +231,6 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     const prompt = buildAgentPrompt(input);
     const timeoutMs =
       typeof input.config.timeout_ms === "number" ? input.config.timeout_ms : 10 * 60 * 1000;
-    const extraArgs = Array.isArray(input.config.args) ? input.config.args.map(String) : [];
 
     const preserveKeys: string[] =
       this.name === "claude-code"
@@ -187,36 +254,13 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
       FACTORY_PROMPT: prompt,
     };
 
-    let res: { stdout: string; stderr: string; exitCode: number };
-
-    if (this.name === "claude-code") {
-      const bin = typeof input.config.command === "string" ? input.config.command : "claude";
-      const args = ["-p", prompt, "--output-format", "json", ...extraArgs];
-      if (input.config.model) args.push("--model", input.config.model);
-      res = await runProcess(bin, args, input.workspace.path, { env, timeoutMs });
-    } else if (this.name === "codex") {
-      const bin = typeof input.config.command === "string" ? input.config.command : "codex";
-      const args = ["exec", ...extraArgs];
-      if (input.config.model) args.push("-m", input.config.model);
-      args.push(prompt);
-      res = await runProcess(bin, args, input.workspace.path, { env, timeoutMs });
-    } else if (this.name === "gemini-cli") {
-      const bin = typeof input.config.command === "string" ? input.config.command : "gemini";
-      const args = ["-p", prompt, ...extraArgs];
-      if (input.config.model) args.push("-m", input.config.model);
-      res = await runProcess(bin, args, input.workspace.path, { env, timeoutMs });
-    } else {
-      const command = input.config.command;
-      if (!command) {
-        throw new Error(`Worker "${input.workerId}" (command-agent) requires \`command\``);
-      }
-      res = await runProcess(command, [], input.workspace.path, {
-        env,
-        shell: true,
-        stdin: prompt,
-        timeoutMs,
-      });
-    }
+    const cmdSpec = buildCliAgentCommand(this.name, prompt, input.config);
+    const res = await runProcess(cmdSpec.bin, cmdSpec.args, input.workspace.path, {
+      env,
+      shell: cmdSpec.shell,
+      stdin: cmdSpec.stdin,
+      timeoutMs,
+    });
 
     if (res.exitCode !== 0) {
       throw new Error(
@@ -227,24 +271,44 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     let summary = `${this.name} completed ${input.issue.id}`;
     let inputTokens = 0;
     let outputTokens = 0;
+    let reportedError: string | undefined;
+    let permissionDenials: string[] = [];
 
     // Parse structured JSON output if Claude Code or a custom agent emitted it
     try {
       const parsed = JSON.parse(res.stdout.trim()) as {
+        is_error?: boolean;
         result?: string;
         summary?: string;
+        permission_denials?: Array<{ tool_name?: string }>;
         usage?: { input_tokens?: number; output_tokens?: number };
       };
       if (parsed.result) summary = parsed.result.slice(0, 240);
       else if (parsed.summary) summary = parsed.summary.slice(0, 240);
       inputTokens = parsed.usage?.input_tokens ?? 0;
       outputTokens = parsed.usage?.output_tokens ?? 0;
+      if (parsed.is_error) {
+        reportedError = (parsed.result ?? parsed.summary ?? "CLI agent reported is_error=true").slice(0, 400);
+      }
+      if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
+        permissionDenials = parsed.permission_denials.map((d) => d.tool_name ?? "unknown");
+      }
     } catch {
       const firstLine = res.stdout.trim().split("\n").pop();
       if (firstLine) summary = firstLine.slice(0, 240);
     }
 
+    if (reportedError) {
+      throw new Error(`CLI agent "${this.name}" reported error: ${reportedError}`);
+    }
+
     const changes = await collectGitChanges(input.workspace.path);
+
+    if (changes.length === 0 && permissionDenials.length > 0) {
+      throw new Error(
+        `CLI agent "${this.name}" made 0 file changes due to permission denial(s) (${[...new Set(permissionDenials)].join(", ")}). Override \`args\` in factory.yml if custom permissions are needed.`
+      );
+    }
 
     return {
       summary,

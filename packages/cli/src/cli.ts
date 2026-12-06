@@ -273,7 +273,7 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
     const ok = await hasBinary(dockerBin);
     checks.push({
       ok,
-      label: `sandbox (docker: ${config.sandbox.image ?? "node:22-alpine"})`,
+      label: `sandbox (docker: ${config.sandbox.image ?? "node:26-alpine"})`,
       detail: ok
         ? `\`${dockerBin}\` found in PATH (network=${config.sandbox.network ?? "none"})`
         : `\`${dockerBin}\` not found in PATH — install Docker or switch sandbox to git-worktree`,

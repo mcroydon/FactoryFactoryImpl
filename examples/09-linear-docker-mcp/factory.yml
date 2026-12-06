@@ -23,7 +23,7 @@ repo:
 
 sandbox:
   plugin: docker
-  image: node:22-alpine
+  image: node:26-alpine
   network: none      # Untrusted code & tests run with zero outbound network access
   workdir: /workspace
   cleanup: true

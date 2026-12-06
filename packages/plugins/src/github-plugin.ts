@@ -414,6 +414,20 @@ export class GitHubRepoPlugin implements RepoPlugin {
       }
 
       const sha = await runGit(workspace.path, ["rev-parse", "--short", "HEAD"]);
+      const defaultBranch = repoConfig.default_branch ?? "main";
+      const aheadCountStr = await runGit(workspace.path, [
+        "rev-list",
+        "--count",
+        `origin/${defaultBranch}..HEAD`,
+      ]).catch(() =>
+        runGit(workspace.path, ["rev-list", "--count", `${defaultBranch}..HEAD`]).catch(() => "1")
+      );
+      if (Number(aheadCountStr) === 0) {
+        throw new Error(
+          `No commits ahead of "${defaultBranch}" for ${issue.id} — worker made 0 file changes; refusing to push an empty branch or open an empty PR.`
+        );
+      }
+
       const shouldPush = repoConfig.push_branch !== false;
 
       if (shouldPush) {

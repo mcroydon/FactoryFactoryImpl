@@ -527,7 +527,7 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
         const mcpCalls = [
           { tool: "mcp__conventions__lookup_convention", summary: "[convention:testing] Prefer pure functions in src/ with node:test" },
           { tool: "write_file", summary: "Wrote src/multiply.js (+3/-0 lines)" },
-          { tool: "run_command", summary: "exit=0 (docker: node:22-alpine, --network none)" },
+          { tool: "run_command", summary: "exit=0 (docker: node:26-alpine, --network none)" },
         ];
         const code = `export function multiply(a, b) {\n  return a * b;\n}\n`;
         return {

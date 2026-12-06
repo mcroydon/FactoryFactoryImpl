@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { defineFactory, FactoryEngine } from "@ffimpl/core";
+import { buildCliAgentCommand, DEFAULT_CLAUDE_ALLOWED_TOOLS } from "../cli-agent-worker.js";
 import { createDefaultPluginRegistry } from "../registry.js";
 
 const execFileAsync = promisify(execFile);
@@ -313,6 +314,105 @@ describe("@ffimpl/plugins (real GitHub + Anthropic/OpenAI/Gemini + CLI agent ada
       assert.equal(report.totalTokensUsed, 380);
       const updated = await fs.readFile(path.join(repoDir, "src/app.js"), "utf8");
       assert.equal(updated.trim(), "export const v = 2;");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets non-interactive permissions for CLI presets, catches permission_denials, and detects nested untracked files", async () => {
+    const claudeCmd = buildCliAgentCommand("claude-code", "Fix bug", {});
+    assert.equal(claudeCmd.bin, "claude");
+    assert.ok(claudeCmd.args.includes("--permission-mode"));
+    assert.ok(claudeCmd.args.includes("acceptEdits"));
+    assert.ok(claudeCmd.args.includes("--allowedTools"));
+    assert.ok(claudeCmd.args.includes(DEFAULT_CLAUDE_ALLOWED_TOOLS));
+
+    const claudeOverride = buildCliAgentCommand("claude-code", "Fix bug", {
+      args: ["--dangerously-skip-permissions"],
+    });
+    assert.ok(!claudeOverride.args.includes("--permission-mode"));
+    assert.ok(claudeOverride.args.includes("--dangerously-skip-permissions"));
+
+    const codexCmd = buildCliAgentCommand("codex", "Fix bug", {});
+    assert.ok(codexCmd.args.includes("--full-auto"));
+    assert.equal(codexCmd.args[codexCmd.args.length - 1], "Fix bug");
+
+    const geminiCmd = buildCliAgentCommand("gemini-cli", "Fix bug", {});
+    assert.ok(geminiCmd.args.includes("--approval-mode"));
+    assert.ok(geminiCmd.args.includes("auto_edit"));
+
+    // Verify nested untracked directories (`newdir/sub.js`) are captured AND permission_denials fail cleanly
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-cli-perms-"));
+    try {
+      const repoDir = path.join(tmpDir, "repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      await fs.writeFile(path.join(repoDir, "README.md"), "# Demo\n", "utf8");
+      await fs.writeFile(
+        path.join(tmpDir, "backlog.jsonl"),
+        JSON.stringify({ id: "ISS-1", title: "Create nested file", description: "Add src/mod.js", status: "todo" }) + "\n",
+        "utf8"
+      );
+
+      // 1) Agent creates a file inside a brand-new untracked directory (`src/mod.js`)
+      const goodAgent = path.join(tmpDir, "good-agent.mjs");
+      await fs.writeFile(
+        goodAgent,
+        [
+          `import { promises as fs } from "node:fs";`,
+          `await fs.mkdir("src", { recursive: true });`,
+          `await fs.writeFile("src/mod.js", "export const ok = true;\\n", "utf8");`,
+          `console.log(JSON.stringify({ result: "Created src/mod.js", usage: { input_tokens: 100, output_tokens: 50 } }));`,
+        ].join("\n"),
+        "utf8"
+      );
+
+      const goodCfg = defineFactory({
+        name: "nested-untracked-test",
+        backlog: { plugin: "local-jsonl", path: "./backlog.jsonl" },
+        repo: { plugin: "local-git", path: "./repo" },
+        sandbox: { plugin: "git-worktree", cleanup: true },
+        workers: { coder: { plugin: "command-agent", command: `node "${goodAgent}"` } },
+        gates: { guardrails: { plugin: "policy", max_diff_lines: 50 } },
+        target: { plugin: "local-release", path: "./releases" },
+        pipeline: [
+          { stage: "code", worker: "coder" },
+          { stage: "verify", gate: "guardrails" },
+          { stage: "release", target: "default" },
+        ],
+      });
+      const goodReport = await new FactoryEngine(goodCfg, createDefaultPluginRegistry()).run({ baseDir: tmpDir });
+      assert.equal(goodReport.outcomes[0].finalStatus, "done");
+      const created = await fs.readFile(path.join(repoDir, "src/mod.js"), "utf8");
+      assert.match(created, /ok = true/);
+
+      // 2) Agent prints permission_denials with 0 changes -> fails cleanly (status=blocked)
+      await fs.writeFile(
+        path.join(tmpDir, "backlog.jsonl"),
+        JSON.stringify({ id: "ISS-2", title: "Denied run", description: "Will be denied", status: "todo" }) + "\n",
+        "utf8"
+      );
+      const deniedAgent = path.join(tmpDir, "denied-agent.mjs");
+      await fs.writeFile(
+        deniedAgent,
+        `console.log(JSON.stringify({ result: "Write refused", permission_denials: [{ tool_name: "Write" }], usage: { input_tokens: 100, output_tokens: 20 } }));\n`,
+        "utf8"
+      );
+      const deniedCfg = defineFactory({
+        name: "denied-test",
+        backlog: { plugin: "local-jsonl", path: "./backlog.jsonl" },
+        repo: { plugin: "local-git", path: "./repo" },
+        sandbox: { plugin: "git-worktree", cleanup: true },
+        workers: { coder: { plugin: "command-agent", command: `node "${deniedAgent}"` } },
+        target: { plugin: "local-release", path: "./releases" },
+        pipeline: [
+          { stage: "code", worker: "coder" },
+          { stage: "release", target: "default" },
+        ],
+      });
+      const deniedReport = await new FactoryEngine(deniedCfg, createDefaultPluginRegistry()).run({ baseDir: tmpDir });
+      assert.equal(deniedReport.outcomes[0].finalStatus, "blocked");
+      assert.equal(deniedReport.releases.length, 0);
+      assert.match(deniedReport.outcomes[0].reason ?? "", /permission denial/i);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

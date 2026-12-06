@@ -25,7 +25,7 @@ export function buildDockerRunArgs(
   sandbox: SandboxConfig,
   passEnv: Record<string, string> = {}
 ): string[] {
-  const image = sandbox.image ?? "node:22-alpine";
+  const image = sandbox.image ?? "node:26-alpine";
   const network = sandbox.network ?? "none";
   const workdir = sandbox.workdir ?? "/workspace";
   const memory = typeof sandbox.memory === "string" ? sandbox.memory : "1g";

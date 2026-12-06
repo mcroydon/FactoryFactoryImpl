@@ -181,7 +181,7 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
 
       const dockerArgs = buildDockerRunArgs(tmpDir, "npm test", {
         plugin: "docker",
-        image: "node:22-alpine",
+        image: "node:26-alpine",
         network: "none",
         workdir: "/workspace",
         cleanup: true,

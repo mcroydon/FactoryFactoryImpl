@@ -713,7 +713,7 @@ repo:
 
 sandbox:
   plugin: docker
-  image: node:22-alpine
+  image: node:26-alpine
   network: none
   workdir: /workspace
   cleanup: true

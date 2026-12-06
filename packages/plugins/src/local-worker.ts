@@ -83,7 +83,7 @@ export class ShellWorkerPlugin implements WorkerPlugin {
     // Discover files created/modified by the command via `git status --porcelain`
     const changes: FileChange[] = [];
     try {
-      const { stdout: statusOut } = await execAsync("git status --porcelain", {
+      const { stdout: statusOut } = await execAsync("git status --porcelain -uall", {
         cwd: input.workspace.path,
       });
       for (const line of statusOut.split("\n")) {

@@ -104,6 +104,10 @@ Additional built-in hardening:
 - **GitHub Pages (included):** Enable **Settings → Pages → Source: GitHub Actions** and push to `main`. `.github/workflows/deploy-pages.yml` builds and publishes `apps/story/dist` automatically.
 - **Cloudflare Workers Static Assets (optional):** Deploy `apps/story/dist` with Wrangler if you later want custom edge headers, PR preview URLs, or a backend Worker API.
 
+## Roadmap & Known Shortcomings
+
+See [ROADMAP.md](./ROADMAP.md) for current sandboxing limitations (including why `git-worktree` is branch isolation rather than OS/container isolation) and the planned work on containerized workers, host-side LLM egress proxies, SQLite state, and deterministic replay.
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).

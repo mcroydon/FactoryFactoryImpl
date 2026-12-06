@@ -29,7 +29,7 @@ export const SandboxConfigSchema = z
   .object({
     plugin: z.string().min(1).describe("Sandbox isolation provider (e.g. git-worktree, docker, none, memory)"),
     root: z.string().optional().describe("Directory where ephemeral sandboxes are created"),
-    image: z.string().optional().describe("Container image for docker sandbox (e.g. node:22-alpine)"),
+    image: z.string().optional().describe("Container image for docker sandbox (e.g. node:26-alpine)"),
     network: z.enum(["none", "bridge", "host"]).default("none").describe("Container network mode for docker sandbox"),
     workdir: z.string().default("/workspace").describe("Working directory inside container sandbox"),
     cleanup: z.boolean().default(true).describe("Remove sandbox after merge/completion"),
