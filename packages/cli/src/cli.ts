@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   buildOtlpTracePayload,
+  computeRollingSpendUsd,
+  countRecentConsecutiveFailures,
   exportGraphToDot,
   exportGraphToMermaid,
   exportOtlpTraces,
@@ -119,6 +121,14 @@ function formatEventLine(ev: FactoryCloudEvent): string {
       return d.healthy
         ? `${C.green}✓ Post-Merge Healthy${C.reset} (${String(d.stagesRun ?? 0)} stage(s) passed)`
         : `${C.red}✗ Post-Merge Failed${C.reset}${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""}`;
+    case "factory.probe.run.started":
+      return `${C.bold}→ Probing${C.reset} ${C.cyan}${String(d.branch ?? "main")}${C.reset} ${C.dim}(${((d.probeIds as string[]) ?? []).join(", ") || "none"})${C.reset}`;
+    case "factory.probe.run.completed":
+      return d.healthy
+        ? `${C.green}✓ Probes Healthy${C.reset} (${String(d.checked ?? 0)} checked)`
+        : `${C.red}✗ Probes Failed${C.reset} (${String(d.failed ?? 0)}/${String(d.checked ?? 0)} failed${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""})`;
+    case "factory.budget.halted":
+      return `${C.red}⛔ Circuit Breaker${C.reset} ${String(d.reason ?? "budget/failure limit reached")}`;
     case "factory.sandbox.created": {
       const plugin = d.sandboxPlugin ? String(d.sandboxPlugin) : d.isolated ? "git-worktree" : "none";
       const dockerMeta =
@@ -218,7 +228,9 @@ ${C.bold}Usage:${C.reset}
   ffimpl plan       [path]                                   Validate config, resolve plugins, preview execution plan
   ffimpl run        [path] [--approve] [--max-issues N]      Reconcile backlog through the factory pipeline
   ffimpl tick       [path] [--approve]                       Reconcile a single backlog issue
-  ffimpl watch      [path] [--interval 30] [--approve]       Run continuous Symphony-style reconciliation daemon
+  ffimpl watch      [path] [--interval 30] [--probe-interval 300] [--approve]
+                                                             Run continuous reconciliation daemon (+ optional outer probes)
+  ffimpl probe      [path] [--probe id] [--no-open-issue]    Run configured outer-loop probes & auto-file drift/regressions
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
                                                              Ready & merge a staged PR via target plugin, then run post_merge
   ffimpl post-merge [path] [--sha S] [--pr N]                Run post_merge gates/probes on main & file regressions
@@ -779,6 +791,46 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "probe") {
+    const probeIds =
+      typeof flags.probe === "string"
+        ? flags.probe
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+    const report = await engine.runProbes({
+      baseDir,
+      probeIds,
+      openIssueOnFailure: !Boolean(flags["no-open-issue"]),
+      onEvent: (ev) => {
+        const line = formatEventLine(ev);
+        if (line) console.log(line);
+      },
+    });
+
+    const factoryDir = path.join(baseDir, ".factory");
+    await fs.mkdir(factoryDir, { recursive: true });
+    await fs.writeFile(
+      path.join(factoryDir, "events.jsonl"),
+      report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
+      "utf8"
+    );
+    await fs.writeFile(
+      path.join(factoryDir, "traces.otlp.json"),
+      JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
+      "utf8"
+    );
+
+    console.log(
+      `\n${C.bold}Probe Summary:${C.reset} healthy=${report.healthy} checked=${report.checks.length} openedIssues=${report.openedIssueIds.length}\n`
+    );
+    if (!report.healthy) {
+      process.exit(1);
+    }
+    return;
+  }
+
   if (cmd === "status") {
     const backlogPlugin = registry.getBacklog(config.backlog.plugin);
     const issues = await backlogPlugin.list(config.backlog, {
@@ -805,8 +857,14 @@ async function main(): Promise<void> {
     }
 
     const activeLeases = Object.values(st.leases).filter((l) => Date.parse(l.expiresAt) > Date.now());
+    const spend24h = computeRollingSpendUsd(st);
+    const failStreak = countRecentConsecutiveFailures(st);
+    const dailyCapStr =
+      config.budgets?.max_cost_usd_per_day !== undefined
+        ? `/$${config.budgets.max_cost_usd_per_day.toFixed(2)}`
+        : "";
     console.log(
-      `\n${C.bold}State & Economics:${C.reset} processed=${st.totals.issuesProcessed} succeeded=${st.totals.issuesSucceeded} tokens=${st.totals.tokensUsed.toLocaleString()} cost=$${st.totals.costUsd.toFixed(4)} activeLeases=${activeLeases.length} approvals=${st.approvals.length}`
+      `\n${C.bold}State & Economics:${C.reset} processed=${st.totals.issuesProcessed} succeeded=${st.totals.issuesSucceeded} tokens=${st.totals.tokensUsed.toLocaleString()} cost=$${st.totals.costUsd.toFixed(4)} (24h=$${spend24h.toFixed(4)}${dailyCapStr}) failStreak=${failStreak} activeLeases=${activeLeases.length} approvals=${st.approvals.length}`
     );
     console.log("");
     return;
@@ -869,6 +927,9 @@ async function main(): Promise<void> {
 
     if (cmd === "watch") {
       const intervalSec = Math.max(1, Number(flags.interval ?? 30));
+      const probeIntervalSec =
+        flags["probe-interval"] !== undefined ? Math.max(0, Number(flags["probe-interval"])) : 0;
+      let lastProbeAt = 0;
       let stopping = false;
       const stopHandler = () => {
         stopping = true;
@@ -877,11 +938,40 @@ async function main(): Promise<void> {
       process.on("SIGINT", stopHandler);
       process.on("SIGTERM", stopHandler);
 
+      const probeMeta =
+        probeIntervalSec > 0 && Object.keys(config.probes ?? {}).length > 0
+          ? `, probes every ${probeIntervalSec}s`
+          : "";
       console.log(
-        `\n${C.bold}Watching Factory:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(poll every ${intervalSec}s, Ctrl+C to stop)${C.reset}`
+        `\n${C.bold}Watching Factory:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(poll every ${intervalSec}s${probeMeta}, Ctrl+C to stop)${C.reset}`
       );
       while (!stopping) {
+        if (
+          probeIntervalSec > 0 &&
+          Object.keys(config.probes ?? {}).length > 0 &&
+          Date.now() - lastProbeAt >= probeIntervalSec * 1000
+        ) {
+          lastProbeAt = Date.now();
+          const probeReport = await engine.runProbes({
+            baseDir,
+            openIssueOnFailure: !Boolean(flags["no-open-issue"]),
+            onEvent: (ev) => {
+              const line = formatEventLine(ev);
+              if (line) console.log(line);
+            },
+          });
+          if (!probeReport.healthy || probeReport.openedIssueIds.length > 0) {
+            await persistObservability(probeReport.events);
+          }
+        }
+
         const rep = await runCycle();
+        if (rep.haltedReason) {
+          console.log(
+            `\n${C.red}⛔ Watch auto-paused:${C.reset} ${rep.haltedReason}\n${C.dim}Inspect \`ffimpl status\` or resolve the failure before restarting \`ffimpl watch\`.${C.reset}\n`
+          );
+          break;
+        }
         if (rep.outcomes.length === 0 && rep.merges.length === 0) {
           console.log(`${C.dim}[${new Date().toLocaleTimeString()}] Idle — no claimable issues${C.reset}`);
         }

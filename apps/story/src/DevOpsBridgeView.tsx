@@ -84,7 +84,7 @@ const PROGRESSION = [
   { ch: "03", idx: 2, level: "L3", discipline: "Loop engineering", name: "Self-Heal", added: "syntax gate + bounded on_fail retry loop with stderr feedback" },
   { ch: "04", idx: 3, level: "L4↔L5", discipline: "Harness + policy", name: "Holdouts", added: "hidden holdout-suite, policy guardrails, human gate (required/auto)" },
   { ch: "05", idx: 4, level: "L4.5", discipline: "Graph engineering", name: "Assembly Line", added: "concurrency: 2, fan-out team, SKILL.md, MCP tools, catalog-info.yaml" },
-  { ch: "06", idx: 5, level: "L5", discipline: "Outer loop + graph", name: "Closed Loop", added: "run budgets, swappable plugins, post-deploy probe → backlog edge" },
+  { ch: "06", idx: 5, level: "L5", discipline: "Outer loop + graph", name: "Closed Loop", added: "run/24h budgets & circuit breakers, swappable plugins, post-merge & outer probes → backlog edge" },
 ];
 
 export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsBridgeViewProps) {
@@ -223,6 +223,10 @@ npx ffimpl doctor && npx ffimpl plan && npx ffimpl tick
 npx ffimpl merge <pr-or-issue>      # e.g. \`npx ffimpl merge 9\` or \`npx ffimpl merge GH-7\`
 npx ffimpl post-merge               # or run post_merge gates/probes standalone (e.g. from CI)
 
+# Closed-loop outer sensing (detect drift & auto-file deduplicated tickets):
+npx ffimpl probe                    # run configured probes on main right now
+npx ffimpl watch --interval 60 --probe-interval 300   # continuous daemon + periodic probes + circuit breakers
+
 # Or explore the bundled chapter examples in this repo:
 npm run ffimpl -- plan  examples/03-verification-loop
 npm run ffimpl -- run   examples/03-verification-loop
@@ -255,7 +259,9 @@ npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
   scrub_host_env: true                          # Strip GITHUB_TOKEN & *_SECRET from gates/workers
 
 budgets:
-  max_cost_usd_per_run: 5.00                    # Hard denial-of-wallet circuit breaker
+  max_cost_usd_per_run: 5.00                    # Hard per-run USD circuit breaker
+  max_cost_usd_per_day: 15.00                   # Rolling 24h USD cap across \`run\` / \`watch\`
+  max_consecutive_failures: 3                   # Auto-pause \`watch\` on repeated failures
 
 merge_policy:
   reconcile_on_run: true                        # Land approved in_review PRs on \`run\` / \`watch\`

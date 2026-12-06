@@ -532,6 +532,15 @@
         "max_cost_usd_per_run": {
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "max_cost_usd_per_day": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_consecutive_failures": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
         }
       }
     },

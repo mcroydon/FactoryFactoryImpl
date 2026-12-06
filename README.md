@@ -31,6 +31,8 @@ npx ffimpl doctor                   # verify git, Docker, credentials, and CLI t
 npx ffimpl plan                     # preview claimable & dependency-deferred issues
 npx ffimpl tick                     # claim 1 issue → sandbox → gates → Draft PR
 npx ffimpl merge <pr|issue>         # ready & merge PR, then run post_merge checks on main
+npx ffimpl probe                    # run outer-loop probes on main & auto-file regressions
+npx ffimpl watch --interval 60 --probe-interval 300   # closed-loop self-feedback daemon
 ```
 
 ### Build & Explore This Monorepo
@@ -88,7 +90,7 @@ npm run ffimpl -- plan examples/cdk-example
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers, shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `merge`, `post-merge`, `approve`, `graph`, `status`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `merge`, `post-merge`, `approve`, `graph`, `status`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
@@ -106,7 +108,15 @@ trust:
   scrub_host_env: true                            # Strip GITHUB_TOKEN & *_SECRET from gates/workers
 
 budgets:
-  max_cost_usd_per_run: 5.00                      # Hard USD circuit breaker
+  max_cost_usd_per_run: 5.00                      # Hard per-run USD circuit breaker
+  max_cost_usd_per_day: 15.00                     # Rolling 24-hour USD cap across `run` / `watch`
+  max_consecutive_failures: 3                     # Auto-pause `watch` after N consecutive failures
+
+merge_policy:
+  reconcile_on_run: true                          # Land approved `in_review` PRs on `run` / `watch`
+  require_approval: true                          # Authorized PR review, `/approve`, or `ffimpl approve`
+  require_checks: true
+  merge_method: squash
 ```
 
 Additional built-in hardening:

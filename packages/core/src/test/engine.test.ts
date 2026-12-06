@@ -1,12 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  computeRollingSpendUsd,
+  countRecentConsecutiveFailures,
   defineFactory,
   exportGraphToDot,
   exportGraphToMermaid,
   extractIssueIdPrefix,
   FactoryEngine,
   generateFactoryJsonSchema,
+  MemoryStateStore,
   parseFactoryYaml,
   parseIssueDependencies,
   resolveUnmetDependencies,
@@ -602,5 +605,118 @@ pipeline:
     assert.deepEqual(report.outcomes.map((o) => o.issueId), ["GH-1", "GH-2"]);
     assert.equal(report.postMerges.length, 2);
     assert.ok(report.postMerges.every((p) => p.healthy));
+  });
+
+  it("runs standalone outer-loop probes with deduplicated issue filing and enforces 24h spend & failure circuit breakers", async () => {
+    const cfg = defineFactory({
+      name: "self-feedback-factory",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      probes: {
+        health: {
+          plugin: "local-health",
+          target: "default",
+          on_failure: { action: "open-issue", labels: ["regression", "factory:ready"], priority: "high" },
+        },
+      },
+      budgets: {
+        max_tokens_per_run: 100_000,
+        max_issues_per_run: 5,
+        max_stage_executions: 50,
+        max_cost_usd_per_day: 2.0,
+        max_consecutive_failures: 2,
+      },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests" },
+      ],
+    });
+
+    // 1) Standalone outer-loop probe detects drift and deduplicates follow-up tickets
+    const world = new VirtualFactoryWorld({
+      scenario: "closed-loop",
+      issues: [],
+      files: { "src/health.js": `export const health = { cache: "cold" };\n` },
+    });
+    const engine = new FactoryEngine(cfg, createVirtualPluginRegistry(world));
+    const probe1 = await engine.runProbes();
+    assert.equal(probe1.healthy, false);
+    assert.equal(probe1.openedIssueIds.length, 1);
+    assert.equal(world.issues.length, 1);
+    assert.ok(probe1.events.some((e) => e.type === "factory.probe.run.completed"));
+
+    const probe2 = await engine.runProbes();
+    assert.equal(probe2.healthy, false);
+    assert.equal(probe2.openedIssueIds.length, 0);
+    assert.equal(world.issues.length, 1);
+
+    // 2) Rolling 24h spend cap halts run() before claiming work (ignoring spend >24h old)
+    const store = new MemoryStateStore();
+    const oldTs = new Date(Date.now() - 30 * 60 * 60 * 1000).toISOString();
+    const recentTs = new Date().toISOString();
+    await store.recordOutcome(cfg.name, {
+      issueId: "OLD-1",
+      title: "Old run",
+      finalStatus: "done",
+      attempts: 1,
+      tokensUsed: 1000,
+      costUsd: 50.0,
+      completedAt: oldTs,
+    });
+    await store.recordOutcome(cfg.name, {
+      issueId: "REC-1",
+      title: "Recent run",
+      finalStatus: "done",
+      attempts: 1,
+      tokensUsed: 1000,
+      costUsd: 2.25,
+      completedAt: recentTs,
+    });
+    const st = await store.load(cfg.name);
+    assert.equal(computeRollingSpendUsd(st), 2.25);
+
+    const haltedCost = await engine.run({ stateStore: store });
+    assert.equal(haltedCost.outcomes.length, 0);
+    assert.match(haltedCost.haltedReason ?? "", /24h USD budget cap/);
+    assert.ok(haltedCost.events.some((e) => e.type === "factory.budget.halted"));
+
+    // 3) Consecutive failure circuit breaker ignores `in_review` pauses and trips on 2 `blocked` outcomes
+    const failStore = new MemoryStateStore();
+    await failStore.recordOutcome(cfg.name, {
+      issueId: "F-1",
+      title: "Fail 1",
+      finalStatus: "blocked",
+      attempts: 3,
+      tokensUsed: 100,
+      costUsd: 0.01,
+      completedAt: recentTs,
+    });
+    await failStore.recordOutcome(cfg.name, {
+      issueId: "R-1",
+      title: "Paused review",
+      finalStatus: "in_review",
+      attempts: 1,
+      tokensUsed: 100,
+      costUsd: 0.01,
+      completedAt: recentTs,
+    });
+    await failStore.recordOutcome(cfg.name, {
+      issueId: "F-2",
+      title: "Fail 2",
+      finalStatus: "blocked",
+      attempts: 3,
+      tokensUsed: 100,
+      costUsd: 0.01,
+      completedAt: recentTs,
+    });
+    assert.equal(countRecentConsecutiveFailures(await failStore.load(cfg.name)), 2);
+
+    const haltedFail = await engine.run({ stateStore: failStore });
+    assert.equal(haltedFail.outcomes.length, 0);
+    assert.match(haltedFail.haltedReason ?? "", /Circuit breaker tripped/);
+    assert.ok(haltedFail.events.some((e) => e.type === "factory.budget.halted"));
   });
 });

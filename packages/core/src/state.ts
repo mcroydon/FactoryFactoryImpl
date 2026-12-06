@@ -75,6 +75,42 @@ export function createEmptyState(factoryName: string): FactoryState {
 }
 
 /**
+ * Sums USD spend recorded in `state.history` within a rolling window (default 24 hours).
+ */
+export function computeRollingSpendUsd(
+  state: FactoryState,
+  windowMs = 24 * 60 * 60 * 1000,
+  nowMs = Date.now()
+): number {
+  const cutoff = nowMs - windowMs;
+  let total = 0;
+  for (const item of state.history) {
+    const ts = Date.parse(item.completedAt);
+    if (!Number.isNaN(ts) && ts >= cutoff && Number.isFinite(item.costUsd)) {
+      total += item.costUsd;
+    }
+  }
+  return Number(total.toFixed(6));
+}
+
+/**
+ * Counts trailing consecutive failed/blocked outcomes at the end of `state.history`.
+ * Intentional `in_review` human-gate pauses do not increment the failure streak.
+ */
+export function countRecentConsecutiveFailures(state: FactoryState): number {
+  let streak = 0;
+  for (let i = state.history.length - 1; i >= 0; i -= 1) {
+    const status = state.history[i].finalStatus;
+    if (status === "blocked") {
+      streak += 1;
+    } else if (status === "done") {
+      break;
+    }
+  }
+  return streak;
+}
+
+/**
  * Browser-safe & test-safe in-memory StateStore implementation.
  */
 export class MemoryStateStore implements StateStore {

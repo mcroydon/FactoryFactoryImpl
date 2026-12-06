@@ -16,8 +16,8 @@
    - A `git worktree`'s `.git` file points back to the parent repo's `.git/worktrees/<id>` path on the host, so `git` commands executed *inside* a container that only mounts the worktree directory cannot traverse git history unless handled via shallow clone or separate container volume.
 4. **JSON file state store (`.factory/state.json`) is single-host only.**
    - `FileStateStore` uses atomic rename + in-process locking, which is great for a single laptop or single CI runner, but does not support multi-host distributed workers or crash-safe SQL transactions.
-5. **No daily spend cap or automatic PR conflict rebasing yet.**
-   - `budgets.max_cost_usd_per_run` caps a single run, not cumulative spend across a 24-hour `ffimpl watch` daemon. Concurrent PRs touching overlapping files require manual rebase rather than speculative merge-queue rebasing.
+5. **No automatic PR conflict rebasing yet.**
+   - `budgets.max_cost_usd_per_run`, `budgets.max_cost_usd_per_day`, and `budgets.max_consecutive_failures` protect single runs and `ffimpl watch` daemons, but concurrent PRs touching overlapping files still require manual rebase rather than speculative merge-queue rebasing.
 
 ---
 
@@ -39,11 +39,12 @@ Remaining sandbox work:
 Progress made:
 - [x] **Tracker-agnostic issue dependency queues:** `Issue.dependsOn` / `unmetDependencies` with automatic deferral (`factory.issue.deferred`) and unblocking across local JSONL, GitHub Issues (`Depends on #N`), and Linear native `blocks` relations.
 - [x] **Post-merge verification (`post_merge:` & `ffimpl post-merge`):** Run gates, smoke probes, and release targets on `main` after landing a PR, with deduplicated auto-regression issue filing on failure.
-- [x] **CLI landing (`ffimpl merge <pr|issue>`):** Provider-neutral `TargetPlugin.merge()` hook (implemented for `github-pr` with GraphQL draft-to-ready, squash/merge/rebase, branch cleanup, and automatic `post_merge` chaining).
+- [x] **CLI landing & Level 4/5 merge loops (`ffimpl merge`, `merge_policy`):** Provider-neutral `TargetPlugin.checkMergeReady()` + `merge()` (implemented for `github-pr` with GraphQL draft-to-ready, trust-authorized approval/check enforcement, squash/merge/rebase, branch cleanup, automatic `post_merge` chaining, and multi-wave dependency unblocking).
+- [x] **Closed-loop outer sensing & safety circuit breakers:** Standalone `ffimpl probe`, periodic `ffimpl watch --probe-interval <sec>`, rolling 24h spend cap (`budgets.max_cost_usd_per_day`), and consecutive-failure auto-pause (`budgets.max_consecutive_failures`).
 
 Remaining runtime & economics work:
 - [ ] **`SqliteStateStore` (and optional Postgres adapter):** ACID leases with heartbeats/TTL expiry, multi-host `ffimpl watch` safety, and queryable run history.
-- [ ] **Rolling spend & blast-radius limits:** `budgets.max_cost_usd_per_day`, `max_wall_time_ms`, and `max_files_changed` enforced inside `FactoryEngine`.
+- [ ] **Additional blast-radius caps:** `budgets.max_wall_time_ms` and `max_files_changed` enforced inside `FactoryEngine`.
 - [ ] **Speculative merge queue & auto-rebase:** Automatically rebase/re-verify `factory/*` branches when `main` advances mid-run.
 - [ ] **Deterministic replay & benchmark harness (`ffimpl replay` / `ffimpl bench`):** Record LLM/tool/gate boundaries so failed runs can be replayed deterministically against new prompts, models, or harnesses to measure pass rate, latency, and USD/issue.
 

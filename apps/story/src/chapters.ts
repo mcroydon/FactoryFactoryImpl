@@ -452,7 +452,7 @@ pipeline:
     devopsBridge:
       "Completes the outer reconciliation loop: a degraded post-deploy probe adds a feedback edge straight back to `backlog`, closing the graph so regressions self-heal autonomously (inspect the DOT/Mermaid tab to see the full cycle).",
     whatChanged:
-      "Added `budgets`, `probes.health` feeding regressions back into `backlog`, and plugin swap points (`github-issues`, live LLMs, `http-health`) with zero pipeline changes.",
+      "Added `budgets` (including 24h spend & failure circuit breakers), `probes.health` feeding regressions back into `backlog`, and plugin swap points (`github-issues`, live LLMs, `http-health`) with zero pipeline changes.",
     cliCommand: "npm run ffimpl -- run examples/06-closed-loop",
     yaml: `apiVersion: ffimpl/v1alpha1
 name: 06-closed-loop-factory
@@ -462,6 +462,8 @@ budgets:
   max_tokens_per_run: 50000
   max_issues_per_run: 5
   max_stage_executions: 30
+  max_cost_usd_per_day: 10.00
+  max_consecutive_failures: 3
 
 backlog:
   plugin: local-jsonl

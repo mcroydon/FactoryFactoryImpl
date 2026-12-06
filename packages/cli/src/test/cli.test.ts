@@ -104,10 +104,14 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       const planRes = await runCli(["plan", tmpDir]);
       assert.match(planRes.stdout, /Planned Actions \(1 claimable issue/);
 
-      // 3) post-merge command runs cleanly on local repo (0 stages -> healthy)
+      // 3) post-merge and probe commands run cleanly on local repo (0 stages/probes -> healthy)
       const pmRes = await runCli(["post-merge", tmpDir]);
       assert.match(pmRes.stdout, /Post-Merge Healthy/);
       assert.match(pmRes.stdout, /healthy=true/);
+
+      const probeRes = await runCli(["probe", tmpDir]);
+      assert.match(probeRes.stdout, /Probes Healthy/);
+      assert.match(probeRes.stdout, /healthy=true/);
 
       // 4) merge command on local-release target fails with a clear unsupported-target message
       await assert.rejects(

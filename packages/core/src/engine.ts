@@ -15,7 +15,7 @@ import {
 } from "./plugins.js";
 import { FactoryConfig, PipelineStageConfig, TargetConfig } from "./schema.js";
 import { findDeniedPathViolation } from "./security.js";
-import { StateStore } from "./state.js";
+import { computeRollingSpendUsd, countRecentConsecutiveFailures, StateStore } from "./state.js";
 import { estimateCostUsd } from "./telemetry.js";
 
 export interface PlannedAction {
@@ -95,6 +95,32 @@ export interface MergeReport {
   events: readonly FactoryCloudEvent[];
 }
 
+export interface ProbeRunOptions {
+  baseDir?: string;
+  /** Optional subset of probe IDs from `probes:` to run (defaults to all configured probes) */
+  probeIds?: string[];
+  /** Whether a failing probe with `on_failure.action: open-issue` may file a deduplicated backlog ticket (default true) */
+  openIssueOnFailure?: boolean;
+  onEvent?: EventSink;
+}
+
+export interface ProbeCheckOutcome {
+  probeId: string;
+  plugin: string;
+  healthy: boolean;
+  summary: string;
+  details?: string;
+  openedIssueId?: string;
+}
+
+export interface ProbeRunReport {
+  factoryName: string;
+  healthy: boolean;
+  checks: ProbeCheckOutcome[];
+  openedIssueIds: string[];
+  events: readonly FactoryCloudEvent[];
+}
+
 /**
  * Resolves which dependencies of `issue` are still open/unmet.
  * Honors pre-resolved `issue.unmetDependencies` from remote trackers (e.g. GitHub, Linear)
@@ -152,6 +178,7 @@ export interface FactoryRunReport {
   releases: ReleaseArtifact[];
   merges: MergeReport[];
   postMerges: PostMergeReport[];
+  haltedReason?: string;
   totalTokensUsed: number;
   totalCostUsd: number;
   costPerDoneIssueUsd: number;
@@ -327,30 +354,63 @@ export class FactoryEngine {
     const reconciledInReviewIds = new Set<string>();
     const resolvedDependencyIds = new Set<string>();
     let mainUnhealthy = false;
+    let haltedReason: string | undefined;
+
+    const halt = (kind: string, reason: string, extra: Record<string, unknown> = {}) => {
+      haltedReason = reason;
+      bus.emit("factory.budget.halted", { factoryName: this.config.name, kind, reason, ...extra });
+    };
 
     const forwardSubEvent: EventSink = (ev) => {
       bus.emit(ev.type, ev.data, ev.subject);
     };
 
     try {
+      // Check persistent 24h spend cap and consecutive-failure circuit breaker before any work or merges
+      if (options.stateStore) {
+        const persisted = await options.stateStore.load(this.config.name);
+        if (budgets.max_cost_usd_per_day !== undefined) {
+          const dailySpent = computeRollingSpendUsd(persisted);
+          if (dailySpent >= budgets.max_cost_usd_per_day) {
+            halt(
+              "daily_cost",
+              `Rolling 24h USD budget cap reached ($${dailySpent.toFixed(4)} >= $${budgets.max_cost_usd_per_day.toFixed(2)})`,
+              { dailySpentUsd: dailySpent, limitUsd: budgets.max_cost_usd_per_day }
+            );
+          }
+        }
+        if (!haltedReason && budgets.max_consecutive_failures !== undefined) {
+          const streak = countRecentConsecutiveFailures(persisted);
+          if (streak >= budgets.max_consecutive_failures) {
+            halt(
+              "consecutive_failures",
+              `Circuit breaker tripped after ${streak} consecutive failed/blocked issue(s) (limit=${budgets.max_consecutive_failures})`,
+              { consecutiveFailures: streak, limit: budgets.max_consecutive_failures }
+            );
+          }
+        }
+      }
+
       // Spin up any declared Digital Twins before processing issues
-      for (const [twinName, twinCfg] of Object.entries(this.config.twins ?? {})) {
-        const twinPlugin = this.registry.getTwin(twinCfg.plugin);
-        const handle = await twinPlugin.start(twinName, twinCfg, ctx);
-        runningTwins.push(handle);
-        Object.assign(twinEnv, handle.env);
-        bus.emit("factory.twin.started", {
-          twinName,
-          plugin: twinCfg.plugin,
-          url: handle.url,
-          envKeys: Object.keys(handle.env),
-        });
+      if (!haltedReason) {
+        for (const [twinName, twinCfg] of Object.entries(this.config.twins ?? {})) {
+          const twinPlugin = this.registry.getTwin(twinCfg.plugin);
+          const handle = await twinPlugin.start(twinName, twinCfg, ctx);
+          runningTwins.push(handle);
+          Object.assign(twinEnv, handle.env);
+          bus.emit("factory.twin.started", {
+            twinName,
+            plugin: twinCfg.plugin,
+            url: handle.url,
+            envKeys: Object.keys(handle.env),
+          });
+        }
       }
 
       // Level 4 reconciliation: inspect `in_review` staged PRs/MRs and merge any that are ready
       // (without re-running the coding worker), then run `post_merge` and unblock downstream work.
       const mergePolicy = this.config.merge_policy;
-      if (mergePolicy?.reconcile_on_run) {
+      if (!haltedReason && mergePolicy?.reconcile_on_run) {
         const mergeTargetName = mergePolicy.target ?? "default";
         const mergeTargetCfg = this.resolveTarget(mergeTargetName);
         const mergeTargetPlugin = this.registry.getTarget(mergeTargetCfg.plugin);
@@ -421,24 +481,59 @@ export class FactoryEngine {
             }
             if (mergeReport.postMerge && !mergeReport.postMerge.healthy) {
               mainUnhealthy = true;
+              halt("post_merge_failed", `Halted run because post_merge failed after merging ${mergeReport.result.ref}`);
               break;
             }
           }
         }
       }
 
-      while (!mainUnhealthy && outcomes.length < issueLimit) {
+      while (!mainUnhealthy && !haltedReason && outcomes.length < issueLimit) {
         if (state.totalTokensUsed >= budgets.max_tokens_per_run) {
+          halt("run_tokens", `Run token budget reached (${state.totalTokensUsed} >= ${budgets.max_tokens_per_run})`);
           break;
         }
         if (
           budgets.max_cost_usd_per_run !== undefined &&
           state.totalCostUsd >= budgets.max_cost_usd_per_run
         ) {
+          halt(
+            "run_cost",
+            `Run USD budget cap reached ($${state.totalCostUsd.toFixed(4)} >= $${budgets.max_cost_usd_per_run.toFixed(2)})`
+          );
           break;
         }
         if (state.totalStageExecutions >= budgets.max_stage_executions) {
+          halt(
+            "stage_executions",
+            `Stage execution budget reached (${state.totalStageExecutions} >= ${budgets.max_stage_executions})`
+          );
           break;
+        }
+        if (options.stateStore && (budgets.max_cost_usd_per_day !== undefined || budgets.max_consecutive_failures !== undefined)) {
+          const persisted = await options.stateStore.load(this.config.name);
+          if (budgets.max_cost_usd_per_day !== undefined) {
+            const dailySpent = computeRollingSpendUsd(persisted);
+            if (dailySpent >= budgets.max_cost_usd_per_day) {
+              halt(
+                "daily_cost",
+                `Rolling 24h USD budget cap reached ($${dailySpent.toFixed(4)} >= $${budgets.max_cost_usd_per_day.toFixed(2)})`,
+                { dailySpentUsd: dailySpent, limitUsd: budgets.max_cost_usd_per_day }
+              );
+              break;
+            }
+          }
+          if (budgets.max_consecutive_failures !== undefined) {
+            const streak = countRecentConsecutiveFailures(persisted);
+            if (streak >= budgets.max_consecutive_failures) {
+              halt(
+                "consecutive_failures",
+                `Circuit breaker tripped after ${streak} consecutive failed/blocked issue(s) (limit=${budgets.max_consecutive_failures})`,
+                { consecutiveFailures: streak, limit: budgets.max_consecutive_failures }
+              );
+              break;
+            }
+          }
         }
 
         const currentIssues = await backlogPlugin.list(this.config.backlog, ctx);
@@ -542,6 +637,7 @@ export class FactoryEngine {
               postMerges.push(pm);
               if (!pm.healthy) {
                 mainUnhealthy = true;
+                halt("post_merge_failed", `Halted run because post_merge failed after landing ${out.issueId}`);
                 break;
               }
             }
@@ -569,6 +665,7 @@ export class FactoryEngine {
       merged: merges.filter((m) => m.result.merged).length,
       postMergesRun: postMerges.length,
       blocked: outcomes.filter((o) => o.finalStatus === "blocked" || o.finalStatus === "in_review").length,
+      haltedReason,
       totalTokensUsed: state.totalTokensUsed,
       totalCostUsd,
       costPerDoneIssueUsd,
@@ -582,6 +679,7 @@ export class FactoryEngine {
       releases,
       merges,
       postMerges,
+      ...(haltedReason ? { haltedReason } : {}),
       totalTokensUsed: state.totalTokensUsed,
       totalCostUsd,
       costPerDoneIssueUsd,
@@ -1709,6 +1807,218 @@ export class FactoryEngine {
       result,
       postMerge,
       events: postMerge ? [...bus.all(), ...postMerge.events] : bus.all(),
+    };
+  }
+
+  /**
+   * Standalone outer-loop probe sensing (`ffimpl probe` / `ffimpl watch --probe-interval`).
+   * Evaluates configured `probes:` against `default_branch` or live endpoints independently
+   * of merges and auto-files deduplicated backlog issues when drift or regressions are detected.
+   */
+  async runProbes(options: ProbeRunOptions = {}): Promise<ProbeRunReport> {
+    const baseDir = options.baseDir ?? ".";
+    const bus = new EventBus(`ffimpl://${this.config.name}`);
+    if (options.onEvent) bus.subscribe(options.onEvent);
+
+    const allProbeIds = Object.keys(this.config.probes ?? {});
+    const targetIds = options.probeIds && options.probeIds.length > 0 ? options.probeIds : allProbeIds;
+    for (const id of targetIds) {
+      if (!this.config.probes[id]) {
+        throw new Error(`Unknown probe "${id}". Configured probes: ${allProbeIds.join(", ") || "(none)"}`);
+      }
+    }
+
+    const defaultBranch = this.config.repo.default_branch ?? "main";
+    bus.emit("factory.probe.run.started", {
+      factoryName: this.config.name,
+      branch: defaultBranch,
+      probeIds: targetIds,
+    });
+
+    if (targetIds.length === 0) {
+      bus.emit("factory.probe.run.completed", {
+        factoryName: this.config.name,
+        healthy: true,
+        checked: 0,
+        failed: 0,
+        openedIssueIds: [],
+      });
+      return {
+        factoryName: this.config.name,
+        healthy: true,
+        checks: [],
+        openedIssueIds: [],
+        events: bus.all(),
+      };
+    }
+
+    const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
+    const repoPlugin = this.registry.getRepo(this.config.repo.plugin);
+    const ctx: PluginContext = {
+      baseDir,
+      factoryName: this.config.name,
+      trust: this.config.trust,
+      sandbox: this.config.sandbox,
+    };
+
+    const syntheticIssue: Issue = {
+      id: `PROBE-${Date.now().toString(36)}`,
+      title: `Scheduled probe check on ${defaultBranch}`,
+      description: `Standalone probe evaluation on ${defaultBranch}`,
+      status: "in_progress",
+    };
+
+    const openIssueOnFailure = options.openIssueOnFailure !== false;
+    const checks: ProbeCheckOutcome[] = [];
+    const openedIssueIds: string[] = [];
+    let healthy = true;
+    let workspace: WorkspaceHandle | undefined;
+
+    const openProbeIssueIfNotDuplicate = async (params: {
+      probeId: string;
+      title: string;
+      description: string;
+      labels: string[];
+      priority: "low" | "medium" | "high" | "critical";
+    }): Promise<string | undefined> => {
+      if (!openIssueOnFailure) return undefined;
+      try {
+        const existing = await backlogPlugin.list(this.config.backlog, ctx);
+        const dup = existing.find(
+          (i) => i.status !== "done" && i.title.toLowerCase() === params.title.toLowerCase()
+        );
+        if (dup) return undefined;
+      } catch {
+        // Proceed with issue creation if list check fails
+      }
+      const created = await backlogPlugin.create(this.config.backlog, ctx, {
+        title: params.title,
+        description: params.description,
+        labels: params.labels,
+        priority: params.priority,
+      });
+      openedIssueIds.push(created.id);
+      bus.emit(
+        "factory.issue.opened",
+        {
+          issueId: created.id,
+          title: created.title,
+          sourceStage: `probe:${params.probeId}`,
+          labels: params.labels,
+        },
+        created.id
+      );
+      return created.id;
+    };
+
+    try {
+      const needsWorkspace = targetIds.some((id) => this.config.probes[id].plugin === "local-health");
+      if (needsWorkspace) {
+        workspace = await repoPlugin.createWorkspace(
+          this.config.repo,
+          this.config.sandbox,
+          ctx,
+          syntheticIssue
+        );
+        if (!workspace.sandbox && this.config.sandbox) {
+          workspace = { ...workspace, sandbox: this.config.sandbox };
+        }
+        bus.emit(
+          "factory.sandbox.created",
+          {
+            workspaceId: workspace.id,
+            branch: workspace.branch,
+            isolated: workspace.isolated,
+            sandboxPlugin: workspace.sandbox?.plugin ?? (workspace.isolated ? "git-worktree" : "none"),
+            sandboxImage: workspace.sandbox?.image,
+            sandboxNetwork: workspace.sandbox?.network,
+            hasAgentsMd: Boolean(workspace.agentsMd),
+          },
+          syntheticIssue.id
+        );
+      }
+
+      const activeRelease: ReleaseArtifact = {
+        releaseId: `probe-${defaultBranch}`,
+        issueId: syntheticIssue.id,
+        branch: defaultBranch,
+        environment: defaultBranch,
+        location: workspace?.path ?? baseDir,
+        deployedAt: new Date().toISOString(),
+        summary: `Probe target ${defaultBranch}`,
+      };
+
+      for (const probeId of targetIds) {
+        const probeCfg = this.config.probes[probeId];
+        const probePlugin = this.registry.getProbe(probeCfg.plugin);
+        const res = await probePlugin.check(probeCfg, ctx, activeRelease);
+
+        bus.emit(
+          "factory.probe.evaluated",
+          {
+            stage: `probe:${probeId}`,
+            probeId,
+            plugin: probeCfg.plugin,
+            releaseId: activeRelease.releaseId,
+            healthy: res.healthy,
+            summary: res.summary,
+            details: res.details,
+          },
+          syntheticIssue.id
+        );
+
+        let openedIssueId: string | undefined;
+        if (!res.healthy) {
+          healthy = false;
+          if (probeCfg.on_failure.action === "open-issue") {
+            openedIssueId = await openProbeIssueIfNotDuplicate({
+              probeId,
+              title:
+                res.suggestedIssue?.title ??
+                `[Probe] "${probeId}" detected failure on ${defaultBranch}`,
+              description:
+                res.suggestedIssue?.description ??
+                `Outer-loop probe \`${probeId}\` (${probeCfg.plugin}) failed on \`${defaultBranch}\`:\n\n${res.details ?? res.summary}`,
+              labels: probeCfg.on_failure.labels,
+              priority: probeCfg.on_failure.priority,
+            });
+          }
+        }
+
+        checks.push({
+          probeId,
+          plugin: probeCfg.plugin,
+          healthy: res.healthy,
+          summary: res.summary,
+          details: res.details,
+          openedIssueId,
+        });
+      }
+    } finally {
+      if (workspace && this.config.sandbox?.cleanup !== false) {
+        await repoPlugin.cleanupWorkspace(this.config.repo, this.config.sandbox, ctx, workspace).catch(() => undefined);
+        bus.emit(
+          "factory.sandbox.cleaned",
+          { workspaceId: workspace.id, branch: workspace.branch },
+          syntheticIssue.id
+        );
+      }
+    }
+
+    bus.emit("factory.probe.run.completed", {
+      factoryName: this.config.name,
+      healthy,
+      checked: checks.length,
+      failed: checks.filter((c) => !c.healthy).length,
+      openedIssueIds,
+    });
+
+    return {
+      factoryName: this.config.name,
+      healthy,
+      checks,
+      openedIssueIds,
+      events: bus.all(),
     };
   }
 

@@ -86,6 +86,8 @@ function eventToActiveNode(ev: FactoryCloudEvent | undefined): {
     case "factory.merge.completed":
     case "factory.post_merge.started":
     case "factory.post_merge.completed":
+    case "factory.probe.run.started":
+    case "factory.probe.run.completed":
       return { nodeId: "repo", edgeKind: "flow" };
     case "factory.stage.started":
     case "factory.stage.completed":
@@ -148,6 +150,26 @@ function summarizeEvent(ev: FactoryCloudEvent): { badge: string; tone: string; t
         text: d.healthy
           ? `Post-merge healthy (${String(d.stagesRun ?? 0)} stage(s) passed)`
           : `Post-merge failed${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""}`,
+      };
+    case "factory.probe.run.started":
+      return {
+        badge: "PROBING",
+        tone: "info",
+        text: `Running outer probes on ${String(d.branch ?? "main")} (${((d.probeIds as string[]) ?? []).join(", ")})`,
+      };
+    case "factory.probe.run.completed":
+      return {
+        badge: d.healthy ? "PROBES OK" : "DRIFT",
+        tone: d.healthy ? "green" : "red",
+        text: d.healthy
+          ? `All ${String(d.checked ?? 0)} probe(s) healthy`
+          : `${String(d.failed ?? 0)}/${String(d.checked ?? 0)} probe(s) failed${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""}`,
+      };
+    case "factory.budget.halted":
+      return {
+        badge: "HALTED",
+        tone: "red",
+        text: String(d.reason ?? "Budget or failure circuit breaker tripped"),
       };
     case "factory.sandbox.created":
       return {

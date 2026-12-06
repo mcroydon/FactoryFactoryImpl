@@ -18,7 +18,8 @@ npx ffimpl doctor                        # Works before or after factory.yml exi
 npx ffimpl plan
 npx ffimpl run
 npx ffimpl tick
-npx ffimpl watch --interval 30
+npx ffimpl watch --interval 30 --probe-interval 300   # Continuous daemon + periodic outer probes
+npx ffimpl probe                         # Run outer-loop probes on main & auto-file deduplicated issues
 npx ffimpl merge <pr|issue>              # Ready & merge a staged PR via target plugin, then run post_merge
 npx ffimpl post-merge                    # Run post_merge gates/probes on main & file regressions
 npx ffimpl approve <issue-id>

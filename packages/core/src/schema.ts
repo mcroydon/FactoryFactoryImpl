@@ -206,6 +206,18 @@ export const BudgetsConfigSchema = z
       .positive()
       .optional()
       .describe("Hard USD spend circuit breaker per factory run (denial-of-wallet protection)"),
+    max_cost_usd_per_day: z
+      .number()
+      .positive()
+      .optional()
+      .describe("Hard rolling 24-hour USD spend cap enforced across runs and `watch` cycles via StateStore"),
+    max_consecutive_failures: z
+      .number()
+      .int()
+      .min(1)
+      .max(20)
+      .optional()
+      .describe("Circuit breaker: halt/pause `run` and `watch` after N consecutive blocked/failed outcomes"),
   })
   .default({
     max_tokens_per_run: 100_000,
@@ -606,6 +618,8 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           max_issues_per_run: { type: "integer", minimum: 1 },
           max_stage_executions: { type: "integer", minimum: 1 },
           max_cost_usd_per_run: { type: "number", exclusiveMinimum: 0 },
+          max_cost_usd_per_day: { type: "number", exclusiveMinimum: 0 },
+          max_consecutive_failures: { type: "integer", minimum: 1, maximum: 20 },
         },
       },
       trust: {

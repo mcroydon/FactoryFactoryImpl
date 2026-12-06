@@ -34,6 +34,9 @@ export type FactoryEventType =
   | "factory.retry.triggered"
   | "factory.deploy.completed"
   | "factory.probe.evaluated"
+  | "factory.probe.run.started"
+  | "factory.probe.run.completed"
+  | "factory.budget.halted"
   | "factory.twin.started"
   | "factory.twin.stopped"
   | "factory.lease.skipped";
