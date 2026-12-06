@@ -1,6 +1,7 @@
 {
   "name": "@ffimpl/plugins",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "description": "Production provider plugins for FactoryFactoryImpl: local git/worktrees, Docker sandboxes, GitHub Issues/PRs, Linear, LLM + stdio MCP loops, CLI agent harnesses, Digital Twins, and JSON-RPC 2.0.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,11 +12,43 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "!dist/test",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mcroydon/FactoryFactoryImpl.git",
+    "directory": "packages/plugins"
+  },
+  "homepage": "https://mcroydon.github.io/FactoryFactoryImpl/",
+  "bugs": {
+    "url": "https://github.com/mcroydon/FactoryFactoryImpl/issues"
+  },
+  "keywords": [
+    "software-factory",
+    "ai-agents",
+    "git-worktree",
+    "github-actions",
+    "mcp",
+    "docker-sandbox",
+    "ffimpl"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/test/*.test.js"
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@ffimpl/core": "0.1.0"
+    "@ffimpl/core": "^0.1.1",
+    "yaml": "^2.7.0"
   }
 }

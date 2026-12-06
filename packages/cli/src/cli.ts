@@ -25,6 +25,7 @@ import {
   resolveGitHubToken,
   resolveProviderCredentials,
 } from "@ffimpl/plugins";
+import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -40,6 +41,15 @@ const C = {
 };
 
 const CONFIG_CANDIDATES = ["factory.yml", "factory.yaml", "factory.json", "factory.ts", "factory.mjs"];
+
+class ConfigNotFoundError extends Error {
+  constructor(public readonly searchedDir: string) {
+    super(
+      `No factory config found in ${searchedDir}. Expected one of: ${CONFIG_CANDIDATES.join(", ")}. Run \`ffimpl init\` to scaffold one.`
+    );
+    this.name = "ConfigNotFoundError";
+  }
+}
 
 async function resolveConfigFile(targetArg?: string): Promise<{ filePath: string; baseDir: string }> {
   const resolved = path.resolve(process.cwd(), targetArg ?? ".");
@@ -59,9 +69,7 @@ async function resolveConfigFile(targetArg?: string): Promise<{ filePath: string
     }
   }
 
-  throw new Error(
-    `No factory config found in ${resolved}. Expected one of: ${CONFIG_CANDIDATES.join(", ")}`
-  );
+  throw new ConfigNotFoundError(resolved);
 }
 
 export async function loadFactoryConfig(targetArg?: string): Promise<{
@@ -160,15 +168,17 @@ function printHelp(): void {
 ${C.bold}ffimpl${C.reset} — First-principles, tool-agnostic software factory CLI
 
 ${C.bold}Usage:${C.reset}
+  ffimpl init    [dir] [--template local|github] [--repo owner/name] [--worker ...] [--actor user]
+                                                         Scaffold factory.yml, AGENTS.md, and .gitignore
+  ffimpl doctor  [path]                                  Check environment, credentials, Docker, and CLI binaries
   ffimpl plan    [path]                                  Validate config, resolve plugins, preview execution plan
-  ffimpl doctor  [path]                                  Check credentials, API keys, Docker, and CLI binaries
   ffimpl run     [path] [--approve] [--max-issues N]     Reconcile backlog through the factory pipeline
   ffimpl tick    [path] [--approve]                      Reconcile a single backlog issue
   ffimpl watch   [path] [--interval 30] [--approve]      Run continuous Symphony-style reconciliation daemon
   ffimpl approve <issueId> [path] [--gate id] [--by me]  Record async human approval to resume an in_review issue
   ffimpl graph   [path] [--format mermaid|dot|json]      Export implicit topology graph
   ffimpl status  [path]                                  Inspect backlog, active leases, approvals, and USD cost
-  ffimpl schema                                          Print JSON Schema (Draft 2020-12) for factory.yml
+  ffimpl schema  [--out file]                            Print or write JSON Schema (Draft 2020-12) for factory.yml
 `);
 }
 
@@ -330,6 +340,100 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
   return checks.every((c) => c.ok);
 }
 
+async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
+  const gitOk = await hasBinary("git");
+  const dockerOk = await hasBinary("docker");
+  const claudeOk = await hasBinary("claude");
+  const codexOk = await hasBinary("codex");
+  const geminiOk = await hasBinary("gemini");
+  const ghToken = await resolveGitHubToken();
+  const hasGitRepo = await fs
+    .access(path.join(targetDir, ".git"))
+    .then(() => true)
+    .catch(() => false);
+
+  const cliHarnesses = [
+    claudeOk ? "claude" : null,
+    codexOk ? "codex" : null,
+    geminiOk ? "gemini" : null,
+  ].filter(Boolean) as string[];
+
+  const apiKeys = [
+    process.env.ANTHROPIC_API_KEY ? "ANTHROPIC_API_KEY" : null,
+    process.env.OPENAI_API_KEY ? "OPENAI_API_KEY" : null,
+    process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY ? "GEMINI_API_KEY" : null,
+    process.env.LINEAR_API_KEY ? "LINEAR_API_KEY" : null,
+  ].filter(Boolean) as string[];
+
+  const checks: Array<{ ok: boolean; optional?: boolean; label: string; detail: string }> = [
+    { ok: true, label: "node", detail: process.version },
+    {
+      ok: gitOk,
+      label: "git",
+      detail: gitOk ? "found in PATH" : "missing — install git",
+    },
+    {
+      ok: hasGitRepo,
+      optional: true,
+      label: "git repo",
+      detail: hasGitRepo
+        ? `initialized in ${targetDir}`
+        : `not yet initialized — run \`git init -b main\``,
+    },
+    {
+      ok: Boolean(ghToken),
+      optional: true,
+      label: "GitHub auth",
+      detail: ghToken
+        ? process.env.GITHUB_TOKEN || process.env.GH_TOKEN
+          ? "authenticated via GITHUB_TOKEN/GH_TOKEN"
+          : "authenticated via `gh auth token`"
+        : "not configured (optional for local mode; run `gh auth login` for GitHub mode)",
+    },
+    {
+      ok: dockerOk,
+      optional: true,
+      label: "docker",
+      detail: dockerOk
+        ? "found in PATH (ready for `sandbox: docker`)"
+        : "not found (optional; `sandbox: git-worktree` works without Docker)",
+    },
+    {
+      ok: cliHarnesses.length > 0,
+      optional: true,
+      label: "CLI coding agents",
+      detail:
+        cliHarnesses.length > 0
+          ? `detected: ${cliHarnesses.join(", ")}`
+          : "none found in PATH (claude, codex, gemini)",
+    },
+    {
+      ok: apiKeys.length > 0,
+      optional: true,
+      label: "API keys",
+      detail:
+        apiKeys.length > 0
+          ? `set: ${apiKeys.join(", ")}`
+          : "none set (ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY)",
+    },
+  ];
+
+  console.log(`\n${C.bold}Factory Doctor:${C.reset} ${C.cyan}Environment Check${C.reset} ${C.dim}(no factory.yml in ${targetDir})${C.reset}\n`);
+  for (const c of checks) {
+    const icon = c.ok
+      ? `${C.green}✓${C.reset}`
+      : c.optional
+        ? `${C.yellow}○${C.reset}`
+        : `${C.red}✗${C.reset}`;
+    console.log(`  ${icon} ${C.bold}${c.label}${C.reset} — ${c.detail}`);
+  }
+  console.log(
+    `\n${C.cyan}Next step:${C.reset} Run ${C.bold}ffimpl init${C.reset} (local) or ${C.bold}ffimpl init --template github${C.reset} (GitHub Issues/PRs) to scaffold a factory.yml.\n`
+  );
+
+  return checks.filter((c) => !c.optional).every((c) => c.ok);
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
@@ -339,8 +443,64 @@ async function main(): Promise<void> {
 
   const { positional, flags } = parseFlags(rest);
 
+  if (cmd === "init") {
+    const targetDir = path.resolve(process.cwd(), positional[0] ?? ".");
+    const templateFlag = typeof flags.template === "string" ? flags.template : undefined;
+    if (templateFlag && templateFlag !== "local" && templateFlag !== "github") {
+      throw new Error(`Invalid --template "${templateFlag}". Expected "local" or "github".`);
+    }
+    const workerFlag = typeof flags.worker === "string" ? flags.worker : undefined;
+    if (
+      workerFlag &&
+      workerFlag !== "claude-code" &&
+      workerFlag !== "codex" &&
+      workerFlag !== "gemini-cli" &&
+      workerFlag !== "coding-agent"
+    ) {
+      throw new Error(
+        `Invalid --worker "${workerFlag}". Expected claude-code, codex, gemini-cli, or coding-agent.`
+      );
+    }
+
+    const res = await scaffoldFactory({
+      dir: targetDir,
+      name: typeof flags.name === "string" ? flags.name : undefined,
+      template: templateFlag as InitTemplate | undefined,
+      repo: typeof flags.repo === "string" ? flags.repo : undefined,
+      worker: workerFlag as InitWorker | undefined,
+      actor: typeof flags.actor === "string" ? flags.actor : undefined,
+      testCommand: typeof flags["test-command"] === "string" ? flags["test-command"] : undefined,
+      force: Boolean(flags.force),
+    });
+
+    console.log(
+      `\n${C.green}✓ Initialized FactoryFactoryImpl${C.reset} in ${C.cyan}${res.dir}${C.reset} ${C.dim}(template=${res.template}, worker=${res.worker})${C.reset}`
+    );
+    if (res.created.length > 0) console.log(`  ${C.green}+ created:${C.reset} ${res.created.join(", ")}`);
+    if (res.updated.length > 0) console.log(`  ${C.yellow}~ updated:${C.reset} ${res.updated.join(", ")}`);
+    if (res.skipped.length > 0) console.log(`  ${C.dim}· skipped (already exists): ${res.skipped.join(", ")}${C.reset}`);
+    console.log(`\n${C.bold}Next steps:${C.reset}`);
+    if (res.template === "github") {
+      console.log(`  1. Review ${C.cyan}factory.yml${C.reset} (set \`repo\` and \`trust.authorized_actors\`)`);
+      console.log(`  2. Push your initial \`main\` commit to GitHub and label an issue \`factory:ready\``);
+      console.log(`  3. Run ${C.bold}ffimpl doctor${C.reset} && ${C.bold}ffimpl plan${C.reset} && ${C.bold}ffimpl tick${C.reset}\n`);
+    } else {
+      console.log(`  1. Review ${C.cyan}factory.yml${C.reset}, ${C.cyan}AGENTS.md${C.reset}, and ${C.cyan}backlog.jsonl${C.reset}`);
+      console.log(`  2. Run ${C.bold}ffimpl doctor${C.reset} && ${C.bold}ffimpl plan${C.reset} && ${C.bold}ffimpl tick${C.reset}\n`);
+    }
+    return;
+  }
+
   if (cmd === "schema") {
-    console.log(JSON.stringify(generateFactoryJsonSchema(), null, 2));
+    const schemaJson = JSON.stringify(generateFactoryJsonSchema(), null, 2) + "\n";
+    if (typeof flags.out === "string") {
+      const outPath = path.resolve(process.cwd(), flags.out);
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.writeFile(outPath, schemaJson, "utf8");
+      console.log(`${C.green}✓ Wrote JSON Schema${C.reset} → ${flags.out}`);
+    } else {
+      process.stdout.write(schemaJson);
+    }
     return;
   }
 
@@ -363,17 +523,27 @@ async function main(): Promise<void> {
     console.log(
       `\n${C.green}✓ Recorded async approval${C.reset} for ${C.cyan}${issueId}${C.reset} (gate=${gateId}, by=${approvedBy})`
     );
-    console.log(`${C.dim}Next \`factory run\` / \`factory watch\` cycle will resume and ship ${issueId}.${C.reset}\n`);
+    console.log(`${C.dim}Next \`ffimpl run\` / \`ffimpl watch\` cycle will resume and ship ${issueId}.${C.reset}\n`);
+    return;
+  }
+
+  if (cmd === "doctor") {
+    try {
+      const { config, filePath, baseDir } = await loadFactoryConfig(positional[0]);
+      const ok = await runDoctor(config, filePath, baseDir);
+      if (!ok) process.exit(1);
+    } catch (err) {
+      if (err instanceof ConfigNotFoundError) {
+        const ok = await runEnvironmentDoctor(err.searchedDir);
+        if (!ok) process.exit(1);
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
   const { config, filePath, baseDir } = await loadFactoryConfig(positional[0]);
-
-  if (cmd === "doctor") {
-    const ok = await runDoctor(config, filePath, baseDir);
-    if (!ok) process.exit(1);
-    return;
-  }
 
   const registry = createDefaultPluginRegistry();
   await loadExternalPlugins(config, registry, baseDir);
@@ -422,7 +592,11 @@ async function main(): Promise<void> {
 
   if (cmd === "status") {
     const backlogPlugin = registry.getBacklog(config.backlog.plugin);
-    const issues = await backlogPlugin.list(config.backlog, { baseDir, factoryName: config.name });
+    const issues = await backlogPlugin.list(config.backlog, {
+      baseDir,
+      factoryName: config.name,
+      trust: config.trust,
+    });
     const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
     const st = await stateStore.load(config.name);
 
@@ -528,7 +702,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  throw new Error(`Unknown command "${cmd}". Run \`factory --help\` for usage.`);
+  throw new Error(`Unknown command "${cmd}". Run \`ffimpl --help\` for usage.`);
 }
 
 const isDirectRun = (() => {

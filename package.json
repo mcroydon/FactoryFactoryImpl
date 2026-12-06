@@ -1,6 +1,6 @@
 {
   "name": "factory-factory-impl",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "private": true,
   "description": "A first-principles, tool-agnostic software factory engine, runnable chapter examples, and interactive side-by-side story.",
@@ -11,11 +11,13 @@
   ],
   "scripts": {
     "build": "npm run build --workspace=@ffimpl/core && npm run build --workspace=@ffimpl/plugins && npm run build --workspace=@ffimpl/cli",
-    "test": "npm run test --workspace=@ffimpl/core && npm run test --workspace=@ffimpl/plugins",
+    "test": "npm run test --workspace=@ffimpl/core && npm run test --workspace=@ffimpl/plugins && npm run test --workspace=@ffimpl/cli",
     "ffimpl": "node packages/cli/dist/cli.js",
     "story:dev": "npm run dev --workspace=@ffimpl/story",
     "story:build": "npm run build --workspace=@ffimpl/story",
-    "schema:emit": "node packages/cli/dist/cli.js schema > schema/factory.schema.json"
+    "schema:emit": "node packages/cli/dist/cli.js schema > schema/factory.schema.json",
+    "publish:dry-run": "npm run build && npm publish --workspace=@ffimpl/core --access public --dry-run && npm publish --workspace=@ffimpl/plugins --access public --dry-run && npm publish --workspace=@ffimpl/cli --access public --dry-run",
+    "publish:packages": "npm run build && npm test && npm publish --workspace=@ffimpl/core --access public && npm publish --workspace=@ffimpl/plugins --access public && npm publish --workspace=@ffimpl/cli --access public"
   },
   "devDependencies": {
     "typescript": "^5.8.2",

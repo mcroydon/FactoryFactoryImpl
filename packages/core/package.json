@@ -1,6 +1,7 @@
 {
   "name": "@ffimpl/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "description": "Browser- and Node-safe declarative software factory engine, Canonical Factory IR (ffimpl/v1alpha1), DAG exporter, CloudEvents/OTel telemetry, and trust guardrails.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,9 +12,40 @@
       "import": "./dist/index.js"
     }
   },
+  "files": [
+    "dist",
+    "!dist/test",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mcroydon/FactoryFactoryImpl.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://mcroydon.github.io/FactoryFactoryImpl/",
+  "bugs": {
+    "url": "https://github.com/mcroydon/FactoryFactoryImpl/issues"
+  },
+  "keywords": [
+    "software-factory",
+    "ai-agents",
+    "devops",
+    "workflow-engine",
+    "cloudevents",
+    "opentelemetry",
+    "ffimpl"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/test/*.test.js"
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "yaml": "^2.7.0",

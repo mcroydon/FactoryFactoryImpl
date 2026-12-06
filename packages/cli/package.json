@@ -1,6 +1,7 @@
 {
   "name": "@ffimpl/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "description": "Command-line interface (`ffimpl`) for FactoryFactoryImpl: plan, doctor, run, tick, watch, approve, graph, status, and schema.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -8,11 +9,48 @@
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/test",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mcroydon/FactoryFactoryImpl.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://mcroydon.github.io/FactoryFactoryImpl/",
+  "bugs": {
+    "url": "https://github.com/mcroydon/FactoryFactoryImpl/issues"
+  },
+  "keywords": [
+    "software-factory",
+    "ai-agents",
+    "cli",
+    "devops",
+    "automation",
+    "ffimpl"
+  ],
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@ffimpl/core": "0.1.0",
-    "@ffimpl/plugins": "0.1.0"
+    "@ffimpl/core": "^0.1.1",
+    "@ffimpl/plugins": "^0.1.1"
   }
 }

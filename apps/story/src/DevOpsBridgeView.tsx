@@ -196,25 +196,24 @@ export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsB
           <pre className="doc-code-block">{`factory.yml  (declarative, diffable)     ──┐
 factory.ts   (CDK-style defineFactory)   ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / CloudEvents) ──▶ Plugins`}</pre>
 
-          <pre className="doc-code-block">{`# Preview plan and resolved providers (no side effects)
-npm run ffimpl -- plan examples/03-verification-loop
+          <pre className="doc-code-block">{`# Bootstrap in any new or existing repo via npm:
+npm install -D @ffimpl/cli
+npx ffimpl init --template github   # or \`npx ffimpl init\` for local-only mode
+npx ffimpl doctor && npx ffimpl plan && npx ffimpl tick
 
-# Run locally or start a continuous Symphony-style daemon with crash-safe leases
+# Or explore the bundled chapter examples in this repo:
+npm run ffimpl -- plan  examples/03-verification-loop
 npm run ffimpl -- run   examples/03-verification-loop
 npm run ffimpl -- watch examples/10-dark-factory-twins --interval 15
 
-# Approve a paused Level 4 issue asynchronously & inspect USD cost / OTLP traces
+# Approve a paused Level 4 issue asynchronously & inspect USD cost / OTLP traces:
 npm run ffimpl -- approve ISS-1 examples/10-dark-factory-twins
 npm run ffimpl -- status  examples/10-dark-factory-twins
 
-# Bonus production chapters (GitHub + LLMs, Linear + Docker + MCP, Digital Twins, External Plugins):
+# Bonus production chapters & CDK / DOT export:
 npm run ffimpl -- doctor examples/08-github-and-llms
-npm run ffimpl -- doctor examples/09-linear-docker-mcp
-npm run ffimpl -- doctor examples/11-external-plugins
-
-# CDK-style TypeScript authoring or Graphviz DOT export:
-npm run ffimpl -- plan  examples/cdk-example
-npm run ffimpl -- graph examples/06-closed-loop --format dot`}</pre>
+npm run ffimpl -- plan   examples/cdk-example
+npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
         </section>
 
         <section className="doc-section">
