@@ -1,6 +1,6 @@
 {
   "name": "@ffimpl/core",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Browser- and Node-safe declarative software factory engine, Canonical Factory IR (ffimpl/v1alpha1), DAG exporter, CloudEvents/OTel telemetry, and trust guardrails.",
   "license": "MIT",
   "type": "module",
