@@ -24,6 +24,7 @@ import {
   loadExternalPlugins,
   resolveGitHubToken,
   resolveProviderCredentials,
+  shouldContainerizeCliWorker,
 } from "@ffimpl/plugins";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
 
@@ -99,8 +100,14 @@ function formatEventLine(ev: FactoryCloudEvent): string {
   switch (ev.type) {
     case "factory.issue.claimed":
       return `${C.bold}→ Claimed${C.reset} ${tag}${String(d.title ?? "")}`;
-    case "factory.sandbox.created":
-      return `  ${C.dim}sandbox${C.reset} ${tag}branch=${String(d.branch)} isolated=${String(d.isolated)}${d.hasAgentsMd ? " (AGENTS.md loaded)" : ""}`;
+    case "factory.sandbox.created": {
+      const plugin = d.sandboxPlugin ? String(d.sandboxPlugin) : d.isolated ? "git-worktree" : "none";
+      const dockerMeta =
+        plugin === "docker"
+          ? ` (${String(d.sandboxImage ?? "node:26-alpine")}${d.sandboxAgentImage ? `, agent=${String(d.sandboxAgentImage)}` : ""}, network=${String(d.sandboxNetwork ?? "none")})`
+          : "";
+      return `  ${C.dim}sandbox${C.reset} ${tag}branch=${String(d.branch)} plugin=${plugin}${dockerMeta}${d.hasAgentsMd ? " (AGENTS.md loaded)" : ""}`;
+    }
     case "factory.worker.invoked":
       return `  ${C.magenta}worker${C.reset}  ${tag}${String(d.workerId)} (${String(d["gen_ai.request.model"] ?? d.plugin)}) attempt=${String(d.attempt)}`;
     case "factory.worker.completed":
@@ -275,9 +282,22 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
       ok,
       label: `sandbox (docker: ${config.sandbox.image ?? "node:26-alpine"})`,
       detail: ok
-        ? `\`${dockerBin}\` found in PATH (network=${config.sandbox.network ?? "none"})`
+        ? `\`${dockerBin}\` found in PATH (network=${config.sandbox.network ?? "none"}, read_only=${config.sandbox.read_only !== false})`
         : `\`${dockerBin}\` not found in PATH — install Docker or switch sandbox to git-worktree`,
     });
+
+    if (ok && config.sandbox.agent_image) {
+      const imgOk = await execFileAsync(dockerBin, ["image", "inspect", config.sandbox.agent_image])
+        .then(() => true)
+        .catch(() => false);
+      checks.push({
+        ok: imgOk,
+        label: `sandbox.agent_image (${config.sandbox.agent_image})`,
+        detail: imgOk
+          ? "image present locally (CLI workers will run inside Docker via host LLM egress proxy)"
+          : `image not found locally — build with \`docker build -f docker/agent.Dockerfile -t ${config.sandbox.agent_image} .\``,
+      });
+    }
   }
 
   for (const [serverName, srv] of Object.entries(config.mcp_servers ?? {})) {
@@ -295,20 +315,44 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
   for (const [id, worker] of Object.entries(config.workers)) {
     const baseUrl = typeof worker.base_url === "string" ? worker.base_url : undefined;
     if (worker.plugin === "claude-code" || worker.plugin === "codex" || worker.plugin === "gemini-cli") {
-      const bin =
-        typeof worker.command === "string"
-          ? worker.command
-          : worker.plugin === "claude-code"
-            ? "claude"
+      if (shouldContainerizeCliWorker(worker.plugin, config.sandbox)) {
+        const keyVar =
+          worker.plugin === "claude-code"
+            ? "ANTHROPIC_API_KEY"
             : worker.plugin === "codex"
-              ? "codex"
-              : "gemini";
-      const ok = await hasBinary(bin);
-      checks.push({
-        ok,
-        label: `worker.${id} (${worker.plugin})`,
-        detail: ok ? `\`${bin}\` found in PATH` : `\`${bin}\` not found in PATH`,
-      });
+              ? "OPENAI_API_KEY"
+              : "GEMINI_API_KEY";
+        const keyOk =
+          worker.plugin === "gemini-cli"
+            ? Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)
+            : Boolean(process.env[keyVar]);
+        checks.push({
+          ok: keyOk,
+          label: `worker.${id} (${worker.plugin} · containerized)`,
+          detail: keyOk
+            ? `${keyVar} set on host (injected via ephemeral LLM egress proxy; never exposed to container)`
+            : `missing ${keyVar} on host — required for host-side LLM egress proxy`,
+        });
+      } else {
+        const bin =
+          typeof worker.command === "string"
+            ? worker.command
+            : worker.plugin === "claude-code"
+              ? "claude"
+              : worker.plugin === "codex"
+                ? "codex"
+                : "gemini";
+        const ok = await hasBinary(bin);
+        const dockerTip =
+          ok && config.sandbox?.plugin === "docker"
+            ? " (runs on host without Bash; set `sandbox.agent_image` to containerize worker too)"
+            : "";
+        checks.push({
+          ok,
+          label: `worker.${id} (${worker.plugin})`,
+          detail: ok ? `\`${bin}\` found in PATH${dockerTip}` : `\`${bin}\` not found in PATH`,
+        });
+      }
     } else if (isLiveModel(worker.model, baseUrl)) {
       const creds = resolveProviderCredentials(worker.model!, baseUrl);
       const ok = Boolean(creds.apiKey || baseUrl || process.env.OPENAI_BASE_URL);

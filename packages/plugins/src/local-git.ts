@@ -165,6 +165,39 @@ export class LocalGitRepoPlugin implements RepoPlugin {
     });
   }
 
+  private async assertSafeWorkspaceTarget(workspaceRoot: string, relPath: string): Promise<string> {
+  const realRoot = await fs.realpath(workspaceRoot);
+  const fullPath = path.resolve(realRoot, relPath);
+  const relCheck = path.relative(realRoot, fullPath);
+  if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
+    throw new Error(`Security violation: "${relPath}" escapes workspace root`);
+  }
+
+  // Walk existing parent components to verify no symlink escapes the workspace root
+  let cursor = path.dirname(fullPath);
+  while (cursor.length >= realRoot.length) {
+    const realCursor = await fs.realpath(cursor).catch(() => null);
+    if (realCursor) {
+      const parentRel = path.relative(realRoot, realCursor);
+      if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
+        throw new Error(`Security violation: symlink in "${relPath}" escapes workspace root`);
+      }
+      break;
+    }
+    const next = path.dirname(cursor);
+    if (next === cursor) break;
+    cursor = next;
+  }
+
+  // Also reject overwriting an existing symlink directly
+  const targetLstat = await fs.lstat(fullPath).catch(() => null);
+  if (targetLstat?.isSymbolicLink()) {
+    throw new Error(`Security violation: refusing to write through symlink "${relPath}"`);
+  }
+
+  return fullPath;
+}
+
   async applyChanges(
     _repoConfig: RepoConfig,
     _ctx: PluginContext,
@@ -174,7 +207,7 @@ export class LocalGitRepoPlugin implements RepoPlugin {
     const merged = [...workspace.changes];
 
     for (const ch of changes) {
-      const fullPath = path.join(workspace.path, ch.path);
+      const fullPath = await this.assertSafeWorkspaceTarget(workspace.path, ch.path);
       await fs.mkdir(path.dirname(fullPath), { recursive: true });
       await fs.writeFile(fullPath, ch.content, "utf8");
 

@@ -9,8 +9,9 @@
 1. **`sandbox: git-worktree` is branch isolation, not an OS sandbox.**
    - Git worktrees isolate `main` and concurrent worker filesystems, and `ffimpl` scrubs host secrets (`GITHUB_TOKEN`, `*_SECRET`, `*_API_KEY`) from child processes and omits `Bash` from default `claude-code` tool permissions (`Read,Edit,Write,MultiEdit,Glob,Grep`).
    - However, non-Docker shell gates, holdout scripts, and host-executed CLI agent binaries still run under your local OS user with normal host filesystem and network visibility.
-2. **CLI agent harnesses run on the host even when `sandbox: docker` is configured.**
-   - Today, `sandbox: docker` containerizes shell gates and shell workers (`--network none --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g`), while CLI harnesses (`claude-code`, `codex`, `gemini-cli`) and `holdout-suite` scripts still execute on the host.
+2. **CLI agent harnesses default to host execution unless `sandbox.agent_image` is configured.**
+   - With `sandbox: { plugin: docker, image: node:26-alpine }`, shell gates, shell workers, `command-agent`, and hidden `holdout-suite` scripts all run inside `--network none --read-only --cap-drop=ALL` containers.
+   - To run `claude-code`, `codex`, or `gemini-cli` inside Docker too, build `docker/agent.Dockerfile` (`docker build -f docker/agent.Dockerfile -t ffimpl-agent:node26 .`), set `sandbox.agent_image: ffimpl-agent:node26`, and export your provider API key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`) on the host so `ffimpl` can route calls through its ephemeral host-side LLM egress proxy. (Subscription-only `claude login` OAuth sessions still require host execution or an API key.)
 3. **Host-side `git worktree` `.git` pointer inside Docker.**
    - A `git worktree`'s `.git` file points back to the parent repo's `.git/worktrees/<id>` path on the host, so `git` commands executed *inside* a container that only mounts the worktree directory cannot traverse git history unless handled via shallow clone or separate container volume.
 4. **JSON file state store (`.factory/state.json`) is single-host only.**
@@ -23,14 +24,16 @@
 ## Planned Work
 
 ### 1. Thorough Container / VM Sandboxing (Priority #1)
-Move from "branch isolation + env scrubbing" to true **hermetic execution** for both coding agents and verification gates:
-- **Containerized workers & holdouts:** Run `cli-agent` harnesses, MCP tool loops, and `holdout-suite` scripts *inside* the sandbox container (not just shell gates), mounting a clean copy or worktree with `--read-only` rootfs, non-root UID, `--tmpfs /tmp`, `--network none`, `--cap-drop=ALL`, and CPU/memory/PID caps.
-- **Host-side LLM API egress proxy:** Keep containers at `--network none` while exposing a narrow Unix-socket / localhost reverse proxy that forwards *only* authenticated LLM API calls (injecting `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` on the host side so the container never holds raw API keys and cannot exfiltrate data to arbitrary URLs).
-- **Zero-trust pluggable sandbox backends:** First-class sandbox plugins for:
-  - Rootless Docker / Podman (hardened local Linux/macOS)
-  - macOS native lightweight VMs (Apple `container` / Virtualization.framework) or Seatbelt profiles
-  - Cloud microVM sandboxes (Firecracker, E2B, Modal, Cloudflare Sandbox) for CI & public-repo factories.
-- **Symlink & path-escape hardening:** Resolve `fs.realpath` inside `applyChanges` and `PolicyGatePlugin` to reject symlink-based escapes outside the worktree root.
+Progress made:
+- [x] **Hardened Docker runner:** `--network none`, `--read-only` rootfs, `--tmpfs /tmp`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit 128`, `--memory 1g`, `--cpus 2`.
+- [x] **Containerized hidden holdouts:** `HoldoutSuiteGatePlugin` now executes inside Docker with `/workspace:ro` and `/holdouts:ro` read-only mounts and zero network.
+- [x] **Containerized CLI workers + Host-Side LLM Egress Proxy:** `docker/agent.Dockerfile` + `sandbox.agent_image` + `llm-proxy.ts` (ephemeral 256-bit single-run token, strict `/anthropic/*`, `/openai/*`, `/gemini/*` allowlist so containers never hold raw API keys).
+- [x] **Symlink escape guard:** `LocalGitRepoPlugin.applyChanges` validates `realpath` / `lstat` before writing any file change.
+
+Remaining sandbox work:
+- [ ] **Containerized MCP tool loops & strict egress firewall:** Enforce container-side network rules (iptables / sidecar proxy) so containerized CLI agents using `bridge` can reach *only* the host LLM proxy and nothing else on the LAN or internet.
+- [ ] **Zero-trust pluggable sandbox backends:** First-class sandbox plugins for Rootless Podman, macOS lightweight VMs (Apple `container` / Virtualization.framework), and cloud microVMs (Firecracker, E2B, Modal, Cloudflare Sandbox).
+- [ ] **Shallow-clone / container-native `.git` handling:** Support running git commands cleanly inside containers without referencing host `.git/worktrees/*` paths.
 
 ### 2. Durable Runtime & Economics
 - **`SqliteStateStore` (and optional Postgres adapter):** ACID leases with heartbeats/TTL expiry, multi-host `ffimpl watch` safety, and queryable run history.

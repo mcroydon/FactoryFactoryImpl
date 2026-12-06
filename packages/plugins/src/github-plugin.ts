@@ -383,6 +383,7 @@ export class GitHubRepoPlugin implements RepoPlugin {
       plugin: "git-worktree",
       network: "none",
       workdir: "/workspace",
+      read_only: true,
       cleanup: true,
     };
     return this.local.createWorkspace(this.toLocalRepoConfig(repoConfig, repoDir), effectiveSandbox, ctx, issue);

@@ -45,7 +45,7 @@ export class ShellGatePlugin implements GatePlugin {
       return {
         passed: true,
         reason: `\`${command}\` passed${res.containerized ? " (docker sandbox)" : ""}`,
-        details: res.stdout.trim().slice(0, 400),
+        details: res.stdout.trim().slice(0, 1000),
         metrics: { exitCode: 0, containerized: res.containerized },
       };
     }
@@ -85,9 +85,37 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
 
     let passedCount = 0;
     const failures: string[] = [];
+    const inDocker = input.workspace.sandbox?.plugin === "docker";
+    const scrub = ctx.trust?.scrub_host_env !== false;
+    const baseEnv = scrub ? scrubHostEnv(process.env) : { ...process.env };
 
-    const baseEnv = ctx.trust?.scrub_host_env !== false ? scrubHostEnv(process.env) : { ...process.env };
     for (const file of entries.sort()) {
+      if (inDocker) {
+        const workdir = input.workspace.sandbox?.workdir ?? "/workspace";
+        const res = await runInWorkspaceSandbox(
+          input.workspace,
+          `node "/holdouts/${file}"`,
+          {
+            ...(ctx.twinEnv ?? {}),
+            FACTORY_WORKSPACE_DIR: workdir,
+            FACTORY_ISSUE_ID: input.issue.id,
+          },
+          120_000,
+          scrub,
+          {
+            workspaceReadOnly: true,
+            extraMounts: [`${holdoutDir}:/holdouts:ro`],
+          }
+        );
+        if (res.exitCode === 0) {
+          passedCount += 1;
+        } else {
+          const msg = [res.stderr, res.stdout].filter(Boolean).join(" ").trim();
+          failures.push(`${file}: ${msg.slice(0, 240)}`);
+        }
+        continue;
+      }
+
       const scriptPath = path.join(holdoutDir, file);
       try {
         await execAsync(`node "${scriptPath}"`, {
@@ -109,19 +137,30 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
 
     const total = entries.length;
     const score = total === 0 ? 1 : Number((passedCount / total).toFixed(2));
+    const dockerTag = inDocker ? " (docker sandbox)" : "";
     if (failures.length > 0) {
       return {
         passed: false,
-        reason: `Holdout suite failed (${passedCount}/${total}, satisfaction ${score})`,
+        reason: `Holdout suite failed (${passedCount}/${total}, satisfaction ${score})${dockerTag}`,
         details: failures.join("\n"),
-        metrics: { scenariosPassed: passedCount, scenariosTotal: total, satisfactionScore: score },
+        metrics: {
+          scenariosPassed: passedCount,
+          scenariosTotal: total,
+          satisfactionScore: score,
+          containerized: inDocker,
+        },
       };
     }
 
     return {
       passed: true,
-      reason: `All holdout behavioral scenarios satisfied (${passedCount}/${total}, score ${score})`,
-      metrics: { scenariosPassed: passedCount, scenariosTotal: total, satisfactionScore: score },
+      reason: `All holdout behavioral scenarios satisfied (${passedCount}/${total}, score ${score})${dockerTag}`,
+      metrics: {
+        scenariosPassed: passedCount,
+        scenariosTotal: total,
+        satisfactionScore: score,
+        containerized: inDocker,
+      },
     };
   }
 }

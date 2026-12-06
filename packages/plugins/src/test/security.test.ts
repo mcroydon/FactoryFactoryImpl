@@ -14,8 +14,10 @@ import {
   VirtualFactoryWorld,
 } from "@ffimpl/core";
 import { buildDockerRunArgs, runInWorkspaceSandbox } from "../docker-sandbox.js";
+import { CliAgentWorkerPlugin, shouldContainerizeCliWorker } from "../cli-agent-worker.js";
 import { GitHubIssuesBacklogPlugin } from "../github-plugin.js";
-import { HumanGatePlugin } from "../local-gate.js";
+import { HoldoutSuiteGatePlugin, HumanGatePlugin } from "../local-gate.js";
+import { LocalGitRepoPlugin } from "../local-git.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -184,6 +186,7 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
         image: "node:26-alpine",
         network: "none",
         workdir: "/workspace",
+        read_only: true,
         cleanup: true,
       });
       assert.ok(dockerArgs.includes("--network"));
@@ -192,6 +195,8 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       assert.ok(dockerArgs.includes("--security-opt=no-new-privileges"));
       assert.ok(dockerArgs.includes("--pids-limit"));
       assert.ok(dockerArgs.includes("--memory"));
+      assert.ok(dockerArgs.includes("--cpus"));
+      assert.ok(dockerArgs.includes("--read-only"));
     } finally {
       if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
       else process.env.GITHUB_TOKEN = prevGh;
@@ -272,5 +277,103 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
     ).run();
     // Issue 1 spends > $0.0001, so Issue 2 is never even claimed!
     assert.equal(budgetReport.outcomes.length, 1);
+  });
+
+  it("containerizes holdout suites and CLI agents under sandbox: docker and blocks symlink escapes", async () => {
+    // 1) shouldContainerizeCliWorker decision matrix
+    const dockerBasic = { plugin: "docker", image: "node:26-alpine", network: "none" as const, workdir: "/workspace", read_only: true, cleanup: true };
+    const dockerWithAgent = { ...dockerBasic, agent_image: "ffimpl-agent:node26" };
+    assert.equal(shouldContainerizeCliWorker("command-agent", dockerBasic), true);
+    assert.equal(shouldContainerizeCliWorker("claude-code", dockerBasic), false);
+    assert.equal(shouldContainerizeCliWorker("claude-code", dockerWithAgent), true);
+    assert.equal(shouldContainerizeCliWorker("claude-code", { ...dockerWithAgent, containerize_workers: false }), false);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-cont-"));
+    try {
+      const wsDir = path.join(tmpDir, "ws");
+      const holdoutDir = path.join(tmpDir, "holdouts");
+      const outsideDir = path.join(tmpDir, "outside");
+      await fs.mkdir(wsDir, { recursive: true });
+      await fs.mkdir(holdoutDir, { recursive: true });
+      await fs.mkdir(outsideDir, { recursive: true });
+      await fs.writeFile(path.join(holdoutDir, "check.mjs"), "process.exit(0);\n", "utf8");
+
+      const argsLog = path.join(tmpDir, "docker-args.log");
+      const fakeDocker = path.join(tmpDir, "fake-docker.sh");
+      await fs.writeFile(
+        fakeDocker,
+        `#!/bin/sh\necho "$*" >> "${argsLog}"\necho '{"summary":"ran in container","usage":{"input_tokens":10,"output_tokens":5}}'\nexit 0\n`,
+        { mode: 0o755 }
+      );
+
+      // 2) HoldoutSuiteGatePlugin runs inside Docker with :ro mounts for both workspace and holdouts
+      const holdoutGate = new HoldoutSuiteGatePlugin();
+      const hRes = await holdoutGate.evaluate(
+        {
+          gateId: "holdouts",
+          config: { plugin: "holdout-suite", path: "./holdouts", hidden_from_workers: true },
+          issue: { id: "ISS-1", title: "Test", description: "", status: "in_progress" },
+          workspace: {
+            id: "ws-1",
+            branch: "factory/iss-1",
+            path: wsDir,
+            isolated: true,
+            changes: [],
+            sandbox: { ...dockerBasic, docker_bin: fakeDocker },
+          },
+          attempt: 1,
+          tokensSpentOnIssue: 0,
+        },
+        { baseDir: tmpDir, factoryName: "cont-test" }
+      );
+      assert.equal(hRes.passed, true);
+      assert.equal(hRes.metrics?.containerized, true);
+
+      // 3) command-agent runs inside Docker when sandbox.plugin === "docker"
+      const cmdWorker = new CliAgentWorkerPlugin("command-agent");
+      const wRes = await cmdWorker.execute(
+        {
+          workerId: "coder",
+          config: { plugin: "command-agent", command: "echo hi", skills: [], tools: [], mcp_servers: [], agent_loop: "auto", max_turns: 4, context: { agents_md: true, catalog_info: false } },
+          issue: { id: "ISS-1", title: "Test", description: "Do work", status: "in_progress" },
+          workspace: {
+            id: "ws-1",
+            branch: "factory/iss-1",
+            path: wsDir,
+            isolated: true,
+            changes: [],
+            sandbox: { ...dockerBasic, docker_bin: fakeDocker },
+          },
+          attempt: 1,
+          feedback: [],
+          skills: [],
+        },
+        { baseDir: tmpDir, factoryName: "cont-test" }
+      );
+      assert.equal(wRes.summary, "ran in container");
+
+      const recorded = await fs.readFile(argsLog, "utf8");
+      assert.match(recorded, /--read-only/);
+      assert.match(recorded, /:\/workspace:ro/);
+      assert.match(recorded, /:\/holdouts:ro/);
+      assert.match(recorded, /--cap-drop=ALL/);
+      assert.match(recorded, /--cpus 2/);
+
+      // 4) Symlink escape guard in LocalGitRepoPlugin.applyChanges rejects writes through escaping symlinks
+      await fs.symlink(outsideDir, path.join(wsDir, "escape-link"));
+      const localGit = new LocalGitRepoPlugin();
+      await assert.rejects(
+        () =>
+          localGit.applyChanges(
+            { plugin: "local-git", path: wsDir, default_branch: "main" },
+            { baseDir: tmpDir, factoryName: "cont-test" },
+            { id: "ws-1", branch: "factory/iss-1", path: wsDir, isolated: true, changes: [] },
+            [{ path: "escape-link/pwned.txt", content: "bad", linesAdded: 1, linesRemoved: 0 }]
+          ),
+        /Security violation: symlink/i
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

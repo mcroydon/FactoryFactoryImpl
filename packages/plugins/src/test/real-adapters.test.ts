@@ -322,10 +322,16 @@ describe("@ffimpl/plugins (real GitHub + Anthropic/OpenAI/Gemini + CLI agent ada
   it("sets non-interactive permissions for CLI presets, catches permission_denials, and detects nested untracked files", async () => {
     const claudeCmd = buildCliAgentCommand("claude-code", "Fix bug", {});
     assert.equal(claudeCmd.bin, "claude");
+    assert.ok(claudeCmd.args.includes("--restricted"));
     assert.ok(claudeCmd.args.includes("--permission-mode"));
     assert.ok(claudeCmd.args.includes("acceptEdits"));
+    assert.ok(claudeCmd.args.includes("--permission-prompts"));
+    assert.ok(claudeCmd.args.includes("none"));
     assert.ok(claudeCmd.args.includes("--allowedTools"));
     assert.ok(claudeCmd.args.includes(DEFAULT_CLAUDE_ALLOWED_TOOLS));
+    assert.ok(claudeCmd.args.includes("--no-session-persistence"));
+    assert.equal(claudeCmd.args[claudeCmd.args.length - 2], "--");
+    assert.equal(claudeCmd.args[claudeCmd.args.length - 1], "Fix bug");
 
     const claudeOverride = buildCliAgentCommand("claude-code", "Fix bug", {
       args: ["--dangerously-skip-permissions"],

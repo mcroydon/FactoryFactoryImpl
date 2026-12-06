@@ -228,7 +228,7 @@ Repository instructions automatically loaded by \`ffimpl\` workers before editin
 
 ## Working Agreements
 - Keep changes tightly scoped to the claimed issue.
-- Write or update deterministic tests covering edge cases and run \`${testCommand}\` before finishing.
+- Write or update deterministic tests covering edge cases (the factory verification gate runs \`${testCommand}\` automatically after your edits).
 - Do not modify \`.github/workflows/**\`, \`factory.yml\`, or \`AGENTS.md\`.
 - Avoid adding unnecessary third-party dependencies when standard library APIs suffice.
 `;

@@ -29,9 +29,21 @@ export const SandboxConfigSchema = z
   .object({
     plugin: z.string().min(1).describe("Sandbox isolation provider (e.g. git-worktree, docker, none, memory)"),
     root: z.string().optional().describe("Directory where ephemeral sandboxes are created"),
-    image: z.string().optional().describe("Container image for docker sandbox (e.g. node:26-alpine)"),
+    image: z.string().optional().describe("Container image for docker sandbox gates/tests (e.g. node:26-alpine)"),
+    agent_image: z
+      .string()
+      .optional()
+      .describe("Optional container image with CLI coding agents (claude/codex/gemini) baked in"),
+    containerize_workers: z
+      .boolean()
+      .optional()
+      .describe("Run CLI coding workers inside Docker (auto-enabled when agent_image is set or for command-agent)"),
     network: z.enum(["none", "bridge", "host"]).default("none").describe("Container network mode for docker sandbox"),
     workdir: z.string().default("/workspace").describe("Working directory inside container sandbox"),
+    read_only: z.boolean().default(true).describe("Mount container root filesystem read-only with /tmp tmpfs"),
+    memory: z.string().optional().describe("Docker container memory limit (default 1g)"),
+    cpus: z.union([z.string(), z.number()]).optional().describe("Docker container CPU limit (default 2)"),
+    pids_limit: z.number().int().positive().optional().describe("Docker container PID limit (default 128)"),
     cleanup: z.boolean().default(true).describe("Remove sandbox after merge/completion"),
   })
   .passthrough();
@@ -396,8 +408,14 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           plugin: { type: "string" },
           root: { type: "string" },
           image: { type: "string" },
+          agent_image: { type: "string" },
+          containerize_workers: { type: "boolean" },
           network: { type: "string", enum: ["none", "bridge", "host"], default: "none" },
           workdir: { type: "string", default: "/workspace" },
+          read_only: { type: "boolean", default: true },
+          memory: { type: "string", default: "1g" },
+          cpus: { type: ["string", "number"] },
+          pids_limit: { type: "integer", minimum: 1 },
           cleanup: { type: "boolean", default: true },
         },
         additionalProperties: true,

@@ -138,6 +138,12 @@
         "image": {
           "type": "string"
         },
+        "agent_image": {
+          "type": "string"
+        },
+        "containerize_workers": {
+          "type": "boolean"
+        },
         "network": {
           "type": "string",
           "enum": [
@@ -150,6 +156,24 @@
         "workdir": {
           "type": "string",
           "default": "/workspace"
+        },
+        "read_only": {
+          "type": "boolean",
+          "default": true
+        },
+        "memory": {
+          "type": "string",
+          "default": "1g"
+        },
+        "cpus": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "pids_limit": {
+          "type": "integer",
+          "minimum": 1
         },
         "cleanup": {
           "type": "boolean",
@@ -504,6 +528,62 @@
         "max_stage_executions": {
           "type": "integer",
           "minimum": 1
+        },
+        "max_cost_usd_per_run": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      }
+    },
+    "trust": {
+      "type": "object",
+      "description": "Public-repo authorization, actor allowlist, deny_paths, and host credential scrubbing",
+      "properties": {
+        "authorized_actors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_associations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "OWNER",
+              "MEMBER",
+              "COLLABORATOR",
+              "CONTRIBUTOR",
+              "FIRST_TIME_CONTRIBUTOR",
+              "FIRST_TIMER",
+              "MANNEQUIN",
+              "NONE"
+            ]
+          }
+        },
+        "issue_policy": {
+          "type": "string",
+          "enum": [
+            "authorized-only",
+            "labeled-by-authorized",
+            "locked-only",
+            "any"
+          ],
+          "default": "authorized-only"
+        },
+        "require_approver_match": {
+          "type": "boolean",
+          "default": true
+        },
+        "deny_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scrub_host_env": {
+          "type": "boolean",
+          "default": true
         }
       }
     },

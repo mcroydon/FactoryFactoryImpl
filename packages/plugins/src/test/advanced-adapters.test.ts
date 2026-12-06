@@ -274,7 +274,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
     const args = buildDockerRunArgs(
       "/tmp/worktree-1",
       "npm test",
-      { plugin: "docker", image: "node:26-alpine", network: "none", workdir: "/workspace", cleanup: true },
+      { plugin: "docker", image: "node:26-alpine", network: "none", workdir: "/workspace", read_only: true, cleanup: true },
       { FACTORY_ISSUE_ID: "ISS-1" }
     );
     assert.deepEqual(args, [
@@ -288,10 +288,17 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
       "128",
       "--memory",
       "1g",
+      "--cpus",
+      "2",
+      "--read-only",
+      "--tmpfs",
+      "/tmp:rw,nosuid,size=256m",
       "-v",
       "/tmp/worktree-1:/workspace",
       "-w",
       "/workspace",
+      "-e",
+      "HOME=/tmp",
       "-e",
       "FACTORY_ISSUE_ID=ISS-1",
       "node:26-alpine",
@@ -327,6 +334,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
               image: "node:26-alpine",
               network: "none",
               workdir: "/workspace",
+              read_only: true,
               cleanup: true,
               docker_bin: fakeDocker,
             },

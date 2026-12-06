@@ -11,6 +11,7 @@ export * from "./file-state.js";
 export * from "./llm-judge.js";
 export * from "./twin-plugin.js";
 export * from "./docker-sandbox.js";
+export * from "./llm-proxy.js";
 export * from "./mcp-client.js";
 export * from "./agent-loop.js";
 export * from "./rpc-plugin.js";

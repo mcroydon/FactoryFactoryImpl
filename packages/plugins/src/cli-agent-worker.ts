@@ -5,11 +5,14 @@ import { promisify } from "node:util";
 import {
   FileChange,
   PluginContext,
+  SandboxConfig,
   scrubHostEnv,
   WorkerInput,
   WorkerPlugin,
   WorkerResult,
 } from "@ffimpl/core";
+import { runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { LlmProxyHandle, ProxyProvider, startHostLlmProxy } from "./llm-proxy.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -78,7 +81,12 @@ async function runProcess(
     if (options.timeoutMs) {
       timer = setTimeout(() => {
         child.kill("SIGTERM");
-        reject(new Error(`CLI agent timed out after ${options.timeoutMs}ms`));
+        const tail = (stderr || stdout).trim().slice(-400);
+        reject(
+          new Error(
+            `CLI agent timed out after ${options.timeoutMs}ms${tail ? ` — last output: ${tail}` : ""}`
+          )
+        );
       }, options.timeoutMs);
     }
 
@@ -164,16 +172,28 @@ export function buildCliAgentCommand(
 
   if (preset === "claude-code") {
     const bin = typeof config.command === "string" ? config.command : "claude";
-    const args = ["-p", prompt, "--output-format", "json"];
+    const args = ["-p", "--output-format", "json"];
     const skipPerms = hasAnyFlag(extraArgs, ["--dangerously-skip-permissions"]);
+    const hasCustomTools = hasAnyFlag(extraArgs, ["--allowedTools", "--allowed-tools", "--tools"]);
+    if (!skipPerms && !hasCustomTools && !hasAnyFlag(extraArgs, ["--restricted"])) {
+      // Confines file tools strictly to the isolated worktree and disables Bash/WebFetch natively
+      args.push("--restricted");
+    }
     if (!skipPerms && !hasAnyFlag(extraArgs, ["--permission-mode"])) {
       args.push("--permission-mode", "acceptEdits");
     }
-    if (!skipPerms && !hasAnyFlag(extraArgs, ["--allowedTools", "--allowed-tools"])) {
+    if (!skipPerms && !hasAnyFlag(extraArgs, ["--permission-prompts"])) {
+      // Never hang waiting for an interactive permission prompt in headless mode
+      args.push("--permission-prompts", "none");
+    }
+    if (!skipPerms && !hasCustomTools) {
       args.push("--allowedTools", DEFAULT_CLAUDE_ALLOWED_TOOLS);
     }
+    if (!hasAnyFlag(extraArgs, ["--no-session-persistence", "--resume", "-r", "--continue", "-c"])) {
+      args.push("--no-session-persistence");
+    }
     if (config.model) args.push("--model", config.model);
-    args.push(...extraArgs);
+    args.push(...extraArgs, "--", prompt);
     return { bin, args };
   }
 
@@ -214,11 +234,35 @@ export function buildCliAgentCommand(
 }
 
 /**
+ * Determines whether a CLI coding worker should execute inside the Docker sandbox.
+ *  - Always false if `sandbox.plugin !== "docker"` or `sandbox.containerize_workers === false`.
+ *  - True for `command-agent` (uses `sandbox.agent_image ?? sandbox.image`, `--network none`).
+ *  - True for `claude-code`, `codex`, `gemini-cli` when `sandbox.agent_image` is set or
+ *    `sandbox.containerize_workers === true` (routed through the host-side LLM egress proxy).
+ */
+export function shouldContainerizeCliWorker(
+  preset: CliAgentPreset,
+  sandbox?: SandboxConfig
+): boolean {
+  if (!sandbox || sandbox.plugin !== "docker") return false;
+  if (sandbox.containerize_workers === false) return false;
+  if (preset === "command-agent") return true;
+  return Boolean(sandbox.agent_image) || sandbox.containerize_workers === true;
+}
+
+function presetToProxyProvider(preset: CliAgentPreset): ProxyProvider | undefined {
+  if (preset === "claude-code") return "anthropic";
+  if (preset === "codex") return "openai";
+  if (preset === "gemini-cli") return "gemini";
+  return undefined;
+}
+
+/**
  * CLI Coding Agent Harness Plugin (`claude-code`, `codex`, `gemini-cli`, `command-agent`)
  *
  * Orchestrates real installed coding agent CLIs directly inside the isolated
- * `git worktree` sandbox, capturing their actual git diffs so policy guardrails,
- * holdout suites, and merge queues work identically to API-backed agents.
+ * `git worktree` sandbox — or inside a hardened Docker container with a host-side
+ * narrow LLM egress proxy when `sandbox.plugin === "docker"` + `agent_image` is configured.
  */
 export class CliAgentWorkerPlugin implements WorkerPlugin {
   readonly name: CliAgentPreset;
@@ -231,36 +275,85 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     const prompt = buildAgentPrompt(input);
     const timeoutMs =
       typeof input.config.timeout_ms === "number" ? input.config.timeout_ms : 10 * 60 * 1000;
-
-    const preserveKeys: string[] =
-      this.name === "claude-code"
-        ? ["ANTHROPIC_API_KEY"]
-        : this.name === "codex"
-          ? ["OPENAI_API_KEY"]
-          : this.name === "gemini-cli"
-            ? ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
-            : [];
-    const baseEnv: NodeJS.ProcessEnv =
-      ctx.trust?.scrub_host_env !== false
-        ? scrubHostEnv(process.env, preserveKeys)
-        : { ...process.env };
-
-    const env: NodeJS.ProcessEnv = {
-      ...baseEnv,
-      FACTORY_BASE_DIR: ctx.baseDir,
-      FACTORY_ISSUE_ID: input.issue.id,
-      FACTORY_ISSUE_TITLE: input.issue.title,
-      FACTORY_ATTEMPT: String(input.attempt),
-      FACTORY_PROMPT: prompt,
-    };
-
     const cmdSpec = buildCliAgentCommand(this.name, prompt, input.config);
-    const res = await runProcess(cmdSpec.bin, cmdSpec.args, input.workspace.path, {
-      env,
-      shell: cmdSpec.shell,
-      stdin: cmdSpec.stdin,
-      timeoutMs,
-    });
+    const containerize = shouldContainerizeCliWorker(this.name, input.workspace.sandbox);
+
+    let res: { stdout: string; stderr: string; exitCode: number };
+
+    if (containerize && input.workspace.sandbox) {
+      const provider = presetToProxyProvider(this.name);
+      const image = input.workspace.sandbox.agent_image ?? input.workspace.sandbox.image;
+      let proxy: LlmProxyHandle | undefined;
+
+      try {
+        const containerEnv: Record<string, string> = {
+          FACTORY_ISSUE_ID: input.issue.id,
+          FACTORY_ISSUE_TITLE: input.issue.title,
+          FACTORY_ATTEMPT: String(input.attempt),
+        };
+
+        if (provider) {
+          proxy = await startHostLlmProxy();
+          Object.assign(containerEnv, proxy.getContainerEnv(provider));
+        }
+
+        const network = provider
+          ? input.workspace.sandbox.network === "host"
+            ? "host"
+            : "bridge"
+          : input.workspace.sandbox.network ?? "none";
+
+        const dockerRes = await runInWorkspaceSandbox(
+          input.workspace,
+          cmdSpec.shell ? cmdSpec.bin : "",
+          containerEnv,
+          timeoutMs,
+          true,
+          {
+            image,
+            network,
+            allowHostGateway: Boolean(provider),
+            argv: cmdSpec.shell ? undefined : [cmdSpec.bin, ...cmdSpec.args],
+            stdin: cmdSpec.stdin,
+            interactiveStdin: cmdSpec.stdin !== undefined,
+          }
+        );
+        res = dockerRes;
+      } finally {
+        if (proxy) {
+          await proxy.stop().catch(() => undefined);
+        }
+      }
+    } else {
+      const preserveKeys: string[] =
+        this.name === "claude-code"
+          ? ["ANTHROPIC_API_KEY"]
+          : this.name === "codex"
+            ? ["OPENAI_API_KEY"]
+            : this.name === "gemini-cli"
+              ? ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+              : [];
+      const baseEnv: NodeJS.ProcessEnv =
+        ctx.trust?.scrub_host_env !== false
+          ? scrubHostEnv(process.env, preserveKeys)
+          : { ...process.env };
+
+      const env: NodeJS.ProcessEnv = {
+        ...baseEnv,
+        FACTORY_BASE_DIR: ctx.baseDir,
+        FACTORY_ISSUE_ID: input.issue.id,
+        FACTORY_ISSUE_TITLE: input.issue.title,
+        FACTORY_ATTEMPT: String(input.attempt),
+        FACTORY_PROMPT: prompt,
+      };
+
+      res = await runProcess(cmdSpec.bin, cmdSpec.args, input.workspace.path, {
+        env,
+        shell: cmdSpec.shell,
+        stdin: cmdSpec.stdin,
+        timeoutMs,
+      });
+    }
 
     if (res.exitCode !== 0) {
       throw new Error(
