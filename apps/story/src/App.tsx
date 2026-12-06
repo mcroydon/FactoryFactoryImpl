@@ -74,12 +74,18 @@ function eventToActiveNode(ev: FactoryCloudEvent | undefined): {
   const d = ev.data as Record<string, unknown>;
   switch (ev.type) {
     case "factory.issue.claimed":
+    case "factory.issue.deferred":
     case "factory.issue.opened":
+    case "factory.merge.skipped":
       return { nodeId: "backlog", edgeKind: ev.type === "factory.issue.opened" ? "feedback" : "flow" };
     case "factory.sandbox.created":
     case "factory.sandbox.cleaned":
       return { nodeId: "sandbox", edgeKind: "flow" };
     case "factory.sandbox.merged":
+    case "factory.merge.started":
+    case "factory.merge.completed":
+    case "factory.post_merge.started":
+    case "factory.post_merge.completed":
       return { nodeId: "repo", edgeKind: "flow" };
     case "factory.stage.started":
     case "factory.stage.completed":
@@ -105,6 +111,44 @@ function summarizeEvent(ev: FactoryCloudEvent): { badge: string; tone: string; t
       };
     case "factory.issue.claimed":
       return { badge: "CLAIM", tone: "info", text: `Claimed ${String(d.issueId)}: ${String(d.title)}` };
+    case "factory.issue.deferred":
+      return {
+        badge: "DEFERRED",
+        tone: "amber",
+        text: `Deferred ${String(d.issueId)}: ${String(d.title)} (waiting on ${((d.waitingOn as string[]) ?? []).join(", ")})`,
+      };
+    case "factory.merge.started":
+      return {
+        badge: "MERGING",
+        tone: "info",
+        text: `Merging ${String(d.ref)}${d.dryRun ? " (dry-run)" : ""} via ${String(d.plugin ?? "target")}`,
+      };
+    case "factory.merge.completed":
+      return {
+        badge: d.dryRun ? "DRY-RUN" : d.merged ? "MERGED" : "MERGE FAIL",
+        tone: d.dryRun ? "amber" : d.merged ? "green" : "red",
+        text: String(d.summary ?? d.ref),
+      };
+    case "factory.merge.skipped":
+      return {
+        badge: "REVIEW",
+        tone: "amber",
+        text: `${String(d.issueId ?? "")}: ${String(d.reason ?? "awaiting approval/checks")}`,
+      };
+    case "factory.post_merge.started":
+      return {
+        badge: "POST-MERGE",
+        tone: "info",
+        text: `Verifying ${String(d.branch ?? "main")}${d.commitSha ? ` @ ${String(d.commitSha).slice(0, 7)}` : ""}${d.prNumber ? ` (PR #${String(d.prNumber)})` : ""}`,
+      };
+    case "factory.post_merge.completed":
+      return {
+        badge: d.healthy ? "MAIN OK" : "REGRESSION",
+        tone: d.healthy ? "green" : "red",
+        text: d.healthy
+          ? `Post-merge healthy (${String(d.stagesRun ?? 0)} stage(s) passed)`
+          : `Post-merge failed${((d.openedIssueIds as string[]) ?? []).length ? ` — opened ${((d.openedIssueIds as string[]) ?? []).join(", ")}` : ""}`,
+      };
     case "factory.sandbox.created":
       return {
         badge: "SANDBOX",

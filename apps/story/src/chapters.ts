@@ -566,7 +566,7 @@ pipeline:
     devopsBridge:
       "Swap local stubs for real external providers: github-issues polls labeled tickets, github repo pushes isolated worktree branches, and github-pr opens Draft PRs linking Fixes #N while two separate model families enforce generator/evaluator separation.",
     whatChanged:
-      "Swapped plugins to `github-issues`, `github`, `github-pr`, `anthropic/claude-sonnet-4-20250514`, and `openai/gpt-4.1`—zero changes to the core engine.",
+      "Swapped plugins to `github-issues`, `github`, `github-pr`, `anthropic/claude-sonnet-4-20250514`, and `openai/gpt-4.1`, plus Level 4 `merge_policy` reconciliation and `post_merge` verification—zero changes to the core engine.",
     cliCommand: "npm run ffimpl -- doctor examples/08-github-and-llms && npm run ffimpl -- tick examples/08-github-and-llms",
     yaml: `apiVersion: ffimpl/v1alpha1
 name: 08-github-and-llms
@@ -644,7 +644,17 @@ pipeline:
       max_retries: 3
       feedback: true
   - stage: open-pr
-    target: default`,
+    target: default
+
+merge_policy:
+  reconcile_on_run: true
+  require_approval: true
+  require_checks: true
+  merge_method: squash
+
+post_merge:
+  - stage: verify-main
+    gate: unit-tests`,
     seed: {
       scenario: "github-pr",
       issues: [
@@ -765,7 +775,17 @@ pipeline:
       max_retries: 3
       feedback: true
   - stage: open-pr
-    target: default`,
+    target: default
+
+merge_policy:
+  reconcile_on_run: true
+  require_approval: true
+  require_checks: true
+  merge_method: squash
+
+post_merge:
+  - stage: verify-main
+    gate: unit-tests`,
     seed: {
       scenario: "linear-docker-mcp",
       issues: [

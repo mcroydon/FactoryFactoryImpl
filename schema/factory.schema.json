@@ -709,6 +709,45 @@
           ]
         }
       }
+    },
+    "merge_policy": {
+      "type": "object",
+      "description": "Level 4 merge reconciliation policy for landing ready in_review PRs inside run / watch",
+      "properties": {
+        "reconcile_on_run": {
+          "type": "boolean",
+          "default": false
+        },
+        "require_approval": {
+          "type": "boolean",
+          "default": true
+        },
+        "require_checks": {
+          "type": "boolean",
+          "default": true
+        },
+        "allow_draft_when_approved": {
+          "type": "boolean",
+          "default": true
+        },
+        "merge_method": {
+          "type": "string",
+          "enum": [
+            "squash",
+            "merge",
+            "rebase"
+          ],
+          "default": "squash"
+        },
+        "delete_branch": {
+          "type": "boolean",
+          "default": true
+        },
+        "target": {
+          "type": "string",
+          "default": "default"
+        }
+      }
     }
   }
 }

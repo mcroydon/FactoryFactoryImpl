@@ -466,4 +466,141 @@ pipeline:
       /does not support `merge`/
     );
   });
+
+  it("reconciles ready in_review PRs in run() (Level 4) and unblocks downstream dependent issues in the same run", async () => {
+    const cfg = defineFactory({
+      name: "l4-reconcile-factory",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      target: { plugin: "mock-pr" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests" },
+        { stage: "open-pr", target: "default" },
+      ],
+      post_merge: [{ stage: "verify-main", gate: "tests" }],
+      merge_policy: {
+        reconcile_on_run: true,
+        require_approval: true,
+        require_checks: true,
+      },
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      issues: [
+        { id: "ISS-1", title: "Base parser", description: "Build base", status: "in_review" },
+        { id: "ISS-2", title: "CLI wrapper", description: "Depends on ISS-1\nWrap base", status: "todo" },
+      ],
+      files: { "src/greet.js": `export function greet(name = "world") { return \`Hello, \${name}!\`; }\n` },
+    });
+
+    let approved = false;
+    const registry = createVirtualPluginRegistry(world);
+    registry.registerTarget({
+      name: "mock-pr",
+      async deploy(_c, _ctx, issue, workspace, commitSha) {
+        return {
+          releaseId: `PR #${issue.id}`,
+          issueId: issue.id,
+          branch: workspace.branch,
+          commitSha,
+          environment: "draft-pr",
+          location: "https://example.test/pr",
+          deployedAt: new Date().toISOString(),
+          summary: `Opened draft PR for ${issue.id}`,
+        };
+      },
+      async checkMergeReady(input) {
+        if (!approved && !input.localApproved) {
+          return { ready: false, prNumber: 1, reason: "PR #1 awaiting approval" };
+        }
+        return { ready: true, ref: "1", prNumber: 1, approvedBy: "@alice", reason: "PR #1 approved" };
+      },
+      async merge(input) {
+        return {
+          merged: true,
+          ref: `PR #${input.ref}`,
+          prNumber: 1,
+          issueId: "ISS-1",
+          branch: "factory/iss-1",
+          baseBranch: "main",
+          commitSha: "abc1234",
+          summary: "Merged PR #1",
+        };
+      },
+    });
+
+    const engine = new FactoryEngine(cfg, registry);
+
+    // Run 1: ISS-1 is unapproved -> skipped without re-coding, ISS-2 stays deferred
+    const run1 = await engine.run();
+    assert.equal(run1.merges.length, 0);
+    assert.equal(run1.outcomes.length, 0);
+    assert.ok(run1.events.some((e) => e.type === "factory.merge.skipped"));
+    assert.ok(run1.events.some((e) => e.type === "factory.issue.deferred"));
+
+    // Run 2: once approved, ISS-1 merges + runs post_merge, and ISS-2 immediately unblocks & runs!
+    approved = true;
+    const run2 = await engine.run();
+    assert.equal(run2.merges.length, 1);
+    assert.equal(run2.merges[0].result.merged, true);
+    assert.equal(run2.postMerges.length, 1);
+    assert.equal(run2.postMerges[0].healthy, true);
+    assert.deepEqual(run2.outcomes.map((o) => o.issueId), ["ISS-2"]);
+  });
+
+  it("chains post_merge and multi-wave dependency unblocking on Level 5 auto_merge inside a single run()", async () => {
+    const cfg = defineFactory({
+      name: "l5-automerge-factory",
+      backlog: { plugin: "local-jsonl", close_on_done: false },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { tests: { plugin: "shell", command: "node --test" } },
+      target: { plugin: "mock-automerge" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "tests" },
+        { stage: "land", target: "default" },
+      ],
+      post_merge: [{ stage: "verify-main", gate: "tests" }],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      issues: [
+        { id: "GH-1", title: "Base module", description: "Build base", status: "todo" },
+        { id: "GH-2", title: "Follow-up CLI", description: "Depends on #1\nWire CLI", status: "todo" },
+      ],
+      files: { "src/greet.js": `export function greet(name = "world") { return \`Hello, \${name}!\`; }\n` },
+    });
+
+    let prSeq = 10;
+    const registry = createVirtualPluginRegistry(world);
+    registry.registerTarget({
+      name: "mock-automerge",
+      async deploy(_c, _ctx, issue, workspace, commitSha) {
+        const prNum = ++prSeq;
+        return {
+          releaseId: `PR #${prNum}`,
+          issueId: issue.id,
+          branch: workspace.branch,
+          commitSha: commitSha ?? "deadbeef",
+          environment: "merged",
+          location: `https://example.test/pull/${prNum}`,
+          deployedAt: new Date().toISOString(),
+          summary: `Merged PR #${prNum}`,
+        };
+      },
+    });
+
+    const report = await new FactoryEngine(cfg, registry).run();
+    assert.deepEqual(report.outcomes.map((o) => o.issueId), ["GH-1", "GH-2"]);
+    assert.equal(report.postMerges.length, 2);
+    assert.ok(report.postMerges.every((p) => p.healthy));
+  });
 });

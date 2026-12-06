@@ -100,8 +100,15 @@ export interface MergeReport {
  * Honors pre-resolved `issue.unmetDependencies` from remote trackers (e.g. GitHub, Linear)
  * and also checks `issue.dependsOn` + description dependency references against `allIssues`.
  */
-export function resolveUnmetDependencies(issue: Issue, allIssues: Issue[]): string[] {
-  const unmet = new Set<string>(issue.unmetDependencies ?? []);
+export function resolveUnmetDependencies(
+  issue: Issue,
+  allIssues: Issue[],
+  resolvedIds?: ReadonlySet<string>
+): string[] {
+  const isResolved = (id: string): boolean => Boolean(resolvedIds?.has(id.toUpperCase()));
+  const unmet = new Set<string>(
+    (issue.unmetDependencies ?? []).filter((dep) => !isResolved(dep))
+  );
   const byId = new Map<string, Issue>();
   for (const item of allIssues) {
     byId.set(item.id.toUpperCase(), item);
@@ -115,6 +122,7 @@ export function resolveUnmetDependencies(issue: Issue, allIssues: Issue[]): stri
 
   for (const dep of declared) {
     if (dep.toUpperCase() === issue.id.toUpperCase()) continue;
+    if (isResolved(dep)) continue;
     const found = byId.get(dep.toUpperCase());
     if (found && found.status !== "done") {
       unmet.add(found.id);
@@ -142,6 +150,8 @@ export interface FactoryRunReport {
   plan: FactoryPlan;
   outcomes: IssueRunOutcome[];
   releases: ReleaseArtifact[];
+  merges: MergeReport[];
+  postMerges: PostMergeReport[];
   totalTokensUsed: number;
   totalCostUsd: number;
   costPerDoneIssueUsd: number;
@@ -304,6 +314,8 @@ export class FactoryEngine {
     const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
     const outcomes: IssueRunOutcome[] = [];
     const releases: ReleaseArtifact[] = [];
+    const merges: MergeReport[] = [];
+    const postMerges: PostMergeReport[] = [];
     const state = {
       totalTokensUsed: 0,
       totalCostUsd: 0,
@@ -311,6 +323,14 @@ export class FactoryEngine {
     };
 
     const processedIds = new Set<string>();
+    const deferredEmittedIds = new Set<string>();
+    const reconciledInReviewIds = new Set<string>();
+    const resolvedDependencyIds = new Set<string>();
+    let mainUnhealthy = false;
+
+    const forwardSubEvent: EventSink = (ev) => {
+      bus.emit(ev.type, ev.data, ev.subject);
+    };
 
     try {
       // Spin up any declared Digital Twins before processing issues
@@ -327,7 +347,87 @@ export class FactoryEngine {
         });
       }
 
-      while (outcomes.length < issueLimit) {
+      // Level 4 reconciliation: inspect `in_review` staged PRs/MRs and merge any that are ready
+      // (without re-running the coding worker), then run `post_merge` and unblock downstream work.
+      const mergePolicy = this.config.merge_policy;
+      if (mergePolicy?.reconcile_on_run) {
+        const mergeTargetName = mergePolicy.target ?? "default";
+        const mergeTargetCfg = this.resolveTarget(mergeTargetName);
+        const mergeTargetPlugin = this.registry.getTarget(mergeTargetCfg.plugin);
+        if (mergeTargetPlugin.checkMergeReady && mergeTargetPlugin.merge) {
+          const initialIssues = await backlogPlugin.list(this.config.backlog, ctx);
+          const inReviewIssues = initialIssues.filter((i) => i.status === "in_review");
+          for (const issue of inReviewIssues) {
+            reconciledInReviewIds.add(issue.id);
+            const localApproved = options.stateStore
+              ? await options.stateStore.hasApproval(this.config.name, issue.id)
+              : false;
+            const readiness = await mergeTargetPlugin.checkMergeReady({
+              config: mergeTargetCfg,
+              ctx,
+              issue,
+              requireApproval: mergePolicy.require_approval,
+              requireChecks: mergePolicy.require_checks,
+              allowDraftWhenApproved: mergePolicy.allow_draft_when_approved,
+              localApproved,
+            });
+
+            if (readiness.alreadyMerged) {
+              resolvedDependencyIds.add(issue.id.toUpperCase());
+              if (this.config.backlog.close_on_done !== false) {
+                await backlogPlugin.updateStatus(this.config.backlog, ctx, issue.id, "done", readiness.reason);
+              }
+              continue;
+            }
+
+            if (!readiness.ready) {
+              bus.emit(
+                "factory.merge.skipped",
+                {
+                  issueId: issue.id,
+                  prNumber: readiness.prNumber,
+                  reason: readiness.reason,
+                },
+                issue.id
+              );
+              continue;
+            }
+
+            const mergeReport = await this.merge({
+              baseDir: ctx.baseDir,
+              target: mergeTargetName,
+              ref: readiness.ref ?? issue.id,
+              mergeMethod: mergePolicy.merge_method,
+              deleteBranch: mergePolicy.delete_branch,
+              runPostMerge: true,
+              stateStore: options.stateStore,
+              onEvent: forwardSubEvent,
+            });
+            merges.push(mergeReport);
+            if (mergeReport.postMerge) {
+              postMerges.push(mergeReport.postMerge);
+            }
+            if (mergeReport.result.merged) {
+              resolvedDependencyIds.add(issue.id.toUpperCase());
+              if (this.config.backlog.close_on_done !== false) {
+                await backlogPlugin.updateStatus(
+                  this.config.backlog,
+                  ctx,
+                  issue.id,
+                  "done",
+                  mergeReport.result.summary
+                );
+              }
+            }
+            if (mergeReport.postMerge && !mergeReport.postMerge.healthy) {
+              mainUnhealthy = true;
+              break;
+            }
+          }
+        }
+      }
+
+      while (!mainUnhealthy && outcomes.length < issueLimit) {
         if (state.totalTokensUsed >= budgets.max_tokens_per_run) {
           break;
         }
@@ -347,23 +447,26 @@ export class FactoryEngine {
         for (const issue of currentIssues) {
           if (processedIds.has(issue.id)) continue;
           if (issue.status === "todo") {
-            const waitingOn = resolveUnmetDependencies(issue, currentIssues);
+            const waitingOn = resolveUnmetDependencies(issue, currentIssues, resolvedDependencyIds);
             if (waitingOn.length > 0) {
-              processedIds.add(issue.id);
-              bus.emit(
-                "factory.issue.deferred",
-                { issueId: issue.id, title: issue.title, waitingOn },
-                issue.id
-              );
+              if (!deferredEmittedIds.has(issue.id)) {
+                deferredEmittedIds.add(issue.id);
+                bus.emit(
+                  "factory.issue.deferred",
+                  { issueId: issue.id, title: issue.title, waitingOn },
+                  issue.id
+                );
+              }
               continue;
             }
             candidates.push(issue);
           } else if (
             issue.status === "in_review" &&
+            !reconciledInReviewIds.has(issue.id) &&
             options.stateStore &&
             (await options.stateStore.hasApproval(this.config.name, issue.id))
           ) {
-            // Resume issues that received an async human approval!
+            // Resume issues paused at a pre-deploy human gate after async approval
             candidates.push(issue);
           }
         }
@@ -420,6 +523,32 @@ export class FactoryEngine {
           })
         );
         outcomes.push(...batchOutcomes);
+
+        // Level 5 auto-merge chaining: when a deploy merged directly to default_branch,
+        // mark its dependency resolved for subsequent waves and run `post_merge` immediately.
+        for (const out of batchOutcomes) {
+          const mergedDirectly = out.release?.environment === "merged";
+          if (mergedDirectly) {
+            resolvedDependencyIds.add(out.issueId.toUpperCase());
+            if (this.config.post_merge && this.config.post_merge.length > 0) {
+              const prMatch = /#(\d+)/.exec(out.release?.releaseId ?? "");
+              const pm = await this.runPostMerge({
+                baseDir: ctx.baseDir,
+                commitSha: out.release?.commitSha ?? out.commitSha,
+                prNumber: prMatch?.[1],
+                stateStore: options.stateStore,
+                onEvent: forwardSubEvent,
+              });
+              postMerges.push(pm);
+              if (!pm.healthy) {
+                mainUnhealthy = true;
+                break;
+              }
+            }
+          } else if (out.finalStatus === "done" && this.config.backlog.close_on_done !== false) {
+            resolvedDependencyIds.add(out.issueId.toUpperCase());
+          }
+        }
       }
     } finally {
       for (const twin of runningTwins.reverse()) {
@@ -437,6 +566,8 @@ export class FactoryEngine {
       factoryName: this.config.name,
       processed: outcomes.length,
       succeeded: succeededCount,
+      merged: merges.filter((m) => m.result.merged).length,
+      postMergesRun: postMerges.length,
       blocked: outcomes.filter((o) => o.finalStatus === "blocked" || o.finalStatus === "in_review").length,
       totalTokensUsed: state.totalTokensUsed,
       totalCostUsd,
@@ -449,6 +580,8 @@ export class FactoryEngine {
       plan,
       outcomes,
       releases,
+      merges,
+      postMerges,
       totalTokensUsed: state.totalTokensUsed,
       totalCostUsd,
       costPerDoneIssueUsd,

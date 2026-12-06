@@ -255,7 +255,13 @@ npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
   scrub_host_env: true                          # Strip GITHUB_TOKEN & *_SECRET from gates/workers
 
 budgets:
-  max_cost_usd_per_run: 5.00                    # Hard denial-of-wallet circuit breaker`}</pre>
+  max_cost_usd_per_run: 5.00                    # Hard denial-of-wallet circuit breaker
+
+merge_policy:
+  reconcile_on_run: true                        # Land approved in_review PRs on \`run\` / \`watch\`
+  require_approval: true                        # Authorized PR review, /approve, or \`ffimpl approve\`
+  require_checks: true                          # Wait for passing GitHub Checks before merging
+  merge_method: squash`}</pre>
 
           <p className="doc-sub">
             Pair <code>trust:</code> with ephemeral git auth (<code>ffimpl</code> never persists tokens

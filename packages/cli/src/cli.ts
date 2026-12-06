@@ -111,6 +111,8 @@ function formatEventLine(ev: FactoryCloudEvent): string {
         : d.merged
           ? `${C.green}⎇${C.reset} ${String(d.summary ?? "")}`
           : `${C.red}✗${C.reset} ${String(d.summary ?? "")}`;
+    case "factory.merge.skipped":
+      return `${C.dim}⏸ Review${C.reset}  ${tag}${String(d.reason ?? "awaiting merge readiness")}`;
     case "factory.post_merge.started":
       return `${C.bold}→ Post-Merge${C.reset} ${C.cyan}${String(d.branch ?? "main")}${C.reset}${d.commitSha ? ` @ ${String(d.commitSha)}` : ""}${d.prNumber ? ` (PR #${String(d.prNumber)})` : ""}`;
     case "factory.post_merge.completed":
@@ -851,11 +853,14 @@ async function main(): Promise<void> {
           if (line) console.log(line);
         },
       });
-      if (report.outcomes.length > 0 || cmd !== "watch") {
+      if (report.outcomes.length > 0 || report.merges.length > 0 || cmd !== "watch") {
         const { logPath } = await persistObservability(report.events);
         const costStr = `$${report.totalCostUsd.toFixed(4)}`;
+        const mergedCount = report.merges.filter((m) => m.result.merged).length;
+        const mergeMeta = mergedCount > 0 ? ` merges=${mergedCount}` : "";
+        const pmMeta = report.postMerges.length > 0 ? ` postMerges=${report.postMerges.length}` : "";
         console.log(
-          `\n${C.bold}Summary:${C.reset} processed=${report.outcomes.length} releases=${report.releases.length} tokens=${report.totalTokensUsed} cost=${costStr} events=${report.events.length}`
+          `\n${C.bold}Summary:${C.reset} processed=${report.outcomes.length} releases=${report.releases.length}${mergeMeta}${pmMeta} tokens=${report.totalTokensUsed} cost=${costStr} events=${report.events.length}`
         );
         console.log(`${C.dim}CloudEvents → ${path.relative(process.cwd(), logPath)} | OTLP → .factory/traces.otlp.json${C.reset}\n`);
       }
@@ -877,7 +882,7 @@ async function main(): Promise<void> {
       );
       while (!stopping) {
         const rep = await runCycle();
-        if (rep.outcomes.length === 0) {
+        if (rep.outcomes.length === 0 && rep.merges.length === 0) {
           console.log(`${C.dim}[${new Date().toLocaleTimeString()}] Idle — no claimable issues${C.reset}`);
         }
         if (stopping) break;

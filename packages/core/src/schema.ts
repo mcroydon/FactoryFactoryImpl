@@ -289,6 +289,30 @@ export const ExternalPluginConfigSchema = z
     message: "External `command` (JSON-RPC) plugins must specify both `name` and `kind`",
   });
 
+export const MergePolicySchema = z
+  .object({
+    reconcile_on_run: z
+      .boolean()
+      .default(false)
+      .describe("Reconcile & merge ready `in_review` PRs/MRs at the start of `run` / `watch` before claiming new work"),
+    require_approval: z
+      .boolean()
+      .default(true)
+      .describe("Require an authorized human approval (e.g. PR review, /approve comment, or `ffimpl approve`)"),
+    require_checks: z
+      .boolean()
+      .default(true)
+      .describe("Require CI checks/statuses on the PR head commit to pass when checks exist"),
+    allow_draft_when_approved: z
+      .boolean()
+      .default(true)
+      .describe("Mark an approved Draft PR ready for review automatically before merging"),
+    merge_method: z.enum(["squash", "merge", "rebase"]).default("squash").describe("Default merge method"),
+    delete_branch: z.boolean().default(true).describe("Delete remote feature branch after merging"),
+    target: z.string().default("default").describe("Target name from factory.yml used for merging"),
+  })
+  .passthrough();
+
 export const FactoryConfigSchema = z.object({
   apiVersion: z.literal("ffimpl/v1alpha1").default("ffimpl/v1alpha1"),
   name: z.string().min(1).describe("Human-readable factory name"),
@@ -316,6 +340,9 @@ export const FactoryConfigSchema = z.object({
   post_merge_on_failure: ProbeActionSchema.optional().describe(
     "Action taken when a post_merge gate fails (defaults to opening a regression issue)"
   ),
+  merge_policy: MergePolicySchema.optional().describe(
+    "Level 4 merge reconciliation policy for landing ready `in_review` PRs inside `run` / `watch`"
+  ),
 });
 
 export type BacklogConfig = z.infer<typeof BacklogConfigSchema>;
@@ -331,6 +358,7 @@ export type ProbeConfig = z.infer<typeof ProbeConfigSchema>;
 export type PipelineStageConfig = z.infer<typeof PipelineStageSchema>;
 export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type TrustConfig = z.infer<typeof TrustConfigSchema>;
+export type MergePolicyConfig = z.infer<typeof MergePolicySchema>;
 export type PluginKind = z.infer<typeof PluginKindSchema>;
 export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
 export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
@@ -660,6 +688,19 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           action: { type: "string", enum: ["open-issue", "rollback", "notify"] },
           labels: { type: "array", items: { type: "string" } },
           priority: { type: "string", enum: ["low", "medium", "high", "critical"] },
+        },
+      },
+      merge_policy: {
+        type: "object",
+        description: "Level 4 merge reconciliation policy for landing ready in_review PRs inside run / watch",
+        properties: {
+          reconcile_on_run: { type: "boolean", default: false },
+          require_approval: { type: "boolean", default: true },
+          require_checks: { type: "boolean", default: true },
+          allow_draft_when_approved: { type: "boolean", default: true },
+          merge_method: { type: "string", enum: ["squash", "merge", "rebase"], default: "squash" },
+          delete_branch: { type: "boolean", default: true },
+          target: { type: "string", default: "default" },
         },
       },
     },

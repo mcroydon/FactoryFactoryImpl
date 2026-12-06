@@ -286,6 +286,27 @@ export interface TargetMergeResult {
   summary: string;
 }
 
+export interface TargetMergeReadinessInput {
+  config: TargetConfig;
+  ctx: PluginContext;
+  issue: Issue;
+  requireApproval?: boolean;
+  requireChecks?: boolean;
+  allowDraftWhenApproved?: boolean;
+  /** True when an operator recorded an approval in local StateStore (`ffimpl approve <id>`) */
+  localApproved?: boolean;
+}
+
+export interface TargetMergeReadinessResult {
+  ready: boolean;
+  /** Target-specific ref (e.g. PR number "9" or issue ID "GH-7") to pass to `merge()` */
+  ref?: string;
+  prNumber?: number;
+  alreadyMerged?: boolean;
+  approvedBy?: string;
+  reason: string;
+}
+
 export interface TargetPlugin {
   readonly name: string;
   deploy(
@@ -295,6 +316,8 @@ export interface TargetPlugin {
     workspace: WorkspaceHandle,
     commitSha?: string
   ): Promise<ReleaseArtifact>;
+  /** Optional provider-neutral hook to check whether an `in_review` staged change is ready to merge. */
+  checkMergeReady?(input: TargetMergeReadinessInput): Promise<TargetMergeReadinessResult>;
   /** Optional provider-neutral hook to land/merge a staged change (e.g. a Draft PR or MR). */
   merge?(input: TargetMergeInput): Promise<TargetMergeResult>;
 }

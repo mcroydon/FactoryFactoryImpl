@@ -588,4 +588,81 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       else process.env.GITHUB_TOKEN = prevToken;
     }
   });
+
+  it("enforces trust-authorized approval, changes_requested, and check-runs in GitHubPullRequestTargetPlugin.checkMergeReady", async () => {
+    const originalFetch = globalThis.fetch;
+    const prevToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "ghp_test_ready_token";
+
+    let reviews: Array<{ state: string; user: { login: string }; author_association: string }> = [];
+    let comments: Array<{ body: string; user: { login: string }; author_association: string }> = [];
+    let checkRuns: Array<{ name: string; status: string; conclusion: string | null }> = [
+      { name: "ci-test", status: "completed", conclusion: "success" },
+    ];
+
+    globalThis.fetch = async (input: string | URL | Request): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/pulls?state=open")) {
+        return jsonResponse([
+          {
+            number: 9,
+            title: "GH-7: Add findings reporters",
+            body: "Fixes #7",
+            state: "open",
+            draft: true,
+            merged: false,
+            mergeable: true,
+            head: { ref: "factory/gh-7-s76t7u", sha: "abc1111" },
+          },
+        ]);
+      }
+      if (url.endsWith("/pulls/9/reviews")) return jsonResponse(reviews);
+      if (url.endsWith("/issues/9/comments")) return jsonResponse(comments);
+      if (url.includes("/check-runs")) return jsonResponse({ check_runs: checkRuns });
+      throw new Error(`Unexpected GitHub call: ${url}`);
+    };
+
+    try {
+      const target = new GitHubPullRequestTargetPlugin();
+      const cfg = { plugin: "github-pr", environment: "local", repo: "acme/repo", base: "main", draft: true };
+      const ctx = {
+        baseDir: ".",
+        factoryName: "pub",
+        trust: TrustConfigSchema.parse({ authorized_actors: ["alice"] }),
+      };
+      const issue = { id: "GH-7", title: "Add findings reporters", description: "", status: "in_review" as const };
+
+      // 1) Untrusted /approve comment is ignored
+      comments = [{ body: "/approve", user: { login: "mallory" }, author_association: "NONE" }];
+      const untrusted = await target.checkMergeReady({ config: cfg, ctx, issue });
+      assert.equal(untrusted.ready, false);
+      assert.match(untrusted.reason, /awaiting authorized approval/i);
+
+      // 2) Authorized CHANGES_REQUESTED blocks merge
+      reviews = [{ state: "CHANGES_REQUESTED", user: { login: "alice" }, author_association: "OWNER" }];
+      const blocked = await target.checkMergeReady({ config: cfg, ctx, issue });
+      assert.equal(blocked.ready, false);
+      assert.match(blocked.reason, /Changes requested/i);
+
+      // 3) Authorized /approve comment with pending check still waits
+      reviews = [];
+      comments = [{ body: "/approve", user: { login: "alice" }, author_association: "OWNER" }];
+      checkRuns = [{ name: "ci-test", status: "in_progress", conclusion: null }];
+      const pending = await target.checkMergeReady({ config: cfg, ctx, issue });
+      assert.equal(pending.ready, false);
+      assert.match(pending.reason, /pending check/i);
+
+      // 4) Once checks succeed, PR is ready to merge!
+      checkRuns = [{ name: "ci-test", status: "completed", conclusion: "success" }];
+      const ready = await target.checkMergeReady({ config: cfg, ctx, issue });
+      assert.equal(ready.ready, true);
+      assert.equal(ready.ref, "9");
+      assert.equal(ready.prNumber, 9);
+      assert.match(ready.approvedBy ?? "", /alice/);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    }
+  });
 });

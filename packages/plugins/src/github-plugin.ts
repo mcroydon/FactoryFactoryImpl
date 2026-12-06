@@ -21,6 +21,8 @@ import {
   SkillDocument,
   TargetConfig,
   TargetMergeInput,
+  TargetMergeReadinessInput,
+  TargetMergeReadinessResult,
   TargetMergeResult,
   TargetPlugin,
   WorkspaceHandle,
@@ -636,6 +638,173 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       location: htmlUrl,
       deployedAt: new Date().toISOString(),
       summary: `${autoMerge ? "Merged" : draft ? "Opened draft" : "Opened"} PR #${prNumber} (${htmlUrl})`,
+    };
+  }
+
+  async checkMergeReady(input: TargetMergeReadinessInput): Promise<TargetMergeReadinessResult> {
+    const token = await resolveGitHubToken();
+    if (!token) {
+      throw new Error("github-pr checkMergeReady requires GITHUB_TOKEN / GH_TOKEN or `gh auth login`.");
+    }
+
+    const repo = resolveRepoSlug(input.config);
+    const apiBase = resolveGitHubApiBase(input.config);
+    const requireApproval = input.requireApproval !== false;
+    const requireChecks = input.requireChecks !== false;
+    const allowDraftWhenApproved = input.allowDraftWhenApproved !== false;
+    const trust = input.ctx.trust;
+
+    interface GitHubPullSummary {
+      number: number;
+      title: string;
+      body?: string | null;
+      state: string;
+      draft?: boolean;
+      merged?: boolean;
+      merged_at?: string | null;
+      mergeable?: boolean | null;
+      head: { ref: string; sha: string };
+    }
+
+    const openPrs = await githubFetch<GitHubPullSummary[]>(
+      apiBase,
+      token,
+      `/repos/${repo}/pulls?state=open&per_page=100`
+    );
+
+    const rawRef = input.issue.id.trim();
+    const upperRef = rawRef.toUpperCase();
+    const lowerRef = rawRef.toLowerCase();
+    const ghNum = /^GH-(\d+)$/i.exec(rawRef)?.[1];
+    const fixesRe = ghNum ? new RegExp(`(?:fixes|closes|resolves)\\s+#${ghNum}\\b`, "i") : null;
+
+    const pr = openPrs.find(
+      (cand) =>
+        cand.title.toUpperCase().startsWith(`${upperRef}:`) ||
+        cand.head.ref.toLowerCase().startsWith(`factory/${lowerRef}-`) ||
+        (fixesRe ? fixesRe.test(cand.body ?? "") : false)
+    );
+
+    if (!pr) {
+      return { ready: false, reason: `No open PR found for ${input.issue.id}` };
+    }
+
+    if (pr.merged || pr.merged_at) {
+      return {
+        ready: true,
+        alreadyMerged: true,
+        ref: String(pr.number),
+        prNumber: pr.number,
+        reason: `PR #${pr.number} is already merged`,
+      };
+    }
+
+    if (pr.mergeable === false) {
+      return {
+        ready: false,
+        prNumber: pr.number,
+        reason: `PR #${pr.number} has merge conflicts`,
+      };
+    }
+
+    let approvedBy: string | undefined = input.localApproved ? "local-approval" : undefined;
+
+    if (requireApproval) {
+      // 1. Check formal GitHub PR reviews (latest decisive review per authorized actor)
+      const reviews = await githubFetch<
+        Array<{ state?: string; user?: { login?: string }; author_association?: string }>
+      >(apiBase, token, `/repos/${repo}/pulls/${pr.number}/reviews`);
+
+      const latestByReviewer = new Map<string, string>();
+      for (const rev of reviews) {
+        const state = (rev.state ?? "").toUpperCase();
+        if (state !== "APPROVED" && state !== "CHANGES_REQUESTED" && state !== "DISMISSED") continue;
+        const login = rev.user?.login;
+        if (!login) continue;
+        if (!isActorAuthorized(login, rev.author_association, trust)) continue;
+        latestByReviewer.set(login, state);
+      }
+
+      for (const [login, state] of latestByReviewer) {
+        if (state === "CHANGES_REQUESTED") {
+          return {
+            ready: false,
+            prNumber: pr.number,
+            reason: `Changes requested on PR #${pr.number} by @${login}`,
+          };
+        }
+        if (state === "APPROVED" && !approvedBy) {
+          approvedBy = `@${login}`;
+        }
+      }
+
+      // 2. Also accept `/approve` comments on the PR from authorized actors (helpful for solo maintainers
+      //    since GitHub disallows formal self-approval on your own PR).
+      if (!approvedBy) {
+        const comments = await githubFetch<
+          Array<{ body?: string; user?: { login?: string }; author_association?: string }>
+        >(apiBase, token, `/repos/${repo}/issues/${pr.number}/comments`);
+        for (const c of comments) {
+          if (!/^\s*\/approve\b/i.test(c.body ?? "")) continue;
+          const login = c.user?.login;
+          if (!isActorAuthorized(login, c.author_association, trust)) continue;
+          approvedBy = login ? `@${login} (/approve)` : "/approve";
+          break;
+        }
+      }
+
+      if (!approvedBy) {
+        return {
+          ready: false,
+          prNumber: pr.number,
+          reason: `PR #${pr.number} awaiting authorized approval (PR review, /approve comment, or \`ffimpl approve ${input.issue.id}\`)`,
+        };
+      }
+    }
+
+    if (pr.draft && !(approvedBy && allowDraftWhenApproved)) {
+      return {
+        ready: false,
+        prNumber: pr.number,
+        reason: `PR #${pr.number} is still a draft`,
+      };
+    }
+
+    if (requireChecks) {
+      const checksData = await githubFetch<{
+        check_runs?: Array<{ name: string; status: string; conclusion: string | null }>;
+      }>(apiBase, token, `/repos/${repo}/commits/${encodeURIComponent(pr.head.sha)}/check-runs`);
+      const runs = checksData.check_runs ?? [];
+      if (runs.length > 0) {
+        const pending = runs.filter((r) => r.status !== "completed");
+        if (pending.length > 0) {
+          return {
+            ready: false,
+            prNumber: pr.number,
+            reason: `PR #${pr.number} waiting on ${pending.length} pending check(s)`,
+          };
+        }
+        const failed = runs.filter(
+          (r) => r.conclusion !== "success" && r.conclusion !== "neutral" && r.conclusion !== "skipped"
+        );
+        if (failed.length > 0) {
+          return {
+            ready: false,
+            prNumber: pr.number,
+            reason: `PR #${pr.number} has failing check(s): ${failed.map((f) => f.name).join(", ")}`,
+          };
+        }
+      }
+    }
+
+    return {
+      ready: true,
+      ref: String(pr.number),
+      prNumber: pr.number,
+      approvedBy,
+      reason: approvedBy
+        ? `PR #${pr.number} approved by ${approvedBy} and ready to merge`
+        : `PR #${pr.number} is ready to merge`,
     };
   }
 

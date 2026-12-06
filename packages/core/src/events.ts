@@ -20,6 +20,7 @@ export type FactoryEventType =
   | "factory.issue.opened"
   | "factory.merge.started"
   | "factory.merge.completed"
+  | "factory.merge.skipped"
   | "factory.post_merge.started"
   | "factory.post_merge.completed"
   | "factory.sandbox.created"
