@@ -685,6 +685,16 @@ post_merge:
           ),
       },
       {
+        label: "Swap coder to OpenCode (native ACP)",
+        description:
+          "Drive any Agent Client Protocol agent (opencode, goose, copilot, cursor, gemini-acp, or generic acp) over stdio JSON-RPC with in-flight deny_paths & permission mediation.",
+        transform: (y) =>
+          y.replace(
+            "  coder:\n    plugin: coding-agent\n    model: anthropic/claude-sonnet-4-20250514\n    max_context_files: 25",
+            "  coder:\n    plugin: opencode\n    model: ollama/qwen2.5-coder:32b"
+          ),
+      },
+      {
         label: "Enable full L5 auto-merge PRs",
         description: "Switch from Draft PRs to automatic squash merge once gates pass.",
         transform: (y) => y.replace("draft: true\n  auto_merge: false", "draft: false\n  auto_merge: true"),

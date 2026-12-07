@@ -3,6 +3,7 @@ export * from "./local-git.js";
 export * from "./local-worker.js";
 export * from "./llm-client.js";
 export * from "./cli-agent-worker.js";
+export * from "./acp-worker.js";
 export * from "./local-gate.js";
 export * from "./local-target.js";
 export * from "./github-plugin.js";

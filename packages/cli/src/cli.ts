@@ -20,11 +20,14 @@ import {
   resolveUnmetDependencies,
 } from "@ffimpl/core";
 import {
+  ACP_PRESETS,
+  AcpPresetName,
   createDefaultPluginRegistry,
   createStateStore,
   describeRpcPlugin,
   isLiveModel,
   loadExternalPlugins,
+  resolveAcpCommand,
   resolveGitHubToken,
   resolveProviderCredentials,
   shouldContainerizeCliWorker,
@@ -621,6 +624,39 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
   for (const [id, worker] of Object.entries(config.workers)) {
     const baseUrl = typeof worker.base_url === "string" ? worker.base_url : undefined;
     if (
+      worker.plugin === "acp" ||
+      worker.plugin in ACP_PRESETS ||
+      (worker.transport === "acp" &&
+        (worker.plugin === "gemini-cli" || worker.plugin === "claude-code" || worker.plugin === "codex"))
+    ) {
+      const acpPreset: AcpPresetName =
+        worker.plugin === "gemini-cli"
+          ? "gemini-acp"
+          : worker.plugin === "claude-code"
+            ? "claude-acp"
+            : worker.plugin === "codex"
+              ? "codex-acp"
+              : (worker.plugin as AcpPresetName);
+      try {
+        const spec = resolveAcpCommand(acpPreset, worker);
+        const ok =
+          (await hasBinary(spec.bin)) ||
+          (await fs.access(path.resolve(baseDir, spec.bin)).then(() => true).catch(() => false));
+        checks.push({
+          ok,
+          label: `worker.${id} (${worker.plugin} · ACP)`,
+          detail: ok
+            ? `\`${spec.bin}${spec.args.length > 0 ? ` ${spec.args.join(" ")}` : ""}\` found in PATH (stdio JSON-RPC ACP)`
+            : `\`${spec.bin}\` not found in PATH`,
+        });
+      } catch (err) {
+        checks.push({
+          ok: false,
+          label: `worker.${id} (${worker.plugin} · ACP)`,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } else if (
       worker.plugin === "claude-code" ||
       worker.plugin === "codex" ||
       worker.plugin === "gemini-cli" ||
@@ -713,6 +749,10 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
   const codexOk = await hasBinary("codex");
   const geminiOk = await hasBinary("gemini");
   const piOk = await hasBinary("pi");
+  const opencodeOk = await hasBinary("opencode");
+  const copilotOk = await hasBinary("copilot");
+  const cursorOk = await hasBinary("cursor-agent");
+  const gooseOk = await hasBinary("goose");
   const ghToken = await resolveGitHubToken();
   const hasGitRepo = await fs
     .access(path.join(targetDir, ".git"))
@@ -722,8 +762,12 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
   const cliHarnesses = [
     claudeOk ? "claude" : null,
     codexOk ? "codex" : null,
-    geminiOk ? "gemini" : null,
+    geminiOk ? "gemini (CLI/ACP)" : null,
     piOk ? "pi" : null,
+    opencodeOk ? "opencode (ACP)" : null,
+    copilotOk ? "copilot (ACP)" : null,
+    cursorOk ? "cursor-agent (ACP)" : null,
+    gooseOk ? "goose (ACP)" : null,
   ].filter(Boolean) as string[];
 
   const apiKeys = [
@@ -773,7 +817,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
       detail:
         cliHarnesses.length > 0
           ? `detected: ${cliHarnesses.join(", ")}`
-          : "none found in PATH (claude, codex, gemini, pi)",
+          : "none found in PATH (claude, codex, gemini, pi, opencode, copilot, cursor-agent, goose)",
     },
     {
       ok: apiKeys.length > 0,
@@ -831,16 +875,22 @@ async function main(): Promise<void> {
       throw new Error(`Invalid --template "${templateFlag}". Expected "local" or "github".`);
     }
     const workerFlag = typeof flags.worker === "string" ? flags.worker : undefined;
-    if (
-      workerFlag &&
-      workerFlag !== "claude-code" &&
-      workerFlag !== "codex" &&
-      workerFlag !== "gemini-cli" &&
-      workerFlag !== "pi" &&
-      workerFlag !== "coding-agent"
-    ) {
+    const validInitWorkers: readonly InitWorker[] = [
+      "claude-code",
+      "codex",
+      "gemini-cli",
+      "pi",
+      "opencode",
+      "goose",
+      "copilot",
+      "cursor",
+      "gemini-acp",
+      "acp",
+      "coding-agent",
+    ];
+    if (workerFlag && !validInitWorkers.includes(workerFlag as InitWorker)) {
       throw new Error(
-        `Invalid --worker "${workerFlag}". Expected claude-code, codex, gemini-cli, pi, or coding-agent.`
+        `Invalid --worker "${workerFlag}". Expected one of: ${validInitWorkers.join(", ")}.`
       );
     }
 

@@ -332,4 +332,19 @@ pipeline:
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("scaffolds native ACP workers (opencode, copilot, goose, cursor, gemini-acp, acp)", async () => {
+    for (const worker of ["opencode", "copilot", "goose", "cursor", "gemini-acp", "acp"] as const) {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `ffimpl-init-${worker}-`));
+      try {
+        const res = await scaffoldFactory({ dir: tmpDir, template: "local", worker });
+        assert.equal(res.worker, worker);
+        const yamlText = await fs.readFile(path.join(tmpDir, "factory.yml"), "utf8");
+        const { config } = parseFactoryYaml(yamlText);
+        assert.equal(config.workers.coder.plugin, worker);
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

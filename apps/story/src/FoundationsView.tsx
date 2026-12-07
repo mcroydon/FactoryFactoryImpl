@@ -194,7 +194,7 @@ const EIGHT_PRIMITIVES = [
     key: "workers / teams",
     role: "Execution",
     detail: "Deterministic commands or AI agents (model + skills + tools), composable into specialist teams.",
-    standards: "SKILL.md, MCP, JSON-RPC 2.0",
+    standards: "SKILL.md, MCP, ACP, JSON-RPC 2.0",
     chapterIdx: 4,
     chapterLabel: "Ch 01, 02, 05",
   },

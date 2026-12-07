@@ -13,12 +13,13 @@ import {
 } from "@ffimpl/core";
 import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 import { LlmProxyHandle, ProxyProvider, startHostLlmProxy } from "./llm-proxy.js";
+import { AcpPresetName, AcpWorkerPlugin } from "./acp-worker.js";
 
 const execFileAsync = promisify(execFile);
 
 export type CliAgentPreset = "claude-code" | "codex" | "gemini-cli" | "pi" | "command-agent";
 
-function buildAgentPrompt(input: WorkerInput): string {
+export function buildAgentPrompt(input: WorkerInput): string {
   if (input.readOnly) {
     const roSections: string[] = [
       `You are operating in READ-ONLY analysis mode inside a software factory workspace (${input.workspace.branch}).`,
@@ -127,7 +128,7 @@ async function runProcess(
   });
 }
 
-async function collectGitChanges(workspaceDir: string): Promise<FileChange[]> {
+export async function collectGitChanges(workspaceDir: string): Promise<FileChange[]> {
   const changes: FileChange[] = [];
   const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain", "-uall"], {
     cwd: workspaceDir,
@@ -452,6 +453,25 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
   }
 
   async execute(input: WorkerInput, ctx: PluginContext): Promise<WorkerResult> {
+    if (input.config.transport === "acp") {
+      const acpPreset: AcpPresetName | undefined =
+        this.name === "gemini-cli"
+          ? "gemini-acp"
+          : this.name === "claude-code"
+            ? "claude-acp"
+            : this.name === "codex"
+              ? "codex-acp"
+              : this.name === "command-agent"
+                ? "acp"
+                : undefined;
+      if (!acpPreset) {
+        throw new Error(
+          `Worker "${this.name}" does not have a built-in ACP transport. Use \`plugin: acp\` with a custom adapter command instead.`
+        );
+      }
+      return new AcpWorkerPlugin(acpPreset).execute(input, ctx);
+    }
+
     const prompt = buildAgentPrompt(input);
     const timeoutMs =
       typeof input.config.timeout_ms === "number" ? input.config.timeout_ms : 10 * 60 * 1000;

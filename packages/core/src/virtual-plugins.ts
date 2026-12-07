@@ -628,7 +628,26 @@ export function createVirtualPluginRegistry(world: VirtualFactoryWorld): PluginR
     },
   };
 
-  for (const alias of ["coding-agent", "llm-agent", "anthropic", "openai", "gemini", "codex", "claude-code", "gemini-cli", "command-agent"]) {
+  for (const alias of [
+    "coding-agent",
+    "llm-agent",
+    "anthropic",
+    "openai",
+    "gemini",
+    "codex",
+    "claude-code",
+    "gemini-cli",
+    "pi",
+    "acp",
+    "opencode",
+    "goose",
+    "copilot",
+    "cursor",
+    "gemini-acp",
+    "claude-acp",
+    "codex-acp",
+    "command-agent",
+  ]) {
     registry.registerWorker({ ...codingAgent, name: alias });
   }
 

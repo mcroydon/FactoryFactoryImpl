@@ -6,7 +6,18 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export type InitTemplate = "local" | "github";
-export type InitWorker = "claude-code" | "codex" | "gemini-cli" | "pi" | "coding-agent";
+export type InitWorker =
+  | "claude-code"
+  | "codex"
+  | "gemini-cli"
+  | "pi"
+  | "opencode"
+  | "goose"
+  | "copilot"
+  | "cursor"
+  | "gemini-acp"
+  | "acp"
+  | "coding-agent";
 
 export interface InitOptions {
   dir: string;
@@ -79,6 +90,15 @@ function renderWorkerBlock(worker: InitWorker): string {
   coder:
     plugin: coding-agent
     model: mock-sonnet # Replace with anthropic/claude-sonnet-4-5, openai/gpt-4.1, or gemini/gemini-2.5-pro
+    context:
+      agents_md: true`;
+  }
+  if (worker === "acp") {
+    return `workers:
+  coder:
+    plugin: acp
+    command: opencode # Or any ACP-compliant agent (goose, copilot, cursor-agent, gemini, etc.)
+    args: [acp]
     context:
       agents_md: true`;
   }
@@ -282,6 +302,14 @@ export async function scaffoldFactory(options: InitOptions): Promise<InitResult>
     worker = "gemini-cli";
   } else if (await hasBin("pi")) {
     worker = "pi";
+  } else if (await hasBin("opencode")) {
+    worker = "opencode";
+  } else if (await hasBin("copilot")) {
+    worker = "copilot";
+  } else if (await hasBin("cursor-agent")) {
+    worker = "cursor";
+  } else if (await hasBin("goose")) {
+    worker = "goose";
   } else {
     worker = "coding-agent";
   }

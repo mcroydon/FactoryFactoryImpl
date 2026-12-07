@@ -272,6 +272,17 @@
           "command": {
             "type": "string"
           },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "cli",
+              "acp"
+            ]
+          },
+          "allow_terminal": {
+            "type": "boolean",
+            "default": false
+          },
           "model": {
             "type": "string"
           },

@@ -7,8 +7,8 @@
 ## Known Shortcomings Today
 
 1. **`sandbox: git-worktree` is branch isolation, not an OS sandbox.**
-   - Git worktrees isolate `main` and concurrent worker filesystems, and `ffimpl` scrubs host secrets (`GITHUB_TOKEN`, `*_SECRET`, `*_API_KEY`) from child processes and omits `Bash` from default `claude-code` tool permissions (`Read,Edit,Write,MultiEdit,Glob,Grep`).
-   - However, non-Docker shell gates, holdout scripts, and host-executed CLI agent binaries still run under your local OS user with normal host filesystem and network visibility.
+   - Git worktrees isolate `main` and concurrent worker filesystems, and `ffimpl` scrubs host secrets (`GITHUB_TOKEN`, `*_SECRET`, `*_API_KEY`) from child processes, omits `Bash` from default `claude-code`/`pi` tool permissions, and mediates ACP `fs/*` + `session/request_permission` callbacks in flight (enforcing `deny_paths`, path confinement, and `readOnly` scout mode).
+   - However, non-Docker shell gates, holdout scripts, and host-executed CLI/ACP agent binaries still run under your local OS user with normal host filesystem and network visibility (and ACP `fs/*` delegation is cooperative, not a kernel sandbox).
 2. **CLI agent harnesses default to host execution unless `sandbox.agent_image` is configured.**
    - With `sandbox: { plugin: docker, image: node:26-alpine }`, shell gates, shell workers, `command-agent`, and hidden `holdout-suite` scripts all run inside `--network none --read-only --cap-drop=ALL` containers.
    - To run `claude-code`, `codex`, or `gemini-cli` inside Docker too, build `docker/agent.Dockerfile` (`docker build -f docker/agent.Dockerfile -t ffimpl-agent:node26 .`), set `sandbox.agent_image: ffimpl-agent:node26`, and export your provider API key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`) on the host so `ffimpl` can route calls through its ephemeral host-side LLM egress proxy. (Subscription-only `claude login` OAuth sessions still require host execution or an API key.)

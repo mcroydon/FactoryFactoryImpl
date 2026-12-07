@@ -80,7 +80,7 @@ sandbox:
 
 workers:
   coder:
-    plugin: claude-code
+    plugin: claude-code   # Or codex, gemini-cli, pi, opencode, goose, copilot, cursor, gemini-acp, acp
 
 gates:
   tests:
@@ -102,6 +102,12 @@ pipeline:
   - stage: open-pr
     target: default
 ```
+
+## Supported Coding Workers
+
+- **Native CLI harnesses:** `claude-code`, `codex`, `gemini-cli`, `pi`, `command-agent`
+- **ACP (Agent Client Protocol, stdio JSON-RPC):** `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`, generic `acp` (`command:` + `args:`), or opt-in `transport: acp` on `gemini-cli`, `claude-code`, and `codex`
+- **Direct LLM APIs & MCP:** `coding-agent` (`anthropic/...`, `openai/...`, `gemini/...`, or OpenAI-compatible local/custom `base_url`)
 
 - **Interactive Story & Playground:** https://mcroydon.github.io/FactoryFactoryImpl/
 - **Repository:** https://github.com/mcroydon/FactoryFactoryImpl

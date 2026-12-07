@@ -1,6 +1,6 @@
 {
   "name": "factory-factory-impl",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "license": "MIT",
   "private": true,
   "description": "A first-principles, tool-agnostic software factory engine, runnable chapter examples, and interactive side-by-side story.",

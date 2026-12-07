@@ -71,7 +71,15 @@ export const WorkerConfigSchema = z
       .min(1)
       .describe("Worker provider (e.g. shell, coding-agent, planner-agent, reviewer-agent, llm-agent, rpc)"),
     role: z.enum(["deterministic", "planner", "coder", "reviewer", "releaser", "custom"]).optional(),
-    command: z.string().optional().describe("Shell command for deterministic/script workers"),
+    command: z.string().optional().describe("Shell command for deterministic/script workers, or binary override for CLI/ACP workers"),
+    transport: z
+      .enum(["cli", "acp"])
+      .optional()
+      .describe("Transport for CLI agent workers: native CLI flags ('cli') or Agent Client Protocol stdio JSON-RPC ('acp')"),
+    allow_terminal: z
+      .boolean()
+      .optional()
+      .describe("ACP workers: allow agent terminal/execute permission requests (default false)"),
     model: z.string().optional().describe("Model identifier (e.g. mock-sonnet, anthropic/claude-sonnet-4, openai/gpt-4.1)"),
     instructions: z.string().optional().describe("Inline instructions or path to a prompt file"),
     skills: z.array(z.string()).default([]).describe("Paths to AAIF SKILL.md files attached to this worker"),
@@ -569,6 +577,8 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
               enum: ["deterministic", "planner", "coder", "reviewer", "releaser", "custom"],
             },
             command: { type: "string" },
+            transport: { type: "string", enum: ["cli", "acp"] },
+            allow_terminal: { type: "boolean", default: false },
             model: { type: "string" },
             base_url: { type: "string", description: "Optional custom LLM API base URL (Ollama, OpenRouter, LiteLLM)" },
             instructions: { type: "string" },

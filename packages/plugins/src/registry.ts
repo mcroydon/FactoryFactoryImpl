@@ -8,6 +8,7 @@ import {
   ShellWorkerPlugin,
 } from "./local-worker.js";
 import { CliAgentWorkerPlugin } from "./cli-agent-worker.js";
+import { AcpWorkerPlugin } from "./acp-worker.js";
 import {
   HoldoutSuiteGatePlugin,
   HumanGatePlugin,
@@ -60,6 +61,14 @@ export function createDefaultPluginRegistry(): PluginRegistry {
   registry.registerWorker(new CliAgentWorkerPlugin("gemini-cli"));
   registry.registerWorker(new CliAgentWorkerPlugin("pi"));
   registry.registerWorker(new CliAgentWorkerPlugin("command-agent"));
+  registry.registerWorker(new AcpWorkerPlugin("acp"));
+  registry.registerWorker(new AcpWorkerPlugin("opencode"));
+  registry.registerWorker(new AcpWorkerPlugin("goose"));
+  registry.registerWorker(new AcpWorkerPlugin("copilot"));
+  registry.registerWorker(new AcpWorkerPlugin("cursor"));
+  registry.registerWorker(new AcpWorkerPlugin("gemini-acp"));
+  registry.registerWorker(new AcpWorkerPlugin("claude-acp"));
+  registry.registerWorker(new AcpWorkerPlugin("codex-acp"));
   registry.registerWorker(new RpcWorkerPlugin());
 
   // Gates

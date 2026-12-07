@@ -16,7 +16,7 @@ factory.ts   (optional CDK-style defineFactory(...))    ──┼──▶ Canon
 ```
 
 - **Terraform-inspired architecture without HCL lock-in:** strict separation between Core Engine (`plan`, `run`, implicit DAG, budgets, state) and pluggable Providers (`backlog`, `repo`, `sandbox`, `worker`, `gate`, `target`, `probe`).
-- **Open standards reused:** JSON Schema (Draft 2020-12), Linux Foundation AAIF **`AGENTS.md`** & **`SKILL.md`**, CNCF **CloudEvents 1.0**, **OpenTelemetry GenAI** attributes, Graphviz **DOT** export, and **MCP-inspired stdio JSON-RPC 2.0** external plugins.
+- **Open standards reused:** JSON Schema (Draft 2020-12), Linux Foundation AAIF **`AGENTS.md`** & **`SKILL.md`**, **MCP** (agent ↔ tools), **ACP** (Agent Client Protocol — factory ↔ agent), CNCF **CloudEvents 1.0**, **OpenTelemetry GenAI** attributes, Graphviz **DOT** export, and stdio **JSON-RPC 2.0** external plugins.
 - **Local-first & zero API keys required:** runs real `git`, real `git worktree` sandboxes, real `backlog.jsonl` ledgers, real `node --test` CI gates, real hidden holdout suites, and real `./releases/` snapshots out of the box — with drop-in plugins for GitHub Issues, OpenAI/Anthropic/Gemini APIs, HTTP health probes, or any out-of-process RPC plugin.
 - **One engine everywhere:** `@ffimpl/core` runs identically in the CLI *and* live inside the browser for the interactive side-by-side story.
 
@@ -92,7 +92,7 @@ npm run ffimpl -- plan examples/cdk-example
 ## Monorepo Layout
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
-- `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers, shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, and stdio JSON-RPC 2.0 plugin bridge.
+- `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
 - `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
