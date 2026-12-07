@@ -226,11 +226,26 @@ export interface FactoryRunReport {
 export interface RunOptions {
   baseDir?: string;
   maxIssues?: number;
+  /** Optional allowlist of issue IDs to target (e.g. ["GH-42"] or ["42"]); ignores other backlog issues */
+  issueIds?: string[];
   onEvent?: EventSink;
   stateStore?: StateStore;
   ownerId?: string;
   leaseTtlMs?: number;
   humanApproval?: PluginContext["humanApproval"];
+}
+
+function matchesTargetIssueIds(issueId: string, targets?: readonly string[]): boolean {
+  if (!targets || targets.length === 0) return true;
+  const normIssue = issueId.trim().toUpperCase();
+  const issueNum = normIssue.match(/(\d+)$/)?.[1];
+  for (const raw of targets) {
+    const normTarget = raw.trim().replace(/^#/, "").toUpperCase();
+    if (!normTarget) continue;
+    if (normIssue === normTarget) return true;
+    if (/^\d+$/.test(normTarget) && issueNum === normTarget) return true;
+  }
+  return false;
 }
 
 /**
@@ -249,7 +264,7 @@ export class FactoryEngine {
     private readonly registry: PluginRegistry
   ) {}
 
-  async plan(options: Pick<RunOptions, "baseDir"> = {}): Promise<FactoryPlan> {
+  async plan(options: Pick<RunOptions, "baseDir" | "issueIds"> = {}): Promise<FactoryPlan> {
     const graph = buildFactoryGraph(this.config);
     const ctx: PluginContext = {
       baseDir: options.baseDir ?? ".",
@@ -293,7 +308,9 @@ export class FactoryEngine {
 
     const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
     const allIssues = await backlogPlugin.list(this.config.backlog, ctx);
-    const todoIssues = allIssues.filter((i) => i.status === "todo");
+    const todoIssues = allIssues.filter(
+      (i) => i.status === "todo" && matchesTargetIssueIds(i.id, options.issueIds)
+    );
     const pendingIssues: Issue[] = [];
     const deferredIssues: DeferredAction[] = [];
 
@@ -336,7 +353,7 @@ export class FactoryEngine {
       bus.subscribe(options.onEvent);
     }
 
-    const plan = await this.plan({ baseDir: options.baseDir });
+    const plan = await this.plan({ baseDir: options.baseDir, issueIds: options.issueIds });
     bus.emit("factory.plan.created", {
       factoryName: this.config.name,
       pendingCount: plan.pendingIssues.length,
@@ -578,6 +595,7 @@ export class FactoryEngine {
 
         for (const issue of currentIssues) {
           if (processedIds.has(issue.id)) continue;
+          if (!matchesTargetIssueIds(issue.id, options.issueIds)) continue;
           if (issue.status === "todo") {
             const waitingOn = resolveUnmetDependencies(issue, currentIssues, resolvedDependencyIds);
             if (waitingOn.length > 0) {

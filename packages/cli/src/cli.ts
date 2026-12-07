@@ -192,7 +192,231 @@ const BOOLEAN_FLAGS = new Set([
   "no-delete-branch",
   "no-open-issue",
   "scout-on-idle",
+  "no-scout-on-idle",
+  "auto-merge",
+  "no-auto-merge",
+  "draft",
+  "no-draft",
+  "reconcile-merges",
+  "no-reconcile-merges",
+  "keep-sandbox",
 ]);
+
+export function parseScoutModeFlag(
+  raw: string | boolean | undefined,
+  flagName: string
+): "propose" | "auto" | undefined {
+  if (raw === undefined) return undefined;
+  if (raw !== "propose" && raw !== "auto") {
+    throw new Error(`Invalid ${flagName} "${String(raw)}". Expected "propose" or "auto".`);
+  }
+  return raw;
+}
+
+export function parseIssueIdsFlag(raw: string | boolean | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`Invalid --issue value. Expected an issue ID (e.g. --issue GH-42 or --issue 42).`);
+  }
+  const ids = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (ids.length === 0) {
+    throw new Error(`Invalid --issue value. Expected at least one issue ID.`);
+  }
+  return ids;
+}
+
+function parsePositiveNumberFlag(raw: string | boolean | undefined, flagName: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`Invalid ${flagName}. Expected a positive number.`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid ${flagName} "${raw}". Expected a positive number.`);
+  }
+  return n;
+}
+
+function parseNonNegativeNumberFlag(raw: string | boolean | undefined, flagName: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`Invalid ${flagName}. Expected a non-negative number.`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`Invalid ${flagName} "${raw}". Expected a non-negative number.`);
+  }
+  return n;
+}
+
+function parseMutuallyExclusiveBool(
+  flags: Record<string, string | boolean>,
+  posFlag: string,
+  negFlag: string
+): boolean | undefined {
+  const pos = Boolean(flags[posFlag]);
+  const neg = Boolean(flags[negFlag]);
+  if (pos && neg) {
+    throw new Error(`Cannot specify both --${posFlag} and --${negFlag}.`);
+  }
+  if (pos) return true;
+  if (neg) return false;
+  return undefined;
+}
+
+/**
+ * Applies runtime CLI overrides on top of a validated FactoryConfig without mutating `trust.*`.
+ * Lets repos commit conservative defaults in `factory.yml` while enabling supervised runtime tuning.
+ */
+export function applyCliConfigOverrides(
+  baseConfig: FactoryConfig,
+  flags: Record<string, string | boolean>
+): { config: FactoryConfig; activeOverrides: string[] } {
+  const activeOverrides: string[] = [];
+  const next: FactoryConfig = {
+    ...baseConfig,
+    workers: Object.fromEntries(
+      Object.entries(baseConfig.workers).map(([id, w]) => [id, { ...w }])
+    ),
+    targets: Object.fromEntries(
+      Object.entries(baseConfig.targets).map(([id, t]) => [id, { ...t }])
+    ),
+    target: baseConfig.target ? { ...baseConfig.target } : undefined,
+    sandbox: baseConfig.sandbox ? { ...baseConfig.sandbox } : undefined,
+    budgets: baseConfig.budgets ? { ...baseConfig.budgets } : undefined,
+    merge_policy: baseConfig.merge_policy ? { ...baseConfig.merge_policy } : undefined,
+    scout: baseConfig.scout ? { ...baseConfig.scout } : undefined,
+  };
+
+  // 1. Autonomy & merge levers
+  const autoMerge = parseMutuallyExclusiveBool(flags, "auto-merge", "no-auto-merge");
+  if (autoMerge !== undefined) {
+    if (next.target) next.target.auto_merge = autoMerge;
+    for (const t of Object.values(next.targets)) t.auto_merge = autoMerge;
+    activeOverrides.push(`target.auto_merge=${autoMerge}`);
+  }
+
+  const draft = parseMutuallyExclusiveBool(flags, "draft", "no-draft");
+  if (draft !== undefined) {
+    if (next.target) next.target.draft = draft;
+    for (const t of Object.values(next.targets)) t.draft = draft;
+    activeOverrides.push(`target.draft=${draft}`);
+  }
+
+  const reconcileMerges = parseMutuallyExclusiveBool(flags, "reconcile-merges", "no-reconcile-merges");
+  if (reconcileMerges !== undefined) {
+    next.merge_policy = {
+      reconcile_on_run: reconcileMerges,
+      require_approval: next.merge_policy?.require_approval ?? true,
+      require_checks: next.merge_policy?.require_checks ?? true,
+      allow_draft_when_approved: next.merge_policy?.allow_draft_when_approved ?? true,
+      merge_method: next.merge_policy?.merge_method ?? "squash",
+      delete_branch: next.merge_policy?.delete_branch ?? true,
+      target: next.merge_policy?.target ?? "default",
+    };
+    activeOverrides.push(`merge_policy.reconcile_on_run=${reconcileMerges}`);
+  }
+
+  const scoutOnIdle = parseMutuallyExclusiveBool(flags, "scout-on-idle", "no-scout-on-idle");
+  if (scoutOnIdle !== undefined && next.scout) {
+    next.scout.on_idle = scoutOnIdle;
+    activeOverrides.push(`scout.on_idle=${scoutOnIdle}`);
+  }
+
+  const scoutMode = parseScoutModeFlag(flags["scout-mode"], "--scout-mode");
+  if (scoutMode !== undefined && next.scout) {
+    next.scout.mode = scoutMode;
+    activeOverrides.push(`scout.mode=${scoutMode}`);
+  }
+
+  const scoutCooldown = parseNonNegativeNumberFlag(flags["scout-cooldown"], "--scout-cooldown");
+  if (scoutCooldown !== undefined && next.scout) {
+    next.scout.cooldown_minutes = scoutCooldown;
+    activeOverrides.push(`scout.cooldown_minutes=${scoutCooldown}`);
+  }
+
+  // 2. Throughput & budget guardrails
+  const maxCost = parsePositiveNumberFlag(flags["max-cost"], "--max-cost");
+  const maxDailyCost = parsePositiveNumberFlag(flags["max-daily-cost"], "--max-daily-cost");
+  if (maxCost !== undefined || maxDailyCost !== undefined) {
+    next.budgets = {
+      max_tokens_per_run: next.budgets?.max_tokens_per_run ?? 100_000,
+      max_issues_per_run: next.budgets?.max_issues_per_run ?? 10,
+      max_stage_executions: next.budgets?.max_stage_executions ?? 50,
+      ...next.budgets,
+      ...(maxCost !== undefined ? { max_cost_usd_per_run: maxCost } : {}),
+      ...(maxDailyCost !== undefined ? { max_cost_usd_per_day: maxDailyCost } : {}),
+    };
+    if (maxCost !== undefined) activeOverrides.push(`budgets.max_cost_usd_per_run=$${maxCost}`);
+    if (maxDailyCost !== undefined) activeOverrides.push(`budgets.max_cost_usd_per_day=$${maxDailyCost}`);
+  }
+
+  if (flags.concurrency !== undefined) {
+    if (typeof flags.concurrency !== "string" || !/^\d+$/.test(flags.concurrency.trim())) {
+      throw new Error(`Invalid --concurrency "${String(flags.concurrency)}". Expected an integer between 1 and 16.`);
+    }
+    const c = Number(flags.concurrency.trim());
+    if (!Number.isInteger(c) || c < 1 || c > 16) {
+      throw new Error(`Invalid --concurrency "${flags.concurrency}". Expected an integer between 1 and 16.`);
+    }
+    next.concurrency = c;
+    activeOverrides.push(`concurrency=${c}`);
+  }
+
+  // 3. Model swaps & debugging
+  if (flags.model !== undefined) {
+    if (typeof flags.model !== "string" || !flags.model.trim()) {
+      throw new Error(`Invalid --model value. Expected a non-empty model identifier.`);
+    }
+    const model = flags.model.trim();
+    for (const worker of Object.values(next.workers)) {
+      if (worker.plugin !== "shell") {
+        worker.model = model;
+      }
+    }
+    activeOverrides.push(`workers.*.model=${model}`);
+  }
+
+  if (flags["worker-model"] !== undefined) {
+    if (typeof flags["worker-model"] !== "string" || !flags["worker-model"].trim()) {
+      throw new Error(
+        `Invalid --worker-model value. Expected workerId=model (e.g. --worker-model coder=sonnet).`
+      );
+    }
+    const entries = flags["worker-model"]
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const entry of entries) {
+      const eq = entry.indexOf("=");
+      if (eq <= 0 || eq === entry.length - 1) {
+        throw new Error(
+          `Invalid --worker-model entry "${entry}". Expected workerId=model (e.g. coder=sonnet).`
+        );
+      }
+      const workerId = entry.slice(0, eq).trim();
+      const model = entry.slice(eq + 1).trim();
+      if (!next.workers[workerId]) {
+        const known = Object.keys(next.workers).join(", ") || "(none)";
+        throw new Error(`Unknown worker "${workerId}" in --worker-model. Available workers: ${known}`);
+      }
+      next.workers[workerId].model = model;
+      activeOverrides.push(`workers.${workerId}.model=${model}`);
+    }
+  }
+
+  if (flags["keep-sandbox"]) {
+    if (next.sandbox) {
+      next.sandbox.cleanup = false;
+    }
+    activeOverrides.push(`sandbox.cleanup=false`);
+  }
+
+  return { config: next, activeOverrides };
+}
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
   const positional: string[] = [];
@@ -233,13 +457,16 @@ ${C.bold}Usage:${C.reset}
   ffimpl init       [dir] [--template local|github] [--repo owner/name] [--worker ...] [--actor user]
                                                              Scaffold factory.yml, AGENTS.md, and .gitignore
   ffimpl doctor     [path]                                   Check environment, credentials, Docker, and CLI binaries
-  ffimpl plan       [path]                                   Validate config, resolve plugins, preview execution plan
-  ffimpl run        [path] [--approve] [--max-issues N]      Reconcile backlog through the factory pipeline
-  ffimpl tick       [path] [--approve]                       Reconcile a single backlog issue
-  ffimpl watch      [path] [--interval 30] [--probe-interval 300] [--scout-on-idle] [--approve]
+  ffimpl plan       [path] [--issue ID] [overrides...]       Validate config, resolve plugins, preview execution plan
+  ffimpl run        [path] [--approve] [--max-issues N] [--issue ID] [overrides...]
+                                                             Reconcile backlog through the factory pipeline
+  ffimpl tick       [path] [--approve] [--issue ID] [overrides...]
+                                                             Reconcile a single backlog issue
+  ffimpl watch      [path] [--interval 30] [--probe-interval 300] [--scout-on-idle|--no-scout-on-idle]
+                           [--scout-mode propose|auto] [--scout-cooldown M] [--approve] [overrides...]
                                                              Run continuous reconciliation daemon (+ optional probes & idle scout)
   ffimpl probe      [path] [--probe id] [--no-open-issue]    Run configured outer-loop probes & auto-file drift/regressions
-  ffimpl scout      [path] [--dry-run] [--force] [--mode propose|auto]
+  ffimpl scout      [path] [--dry-run] [--force] [--mode propose|auto] [--model M] [--worker-model id=M]
                                                              Proactively inspect ROADMAP/codebase/traces and propose next issues
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
                                                              Ready & merge a staged PR via target plugin, then run post_merge
@@ -249,6 +476,22 @@ ${C.bold}Usage:${C.reset}
   ffimpl status     [path]                                   Inspect backlog, active leases, approvals, and USD cost
   ffimpl ui         [path] [--port 4310] [--host 127.0.0.1]  Start local Live Inspector web UI (SSE tail of events & state)
   ffimpl schema     [--out file]                             Print or write JSON Schema (Draft 2020-12) for factory.yml
+
+${C.bold}Runtime Config Overrides${C.reset} ${C.dim}(keep safe defaults in factory.yml; tune locally — never weakens trust.*):${C.reset}
+  --auto-merge | --no-auto-merge           Override target.auto_merge (L4 ↔ L5 toggle)
+  --draft | --no-draft                     Override target.draft
+  --reconcile-merges | --no-reconcile-merges
+                                           Override merge_policy.reconcile_on_run
+  --scout-on-idle | --no-scout-on-idle     Enable or disable idle scouting inside \`watch\`
+  --scout-mode propose|auto                Override scout.mode inside \`watch\`
+  --scout-cooldown <minutes>               Override scout.cooldown_minutes
+  --max-cost <usd>                         Override budgets.max_cost_usd_per_run
+  --max-daily-cost <usd>                   Override budgets.max_cost_usd_per_day
+  --concurrency <1-16>                     Override concurrency
+  --issue <id[,id2,...]>                   Target specific issue ID(s) in \`plan\` / \`run\` / \`tick\` / \`watch\`
+  --model <model>                          Override model for all non-shell workers
+  --worker-model <id=model[,id2=model2]>   Override model for specific worker ID(s)
+  --keep-sandbox                           Keep worktree sandbox after completion/failure (sandbox.cleanup=false)
 `);
 }
 
@@ -670,7 +913,9 @@ async function main(): Promise<void> {
   }
 
   const configPathArg = cmd === "merge" ? positional[1] : positional[0];
-  const { config, filePath, baseDir } = await loadFactoryConfig(configPathArg);
+  const { config: rawConfig, filePath, baseDir } = await loadFactoryConfig(configPathArg);
+  const { config, activeOverrides } = applyCliConfigOverrides(rawConfig, flags);
+  const issueIds = parseIssueIdsFlag(flags.issue);
 
   const registry = createDefaultPluginRegistry();
   await loadExternalPlugins(config, registry, baseDir);
@@ -690,8 +935,12 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "plan") {
-    const plan = await engine.plan({ baseDir });
+    const plan = await engine.plan({ baseDir, issueIds });
     console.log(`\n${C.bold}Factory Plan:${C.reset} ${C.cyan}${plan.factoryName}${C.reset} ${C.dim}(${path.relative(process.cwd(), filePath) || filePath})${C.reset}`);
+    if (activeOverrides.length > 0 || issueIds) {
+      const parts = [...activeOverrides, ...(issueIds ? [`issue=${issueIds.join(",")}`] : [])];
+      console.log(`${C.bold}CLI Overrides:${C.reset} ${C.yellow}${parts.join(", ")}${C.reset}`);
+    }
     console.log(`${C.bold}Pipeline:${C.reset}     ${plan.graph.stages.join(" → ")}`);
     if (config.post_merge.length > 0) {
       console.log(`${C.bold}Post-Merge:${C.reset}   ${config.post_merge.map((s) => s.stage).join(" → ")}`);
@@ -816,19 +1065,19 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "scout") {
-    const modeFlag = typeof flags.mode === "string" ? flags.mode : undefined;
-    if (modeFlag && modeFlag !== "propose" && modeFlag !== "auto") {
-      throw new Error(`Invalid --mode "${modeFlag}". Expected "propose" or "auto".`);
-    }
+    const modeOverride = parseScoutModeFlag(flags.mode, "--mode");
     const dryRun = Boolean(flags["dry-run"]);
     const force = Boolean(flags.force);
+    if (activeOverrides.length > 0) {
+      console.log(`${C.dim}CLI overrides: ${activeOverrides.join(", ")}${C.reset}`);
+    }
     const { store: stateStore } = createStateStore(config, baseDir);
     const sourceContents = await readScoutSources(baseDir, config.scout?.sources ?? []);
     const report = await engine.runScout({
       baseDir,
       dryRun,
       force,
-      mode: modeFlag as "propose" | "auto" | undefined,
+      mode: modeOverride,
       sourceContents,
       stateStore,
       onEvent: (ev) => {
@@ -1009,6 +1258,7 @@ async function main(): Promise<void> {
       const report = await engine.run({
         baseDir,
         maxIssues,
+        issueIds,
         stateStore,
         ownerId: `cli-${process.pid}`,
         humanApproval: autoApprove ? async () => true : undefined,
@@ -1035,6 +1285,7 @@ async function main(): Promise<void> {
       const intervalSec = Math.max(1, Number(flags.interval ?? 30));
       const probeIntervalSec =
         flags["probe-interval"] !== undefined ? Math.max(0, Number(flags["probe-interval"])) : 0;
+      const scoutModeOverride = parseScoutModeFlag(flags["scout-mode"], "--scout-mode");
       let lastProbeAt = 0;
       let stopping = false;
       const stopHandler = () => {
@@ -1048,11 +1299,19 @@ async function main(): Promise<void> {
         probeIntervalSec > 0 && Object.keys(config.probes ?? {}).length > 0
           ? `, probes every ${probeIntervalSec}s`
           : "";
-      const scoutOnIdle = Boolean(flags["scout-on-idle"]) || Boolean(config.scout?.on_idle);
-      const scoutMeta = scoutOnIdle && config.scout ? `, scout-on-idle (${config.scout.mode})` : "";
+      const scoutOnIdle = Boolean(config.scout?.on_idle);
+      const effectiveScoutMode = scoutModeOverride ?? config.scout?.mode ?? "propose";
+      const scoutMeta =
+        scoutOnIdle && config.scout
+          ? `, scout-on-idle (${effectiveScoutMode}${scoutModeOverride ? " via CLI" : ""})`
+          : "";
       console.log(
         `\n${C.bold}Watching Factory:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(poll every ${intervalSec}s${probeMeta}${scoutMeta}, Ctrl+C to stop)${C.reset}`
       );
+      if (activeOverrides.length > 0 || issueIds) {
+        const parts = [...activeOverrides, ...(issueIds ? [`issue=${issueIds.join(",")}`] : [])];
+        console.log(`${C.dim}CLI overrides: ${parts.join(", ")}${C.reset}`);
+      }
       while (!stopping) {
         if (
           probeIntervalSec > 0 &&
@@ -1085,6 +1344,7 @@ async function main(): Promise<void> {
             const sourceContents = await readScoutSources(baseDir, config.scout.sources ?? []);
             const scoutRep = await engine.runScout({
               baseDir,
+              mode: scoutModeOverride,
               sourceContents,
               stateStore,
               onEvent: (ev) => {
@@ -1105,6 +1365,10 @@ async function main(): Promise<void> {
     }
 
     console.log(`\n${C.bold}Running Factory:${C.reset} ${C.cyan}${config.name}${C.reset}`);
+    if (activeOverrides.length > 0 || issueIds) {
+      const parts = [...activeOverrides, ...(issueIds ? [`issue=${issueIds.join(",")}`] : [])];
+      console.log(`${C.dim}CLI overrides: ${parts.join(", ")}${C.reset}`);
+    }
     await runCycle();
     return;
   }

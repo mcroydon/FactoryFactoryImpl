@@ -34,6 +34,7 @@ npx ffimpl merge <pr|issue>         # ready & merge PR, then run post_merge chec
 npx ffimpl probe                    # run outer-loop probes on main & auto-file regressions
 npx ffimpl scout --dry-run          # read-only discovery: propose next issues from ROADMAP/code/traces
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
+npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
 npx ffimpl ui                       # local Live Inspector UI (SSE tail of CloudEvents, topology & state)
 ```
 
@@ -124,7 +125,7 @@ merge_policy:
 Additional built-in hardening:
 - **Ephemeral git auth:** `GitHubRepoPlugin` passes HTTPS tokens transiently via `git -c http.<origin>.extraheader=...` on `clone`/`fetch`/`push` only — tokens are never written to `.git/config`.
 - **Host credential scrubbing & hardened Docker:** Non-Docker shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker` (`node:26-alpine`) runs shell gates, hidden `holdout-suite` checks, and `local-health` probes with `--network none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g` (plus optional containerized CLI workers via `sandbox.agent_image` and an ephemeral host-side LLM egress proxy).
-- **Safe outputs backstop:** Keep `target.draft: true`, `auto_merge: false`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`.
+- **Safe outputs backstop & supervised overrides:** Keep `target.draft: true`, `auto_merge: false`, `scout.mode: propose`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`. When supervising locally, tune runtime behavior without editing `factory.yml` via `--auto-merge` / `--no-auto-merge`, `--draft` / `--no-draft`, `--reconcile-merges` / `--no-reconcile-merges`, `--scout-mode`, `--no-scout-on-idle`, `--scout-cooldown`, `--max-cost`, `--max-daily-cost`, `--concurrency`, `--issue`, `--model` / `--worker-model`, and `--keep-sandbox` (CLI overrides never relax `trust.*`).
 
 ## Hosting the Interactive Story
 

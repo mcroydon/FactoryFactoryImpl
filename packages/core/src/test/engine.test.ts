@@ -818,4 +818,41 @@ pipeline:
     assert.equal(capped.skipped, true);
     assert.match(capped.skipReason ?? "", /Open proposal cap/);
   });
+
+  it("filters plan() and run() to explicitly targeted issueIds (exact and numeric suffix match)", async () => {
+    const cfg = defineFactory({
+      name: "target-issue-test",
+      backlog: { plugin: "memory" },
+      repo: { plugin: "memory" },
+      workers: { coder: { plugin: "coding-agent" } },
+      gates: { ci: { plugin: "shell", command: "npm test" } },
+      target: { plugin: "memory" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "ci" },
+        { stage: "deploy", target: "default" },
+      ],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      files: {},
+      issues: [
+        { id: "GH-10", title: "First task", description: "One", status: "todo" },
+        { id: "GH-42", title: "Target task", description: "Two", status: "todo" },
+      ],
+    });
+    const engine = new FactoryEngine(cfg, createVirtualPluginRegistry(world));
+
+    const plan = await engine.plan({ issueIds: ["42"] });
+    assert.deepEqual(
+      plan.plannedActions.map((a) => a.issueId),
+      ["GH-42"]
+    );
+
+    const report = await engine.run({ issueIds: ["#42"] });
+    assert.equal(report.outcomes.length, 1);
+    assert.equal(report.outcomes[0].issueId, "GH-42");
+    assert.equal(world.issues.find((i) => i.id === "GH-10")?.status, "todo");
+  });
 });

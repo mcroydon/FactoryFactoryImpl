@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseFactoryYaml } from "@ffimpl/core";
 import { scaffoldFactory } from "../init.js";
-import { loadFactoryConfig } from "../cli.js";
+import { applyCliConfigOverrides, loadFactoryConfig, parseIssueIdsFlag, parseScoutModeFlag } from "../cli.js";
 import { createFactoryUiApp } from "../ui-server.js";
 import { createDefaultPluginRegistry, createStateStore } from "@ffimpl/plugins";
 
@@ -107,6 +107,25 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       const planRes = await runCli(["plan", tmpDir]);
       assert.match(planRes.stdout, /Planned Actions \(1 claimable issue/);
 
+      // 2b) plan respects runtime CLI overrides and --issue filtering
+      const overridePlanRes = await runCli([
+        "plan",
+        tmpDir,
+        "--concurrency",
+        "3",
+        "--max-cost",
+        "2.5",
+        "--auto-merge",
+        "--no-draft",
+        "--keep-sandbox",
+        "--issue",
+        "999",
+      ]);
+      const plainOverridePlan = overridePlanRes.stdout.replace(/\x1B\[[0-9;]*m/g, "");
+      assert.match(plainOverridePlan, /CLI Overrides:/);
+      assert.match(plainOverridePlan, /Concurrency:\s+3/);
+      assert.match(plainOverridePlan, /Planned Actions \(0 claimable issue/);
+
       // 3) post-merge and probe commands run cleanly on local repo (0 stages/probes -> healthy)
       const pmRes = await runCli(["post-merge", tmpDir]);
       assert.match(pmRes.stdout, /Post-Merge Healthy/);
@@ -126,7 +145,22 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       );
       const scoutRes = await runCli(["scout", tmpDir, "--dry-run"]);
       assert.match(scoutRes.stdout, /Scout Summary:/);
-      assert.match(scoutRes.stdout, /proposed=1 created=0/);
+      assert.match(scoutRes.stdout, /mode=propose proposed=1 created=0/);
+
+      const scoutAutoRes = await runCli(["scout", tmpDir, "--dry-run", "--mode", "auto"]);
+      assert.match(scoutAutoRes.stdout, /Scout Summary:/);
+      assert.match(scoutAutoRes.stdout, /mode=auto proposed=1 created=0/);
+
+      // 3b-ii) watch validates --scout-mode override before starting loop
+      assert.equal(parseScoutModeFlag(undefined, "--scout-mode"), undefined);
+      assert.equal(parseScoutModeFlag("propose", "--scout-mode"), "propose");
+      assert.equal(parseScoutModeFlag("auto", "--scout-mode"), "auto");
+      assert.throws(() => parseScoutModeFlag(true, "--scout-mode"), /Invalid --scout-mode/);
+      assert.throws(() => parseScoutModeFlag("yolo", "--scout-mode"), /Invalid --scout-mode/);
+      await assert.rejects(
+        () => runCli(["watch", tmpDir, "--scout-mode", "invalid"]),
+        /Invalid --scout-mode/
+      );
 
       // 3c) Live Inspector UI handler serves HTML, /api/snapshot (sqlite), and /api/backlog
       await fs.writeFile(
@@ -192,5 +226,93 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("applies runtime CLI config overrides cleanly across autonomy, budgets, and workers without weakening trust", () => {
+    const { config: base } = parseFactoryYaml(`
+apiVersion: ffimpl/v1alpha1
+name: override-test
+concurrency: 1
+trust:
+  authorized_actors: [alice]
+  issue_policy: authorized-only
+budgets:
+  max_cost_usd_per_run: 5
+  max_cost_usd_per_day: 10
+backlog:
+  plugin: local-jsonl
+repo:
+  plugin: local-git
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+workers:
+  lint:
+    plugin: shell
+    command: npm run lint
+  coder:
+    plugin: claude-code
+    model: claude-sonnet-4-5
+  reviewer:
+    plugin: claude-code
+    model: claude-haiku-4-5
+target:
+  plugin: github-pr
+  draft: true
+  auto_merge: false
+scout:
+  worker: coder
+  mode: propose
+  on_idle: true
+  cooldown_minutes: 60
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: open-pr
+    target: default
+`);
+
+    const { config: next, activeOverrides } = applyCliConfigOverrides(base, {
+      "auto-merge": true,
+      "no-draft": true,
+      "reconcile-merges": true,
+      "no-scout-on-idle": true,
+      "scout-mode": "auto",
+      "scout-cooldown": "15",
+      "max-cost": "1.5",
+      "max-daily-cost": "25",
+      concurrency: "4",
+      model: "claude-opus-4-6",
+      "worker-model": "reviewer=claude-sonnet-4-5",
+      "keep-sandbox": true,
+    });
+
+    assert.equal(next.target?.auto_merge, true);
+    assert.equal(next.target?.draft, false);
+    assert.equal(next.merge_policy?.reconcile_on_run, true);
+    assert.equal(next.scout?.on_idle, false);
+    assert.equal(next.scout?.mode, "auto");
+    assert.equal(next.scout?.cooldown_minutes, 15);
+    assert.equal(next.budgets?.max_cost_usd_per_run, 1.5);
+    assert.equal(next.budgets?.max_cost_usd_per_day, 25);
+    assert.equal(next.concurrency, 4);
+    assert.equal(next.workers.lint.model, undefined); // shell workers untouched
+    assert.equal(next.workers.coder.model, "claude-opus-4-6");
+    assert.equal(next.workers.reviewer.model, "claude-sonnet-4-5"); // --worker-model overrides --model
+    assert.equal(next.sandbox?.cleanup, false);
+    assert.deepEqual(next.trust, base.trust); // trust boundary preserved
+    assert.equal(base.target?.auto_merge, false); // original config not mutated
+    assert.ok(activeOverrides.length >= 10);
+
+    // Validation & mutual-exclusion guards
+    assert.throws(() => applyCliConfigOverrides(base, { "auto-merge": true, "no-auto-merge": true }), /Cannot specify both/);
+    assert.throws(() => applyCliConfigOverrides(base, { draft: true, "no-draft": true }), /Cannot specify both/);
+    assert.throws(() => applyCliConfigOverrides(base, { "scout-on-idle": true, "no-scout-on-idle": true }), /Cannot specify both/);
+    assert.throws(() => applyCliConfigOverrides(base, { concurrency: "99" }), /Invalid --concurrency/);
+    assert.throws(() => applyCliConfigOverrides(base, { "max-cost": "-1" }), /Invalid --max-cost/);
+    assert.throws(() => applyCliConfigOverrides(base, { "scout-cooldown": "-5" }), /Invalid --scout-cooldown/);
+    assert.throws(() => applyCliConfigOverrides(base, { "worker-model": "ghost=sonnet" }), /Unknown worker/);
+    assert.deepEqual(parseIssueIdsFlag("GH-1, 42"), ["GH-1", "42"]);
+    assert.throws(() => parseIssueIdsFlag(true), /Invalid --issue/);
   });
 });

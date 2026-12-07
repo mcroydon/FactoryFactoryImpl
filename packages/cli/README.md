@@ -18,7 +18,7 @@ npx ffimpl doctor                        # Works before or after factory.yml exi
 npx ffimpl plan
 npx ffimpl run
 npx ffimpl tick
-npx ffimpl watch --interval 30 --probe-interval 300 --scout-on-idle   # Daemon + probes + idle scout
+npx ffimpl watch --interval 30 --probe-interval 300 --scout-on-idle   # Daemon + probes + idle scout (add --scout-mode auto when supervising locally)
 npx ffimpl probe                         # Run outer-loop probes on main & auto-file deduplicated issues
 npx ffimpl scout --dry-run               # Read-only discovery: propose next issues from ROADMAP/code/traces
 npx ffimpl merge <pr|issue>              # Ready & merge a staged PR via target plugin, then run post_merge
@@ -28,6 +28,22 @@ npx ffimpl graph --format mermaid
 npx ffimpl status
 npx ffimpl ui                            # Local Live Inspector (SSE tail of events, topology & state)
 npx ffimpl schema --out factory.schema.json
+```
+
+## Runtime Config Overrides
+
+Commit conservative defaults in `factory.yml` (`draft: true`, `auto_merge: false`, `scout.mode: propose`, `concurrency: 1`), and tune a single supervised local run from the CLI (runtime flags never weaken `trust.*`):
+
+- **Autonomy & merge levers:** `--auto-merge` / `--no-auto-merge`, `--draft` / `--no-draft`, `--reconcile-merges` / `--no-reconcile-merges`, `--scout-on-idle` / `--no-scout-on-idle`, `--scout-mode propose|auto`, `--scout-cooldown <minutes>`
+- **Throughput & budgets:** `--max-cost <usd>`, `--max-daily-cost <usd>`, `--concurrency <1-16>`
+- **Targeting, models & debugging:** `--issue <id[,id2]>`, `--model <model>`, `--worker-model <id=model[,id2=model2]>`, `--keep-sandbox`
+
+```bash
+# Example: supervised Level 5 sprint without editing factory.yml
+npx ffimpl watch --no-draft --auto-merge --scout-mode auto --scout-cooldown 15 --max-cost 2.00
+
+# Example: target one issue with a specific model and keep the worktree for inspection
+npx ffimpl tick --issue 42 --worker-model coder=claude-sonnet-4-5 --keep-sandbox
 ```
 
 ## Public GitHub Repo Example (`factory.yml`)

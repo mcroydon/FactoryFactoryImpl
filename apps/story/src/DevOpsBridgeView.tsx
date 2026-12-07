@@ -227,6 +227,8 @@ npx ffimpl post-merge               # or run post_merge gates/probes standalone 
 npx ffimpl probe                    # run configured probes on main right now
 npx ffimpl scout --dry-run          # read-only scout: propose next issues from ROADMAP/code/traces
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
+npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
+npx ffimpl tick  --issue 42 --model claude-sonnet-4-5 --keep-sandbox  # target one issue & keep worktree for debugging
 npx ffimpl ui                       # open local Live Inspector at http://127.0.0.1:4310
 
 # Or explore the bundled chapter examples in this repo:
@@ -281,8 +283,12 @@ scout:
           <p className="doc-sub">
             Pair <code>trust:</code> with ephemeral git auth (<code>ffimpl</code> never persists tokens
             in <code>.git/config</code>), hardened Docker sandboxes (<code>--network none --cap-drop=ALL</code>),
-            Draft PR targets (<code>draft: true</code>, <code>auto_merge: false</code>), and GitHub branch
-            protection on <code>main</code> so an untrusted prompt can never merge code or exfiltrate secrets.
+            Draft PR targets (<code>draft: true</code>, <code>auto_merge: false</code>, <code>scout.mode: propose</code>),
+            and GitHub branch protection on <code>main</code> so an untrusted prompt can never merge code or
+            exfiltrate secrets. When supervising locally, you can dial autonomy, budgets, targeting, or models via
+            runtime CLI flags (<code>--auto-merge</code>, <code>--scout-mode auto</code>, <code>--max-cost</code>,{" "}
+            <code>--concurrency</code>, <code>--issue</code>, <code>--model</code>, <code>--keep-sandbox</code>)
+            without committing riskier defaults—and CLI overrides never relax <code>trust:</code>.
           </p>
         </section>
 
