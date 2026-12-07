@@ -227,6 +227,7 @@ npx ffimpl post-merge               # or run post_merge gates/probes standalone 
 npx ffimpl probe                    # run configured probes on main right now
 npx ffimpl scout --dry-run          # read-only scout: propose next issues from ROADMAP/code/traces
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
+npx ffimpl ui                       # open local Live Inspector at http://127.0.0.1:4310
 
 # Or explore the bundled chapter examples in this repo:
 npm run ffimpl -- plan  examples/03-verification-loop

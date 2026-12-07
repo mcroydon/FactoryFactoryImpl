@@ -488,7 +488,7 @@ export class GitHubRepoPlugin implements RepoPlugin {
         await runGit(workspace.path, ["commit", "-m", `${issue.id}: ${issue.title}`]);
       }
 
-      const sha = await runGit(workspace.path, ["rev-parse", "--short", "HEAD"]);
+      let sha = await runGit(workspace.path, ["rev-parse", "--short", "HEAD"]);
       const defaultBranch = repoConfig.default_branch ?? "main";
       const aheadCountStr = await runGit(workspace.path, [
         "rev-list",
@@ -504,10 +504,48 @@ export class GitHubRepoPlugin implements RepoPlugin {
       }
 
       const shouldPush = repoConfig.push_branch !== false;
+      const autoRebase = repoConfig.auto_rebase !== false;
 
       if (shouldPush) {
         const remoteUrl = this.resolveCleanRemoteUrl(repoConfig);
         const authArgs = await this.buildGitAuthArgs(remoteUrl);
+
+        // Speculative auto-rebase: if origin/<defaultBranch> advanced while this worker ran,
+        // rebase cleanly onto origin/<defaultBranch> before pushing to avoid stale-branch 409s.
+        if (autoRebase) {
+          await runGit(workspace.path, [...authArgs, "fetch", "origin", defaultBranch]).catch(() => undefined);
+          const isUpToDate = await runGit(workspace.path, [
+            "merge-base",
+            "--is-ancestor",
+            `origin/${defaultBranch}`,
+            "HEAD",
+          ])
+            .then(() => true)
+            .catch(() => false);
+
+          if (!isUpToDate) {
+            try {
+              await runGit(workspace.path, ["rebase", `origin/${defaultBranch}`]);
+              sha = await runGit(workspace.path, ["rev-parse", "--short", "HEAD"]);
+            } catch (rebaseErr) {
+              const conflictFiles = await runGit(workspace.path, [
+                "diff",
+                "--name-only",
+                "--diff-filter=U",
+              ]).catch(() => "");
+              await runGit(workspace.path, ["rebase", "--abort"]).catch(() => undefined);
+              const detail = conflictFiles
+                ? `conflicting file(s): ${conflictFiles.split("\n").filter(Boolean).join(", ")}`
+                : rebaseErr instanceof Error
+                  ? rebaseErr.message
+                  : String(rebaseErr);
+              throw new Error(
+                `Auto-rebase of ${workspace.branch} onto origin/${defaultBranch} failed (${detail})`
+              );
+            }
+          }
+        }
+
         await runGit(workspace.path, [...authArgs, "push", "-u", "origin", workspace.branch]);
       }
 
@@ -948,15 +986,36 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       }
     }
 
-    const mergeRes = await githubFetch<{ sha?: string; merged?: boolean; message?: string }>(
-      apiBase,
-      token,
-      `/repos/${repo}/pulls/${pr.number}/merge`,
-      {
-        method: "PUT",
-        body: JSON.stringify({ merge_method: mergeMethod }),
+    const attemptMerge = () =>
+      githubFetch<{ sha?: string; merged?: boolean; message?: string }>(
+        apiBase,
+        token,
+        `/repos/${repo}/pulls/${pr.number}/merge`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ merge_method: mergeMethod }),
+        }
+      );
+
+    let mergeRes: { sha?: string; merged?: boolean; message?: string };
+    try {
+      mergeRes = await attemptMerge();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isOutOfDate = /(?:HTTP\s+|\()(?:405|409)(?:\)|\b)/.test(msg);
+      if (isOutOfDate && input.config.auto_rebase !== false) {
+        await githubFetch(apiBase, token, `/repos/${repo}/pulls/${pr.number}/update-branch`, {
+          method: "PUT",
+          body: JSON.stringify({}),
+        });
+        if (apiBase === "https://api.github.com") {
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        mergeRes = await attemptMerge();
+      } else {
+        throw err;
       }
-    );
+    }
 
     if (mergeRes.merged === false) {
       throw new Error(`GitHub refused to merge PR #${pr.number}: ${mergeRes.message ?? "unknown reason"}`);

@@ -21,8 +21,8 @@ import {
 } from "@ffimpl/core";
 import {
   createDefaultPluginRegistry,
+  createStateStore,
   describeRpcPlugin,
-  FileStateStore,
   isLiveModel,
   loadExternalPlugins,
   resolveGitHubToken,
@@ -30,6 +30,7 @@ import {
   shouldContainerizeCliWorker,
 } from "@ffimpl/plugins";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
+import { startFactoryUiServer } from "./ui-server.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -246,6 +247,7 @@ ${C.bold}Usage:${C.reset}
   ffimpl approve    <issueId> [path] [--gate id] [--by me]   Record async human approval to resume an in_review issue
   ffimpl graph      [path] [--format mermaid|dot|json]       Export implicit topology graph
   ffimpl status     [path]                                   Inspect backlog, active leases, approvals, and USD cost
+  ffimpl ui         [path] [--port 4310] [--host 127.0.0.1]  Start local Live Inspector web UI (SSE tail of events & state)
   ffimpl schema     [--out file]                             Print or write JSON Schema (Draft 2020-12) for factory.yml
 `);
 }
@@ -628,7 +630,7 @@ async function main(): Promise<void> {
       throw new Error("Usage: ffimpl approve <issueId> [path] [--gate <gateId>] [--by <name>]");
     }
     const { config: appCfg, baseDir: appDir } = await loadFactoryConfig(positional[1]);
-    const stateStore = new FileStateStore(path.join(appDir, ".factory/state.json"));
+    const { store: stateStore } = createStateStore(appCfg, appDir);
     const gateId = typeof flags.gate === "string" ? flags.gate : "*";
     const approvedBy = typeof flags.by === "string" ? flags.by : process.env.USER ?? "operator";
     await stateStore.recordApproval(appCfg.name, {
@@ -733,7 +735,7 @@ async function main(): Promise<void> {
       throw new Error(`Invalid --method "${methodFlag}". Expected "squash", "merge", or "rebase".`);
     }
     const dryRun = Boolean(flags["dry-run"]);
-    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const { store: stateStore } = createStateStore(config, baseDir);
     const report = await engine.merge({
       baseDir,
       ref,
@@ -778,7 +780,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "post-merge") {
-    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const { store: stateStore } = createStateStore(config, baseDir);
     const report = await engine.runPostMerge({
       baseDir,
       commitSha: typeof flags.sha === "string" ? flags.sha : undefined,
@@ -820,7 +822,7 @@ async function main(): Promise<void> {
     }
     const dryRun = Boolean(flags["dry-run"]);
     const force = Boolean(flags.force);
-    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const { store: stateStore } = createStateStore(config, baseDir);
     const sourceContents = await readScoutSources(baseDir, config.scout?.sources ?? []);
     const report = await engine.runScout({
       baseDir,
@@ -908,6 +910,33 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "ui") {
+    const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
+    const port = flags.port !== undefined ? Number(flags.port) : 4310;
+    const { store: stateStore, backend: stateBackend, location: stateLocation } = createStateStore(config, baseDir);
+    const ui = await startFactoryUiServer({
+      config,
+      baseDir,
+      registry,
+      stateStore,
+      stateBackend,
+      stateLocation,
+      host,
+      port,
+    });
+    console.log(
+      `\n${C.bold}ffimpl Live Inspector:${C.reset} ${C.cyan}${ui.url}${C.reset} ${C.dim}(factory=${config.name}, state=${stateBackend}, Ctrl+C to stop)${C.reset}\n`
+    );
+    await new Promise<void>((resolve) => {
+      const stop = () => {
+        void ui.close().then(resolve);
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return;
+  }
+
   if (cmd === "status") {
     const backlogPlugin = registry.getBacklog(config.backlog.plugin);
     const issues = await backlogPlugin.list(config.backlog, {
@@ -915,10 +944,10 @@ async function main(): Promise<void> {
       factoryName: config.name,
       trust: config.trust,
     });
-    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const { store: stateStore, backend: stateBackend } = createStateStore(config, baseDir);
     const st = await stateStore.load(config.name);
 
-    console.log(`\n${C.bold}Factory Status:${C.reset} ${C.cyan}${config.name}${C.reset}`);
+    console.log(`\n${C.bold}Factory Status:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(state=${stateBackend})${C.reset}`);
     for (const issue of issues) {
       const waitingOn = issue.status === "todo" ? resolveUnmetDependencies(issue, issues) : [];
       const color =
@@ -948,7 +977,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "run" || cmd === "tick" || cmd === "watch") {
-    const stateStore = new FileStateStore(path.join(baseDir, ".factory/state.json"));
+    const { store: stateStore } = createStateStore(config, baseDir);
     const autoApprove = Boolean(flags.approve);
     const maxIssues = cmd === "tick" ? 1 : flags["max-issues"] ? Number(flags["max-issues"]) : undefined;
 

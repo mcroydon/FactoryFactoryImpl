@@ -18,3 +18,11 @@ jobs:
       - run: npm run build
       - run: npm test
       - run: npm run story:build
+      - name: Audit repo docs & story social cards with linkrot-patrol
+        run: |
+          if npm view linkrot-patrol version >/dev/null 2>&1; then
+            npx --yes linkrot-patrol . --offline --format github --only-failures
+            npx --yes linkrot-patrol apps/story/dist --offline --social --base-url https://mcroydon.github.io/FactoryFactoryImpl/ --format github --only-failures
+          else
+            echo "::notice::Publish linkrot-patrol to npm (or make mcroydon/linkrot-patrol public) to activate automated CI link & social-card auditing."
+          fi

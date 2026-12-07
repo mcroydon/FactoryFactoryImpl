@@ -14,10 +14,13 @@
    - To run `claude-code`, `codex`, or `gemini-cli` inside Docker too, build `docker/agent.Dockerfile` (`docker build -f docker/agent.Dockerfile -t ffimpl-agent:node26 .`), set `sandbox.agent_image: ffimpl-agent:node26`, and export your provider API key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY`) on the host so `ffimpl` can route calls through its ephemeral host-side LLM egress proxy. (Subscription-only `claude login` OAuth sessions still require host execution or an API key.)
 3. **Host-side `git worktree` `.git` pointer inside Docker.**
    - A `git worktree`'s `.git` file points back to the parent repo's `.git/worktrees/<id>` path on the host, so `git` commands executed *inside* a container that only mounts the worktree directory cannot traverse git history unless handled via shallow clone or separate container volume.
-4. **JSON file state store (`.factory/state.json`) is single-host only.**
-   - `FileStateStore` uses atomic rename + in-process locking, which is great for a single laptop or single CI runner, but does not support multi-host distributed workers or crash-safe SQL transactions.
-5. **No automatic PR conflict rebasing yet.**
-   - `budgets.max_cost_usd_per_run`, `budgets.max_cost_usd_per_day`, and `budgets.max_consecutive_failures` protect single runs and `ffimpl watch` daemons, but concurrent PRs touching overlapping files still require manual rebase rather than speculative merge-queue rebasing.
+4. **JSON file state store (`.factory/state.json`) is the default; SQLite is single-host.**
+   - `FileStateStore` uses atomic rename + in-process locking, and `state: { backend: sqlite }` (`SqliteStateStore` via Node's built-in `node:sqlite` in WAL mode) adds ACID multi-process leases and indexed run history on a single host. Distributed multi-host runners will still need a shared Postgres/network state adapter.
+5. **Merge conflicts on overlapping lines still escalate to retry/operator.**
+   - `GitHubRepoPlugin` and `GitHubPullRequestTargetPlugin` automatically rebase stale branches (`auto_rebase: true`) and retry HTTP 409 via GitHub `update-branch`, but true same-line merge conflicts abort cleanly and surface the conflicting files.
+6. **`ffimpl ui` is unauthenticated localhost-only, and `scout (mode: auto)` requires human-curated north-star docs.**
+   - `ffimpl ui` binds to `127.0.0.1` by default and has no authentication layer; do not expose it on a public network interface.
+   - `scout` in `mode: auto` slices work directly from `ROADMAP.md` / traces bounded by `max_open_proposals`, `cooldown_minutes`, and `budgets.max_cost_usd_per_day`, so keeping `ROADMAP.md` concrete and protected in `trust.deny_paths` is essential to prevent scope drift.
 
 ---
 
@@ -42,15 +45,16 @@ Progress made:
 - [x] **CLI landing & Level 4/5 merge loops (`ffimpl merge`, `merge_policy`):** Provider-neutral `TargetPlugin.checkMergeReady()` + `merge()` (implemented for `github-pr` with GraphQL draft-to-ready, trust-authorized approval/check enforcement, squash/merge/rebase, branch cleanup, automatic `post_merge` chaining, and multi-wave dependency unblocking).
 - [x] **Closed-loop outer sensing & safety circuit breakers:** Standalone `ffimpl probe`, periodic `ffimpl watch --probe-interval <sec>`, rolling 24h spend cap (`budgets.max_cost_usd_per_day`), and consecutive-failure auto-pause (`budgets.max_consecutive_failures`).
 - [x] **Proactive Backlog Scout (`scout:` & `ffimpl scout`):** Read-only discovery loop (`mode: propose | auto`, `watch --scout-on-idle`) grounded in `ROADMAP.md`, repo files, and telemetry traces with open-proposal caps, cooldowns, and anti-churn deduplication.
+- [x] **Built-in `SqliteStateStore` (`state: { backend: sqlite }`):** Zero-dependency `node:sqlite` WAL-mode ACID leases, approvals, 24h spend history, and scout memory.
+- [x] **Speculative auto-rebase & roadmap-aware judge:** Automatic rebase onto fresh `origin/<default_branch>` before push + GitHub `update-branch` 409 recovery, plus `ROADMAP.md` context inside `llm-judge`.
+- [x] **Local Live Inspector (`ffimpl ui`):** Zero-dependency local HTTP/SSE dashboard (`127.0.0.1:4310`) showing topology, live `.factory/events.jsonl` stream, backlog queue, 24h spend, and run history.
 
 Remaining runtime & economics work:
-- [ ] **`SqliteStateStore` (and optional Postgres adapter):** ACID leases with heartbeats/TTL expiry, multi-host `ffimpl watch` safety, and queryable run history.
+- [ ] **Multi-host Postgres / remote state store:** Distributed leases & history across multiple CI runners/hosts.
 - [ ] **Additional blast-radius caps:** `budgets.max_wall_time_ms` and `max_files_changed` enforced inside `FactoryEngine`.
-- [ ] **Speculative merge queue & auto-rebase:** Automatically rebase/re-verify `factory/*` branches when `main` advances mid-run.
 - [ ] **Deterministic replay & benchmark harness (`ffimpl replay` / `ffimpl bench`):** Record LLM/tool/gate boundaries so failed runs can be replayed deterministically against new prompts, models, or harnesses to measure pass rate, latency, and USD/issue.
 
 ### 3. Ecosystem, Tooling & Spec
 - **Multi-target transpiler (`ffimpl export`):** Compile a single `factory.yml` into native GitHub Actions workflows, Docker Compose stacks for Digital Twins, or Temporal workflow skeletons.
 - **Plugin conformance suite:** Automated test kit so third-party ESM or Python/Go/Rust JSON-RPC plugins can verify full compliance with all 7 primitives.
-- **Local observability UI (`ffimpl ui`):** Reuse the story site's topology and CloudEvents inspector to tail `.factory/state.json` and OTLP spans live during `ffimpl watch`.
 - **Self-hosting CI dogfooding:** Run `ffimpl tick` on `FactoryFactoryImpl` itself via scheduled GitHub Actions once containerized workers + branch-protected Draft PRs are in place.

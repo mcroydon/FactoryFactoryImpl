@@ -1,0 +1,17 @@
+{
+  "ignore": [
+    "node_modules",
+    ".git",
+    "dist",
+    ".factory",
+    "apps/story/index.html",
+    "linkrot-report.md"
+  ],
+  "ignorePatterns": [
+    "example\\.test",
+    "localhost",
+    "127\\.0\\.0\\.1"
+  ],
+  "baseUrl": "https://mcroydon.github.io/FactoryFactoryImpl/",
+  "onlyFailures": true
+}

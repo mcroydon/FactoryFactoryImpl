@@ -1,3 +1,5 @@
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import { GateInput, GatePlugin, GateResult } from "@ffimpl/core";
 import { callLlmJson, isLiveModel } from "./llm-client.js";
 
@@ -24,6 +26,13 @@ export class LlmJudgeGatePlugin implements GatePlugin {
     const baseUrl = typeof input.config.base_url === "string" ? input.config.base_url : undefined;
 
     if (isLiveModel(model, baseUrl)) {
+      const roadmapRel =
+        typeof input.config.roadmap_path === "string" ? input.config.roadmap_path : "ROADMAP.md";
+      const roadmapText = await fs
+        .readFile(path.resolve(input.workspace.path, roadmapRel), "utf8")
+        .then((t) => t.slice(0, 4000))
+        .catch(() => "");
+
       const diffBlock = input.workspace.changes
         .map(
           (c) =>
@@ -41,7 +50,7 @@ export class LlmJudgeGatePlugin implements GatePlugin {
         maxTokens: 1024,
         system: [
           `You are an independent behavioral satisfaction judge inside a software factory.`,
-          `Score the candidate changes strictly between 0.0 and 1.0 against the rubric and criteria.`,
+          `Score the candidate changes strictly between 0.0 and 1.0 against the rubric, criteria, AGENTS.md, and ROADMAP.md constraints (if provided).`,
           `Respond ONLY with JSON: {"score": 0.92, "summary": "...", "criteriaResults": [{"criterion": "...", "met": true, "note": "..."}]}`,
         ].join("\n"),
         prompt: [
@@ -49,6 +58,7 @@ export class LlmJudgeGatePlugin implements GatePlugin {
           `## Rubric\n${rubric}`,
           `## Acceptance Criteria\n${criteria.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
           input.workspace.agentsMd ? `## AGENTS.md\n${input.workspace.agentsMd}` : "",
+          roadmapText ? `## ${roadmapRel}\n${roadmapText}` : "",
           `## Candidate Changes\n${diffBlock || "(no changes)"}`,
         ]
           .filter(Boolean)

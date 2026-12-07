@@ -1,6 +1,6 @@
 {
   "name": "factory-factory-impl",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "private": true,
   "description": "A first-principles, tool-agnostic software factory engine, runnable chapter examples, and interactive side-by-side story.",
@@ -15,6 +15,7 @@
     "ffimpl": "node packages/cli/dist/cli.js",
     "story:dev": "npm run dev --workspace=@ffimpl/story",
     "story:build": "npm run build --workspace=@ffimpl/story",
+    "audit:links": "npx --yes linkrot-patrol . --offline --only-failures && npx --yes linkrot-patrol apps/story/dist --offline --social --base-url https://mcroydon.github.io/FactoryFactoryImpl/ --only-failures",
     "schema:emit": "node packages/cli/dist/cli.js schema > schema/factory.schema.json",
     "publish:dry-run": "npm run build && npm publish --workspace=@ffimpl/core --access public --dry-run && npm publish --workspace=@ffimpl/plugins --access public --dry-run && npm publish --workspace=@ffimpl/cli --access public --dry-run",
     "publish:packages": "npm run build && npm test && npm publish --workspace=@ffimpl/core --access public && npm publish --workspace=@ffimpl/plugins --access public && npm publish --workspace=@ffimpl/cli --access public"

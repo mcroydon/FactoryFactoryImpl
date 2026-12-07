@@ -325,6 +325,13 @@ export const MergePolicySchema = z
   })
   .passthrough();
 
+export const StateConfigSchema = z
+  .object({
+    backend: z.enum(["file", "sqlite"]).default("file").describe("Durable state backend: JSON file (.factory/state.json) or built-in node:sqlite (.factory/state.db)"),
+    path: z.string().min(1).optional().describe("Optional custom path for state file / SQLite DB"),
+  })
+  .passthrough();
+
 export const ScoutConfigSchema = z
   .object({
     worker: z.string().min(1).describe("Worker ID from `workers:` invoked in read-only mode to propose next work"),
@@ -404,6 +411,9 @@ export const FactoryConfigSchema = z.object({
   scout: ScoutConfigSchema.optional().describe(
     "Proactive read-only discovery loop that proposes next bounded issues from ROADMAP.md, codebase, and traces"
   ),
+  state: StateConfigSchema.optional().describe(
+    "Durable state backend configuration (`file` default or `sqlite` via Node built-in node:sqlite)"
+  ),
 });
 
 export type BacklogConfig = z.infer<typeof BacklogConfigSchema>;
@@ -421,6 +431,7 @@ export type BudgetsConfig = z.infer<typeof BudgetsConfigSchema>;
 export type TrustConfig = z.infer<typeof TrustConfigSchema>;
 export type MergePolicyConfig = z.infer<typeof MergePolicySchema>;
 export type ScoutConfig = z.infer<typeof ScoutConfigSchema>;
+export type StateConfig = z.infer<typeof StateConfigSchema>;
 export type PluginKind = z.infer<typeof PluginKindSchema>;
 export type ExternalPluginConfig = z.infer<typeof ExternalPluginConfigSchema>;
 export type FactoryConfig = z.infer<typeof FactoryConfigSchema>;
@@ -782,6 +793,14 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           cooldown_minutes: { type: "number", minimum: 0, default: 60 },
           on_idle: { type: "boolean", default: false },
           instructions: { type: "string" },
+        },
+      },
+      state: {
+        type: "object",
+        description: "Durable state backend configuration (file or sqlite via node:sqlite)",
+        properties: {
+          backend: { type: "string", enum: ["file", "sqlite"], default: "file" },
+          path: { type: "string", minLength: 1 },
         },
       },
     },

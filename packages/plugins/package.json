@@ -1,6 +1,6 @@
 {
   "name": "@ffimpl/plugins",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Production provider plugins for FactoryFactoryImpl: local git/worktrees, Docker sandboxes, GitHub Issues/PRs, Linear, LLM + stdio MCP loops, CLI agent harnesses, Digital Twins, and JSON-RPC 2.0.",
   "license": "MIT",
   "type": "module",
@@ -48,7 +48,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@ffimpl/core": "^0.2.0",
+    "@ffimpl/core": "^0.2.1",
     "yaml": "^2.7.0"
   }
 }

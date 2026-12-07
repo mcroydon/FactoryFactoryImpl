@@ -827,6 +827,24 @@
           "type": "string"
         }
       }
+    },
+    "state": {
+      "type": "object",
+      "description": "Durable state backend configuration (file or sqlite via node:sqlite)",
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": [
+            "file",
+            "sqlite"
+          ],
+          "default": "file"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   }
 }

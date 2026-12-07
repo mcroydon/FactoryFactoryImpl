@@ -34,6 +34,7 @@ npx ffimpl merge <pr|issue>         # ready & merge PR, then run post_merge chec
 npx ffimpl probe                    # run outer-loop probes on main & auto-file regressions
 npx ffimpl scout --dry-run          # read-only discovery: propose next issues from ROADMAP/code/traces
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
+npx ffimpl ui                       # local Live Inspector UI (SSE tail of CloudEvents, topology & state)
 ```
 
 ### Build & Explore This Monorepo
@@ -91,7 +92,7 @@ npm run ffimpl -- plan examples/cdk-example
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers, shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
@@ -134,7 +135,7 @@ Additional built-in hardening:
 
 ## Roadmap & Known Shortcomings
 
-See [ROADMAP.md](./ROADMAP.md) for current sandboxing limitations (including why `git-worktree` is branch isolation rather than OS/container isolation) and the planned work on containerized workers, host-side LLM egress proxies, SQLite state, and deterministic replay.
+See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries, single-host `file`/`sqlite` state, and local-only `ffimpl ui`) alongside remaining planned work on strict egress firewalls, pluggable microVM sandboxes, multi-host state stores, and deterministic replay/benchmarking (`ffimpl bench`).
 
 ## License
 

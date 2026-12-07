@@ -26,6 +26,7 @@ npx ffimpl post-merge                    # Run post_merge gates/probes on main &
 npx ffimpl approve <issue-id>
 npx ffimpl graph --format mermaid
 npx ffimpl status
+npx ffimpl ui                            # Local Live Inspector (SSE tail of events, topology & state)
 npx ffimpl schema --out factory.schema.json
 ```
 

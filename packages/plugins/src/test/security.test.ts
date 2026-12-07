@@ -4,6 +4,8 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  computeRollingSpendUsd,
+  countRecentConsecutiveFailures,
   createVirtualPluginRegistry,
   defineFactory,
   FactoryEngine,
@@ -20,10 +22,11 @@ import {
   DEFAULT_CLAUDE_READONLY_TOOLS,
   shouldContainerizeCliWorker,
 } from "../cli-agent-worker.js";
-import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin } from "../github-plugin.js";
+import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin, GitHubRepoPlugin } from "../github-plugin.js";
 import { LinearBacklogPlugin } from "../linear-plugin.js";
 import { HoldoutSuiteGatePlugin, HumanGatePlugin } from "../local-gate.js";
 import { LocalGitRepoPlugin } from "../local-git.js";
+import { SqliteStateStore } from "../sqlite-state.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -682,5 +685,132 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
     assert.ok(codexRo.args.includes("--sandbox"));
     assert.ok(codexRo.args.includes("read-only"));
     assert.ok(!codexRo.args.includes("--full-auto"));
+  });
+
+  it("persists ACID leases, approvals, outcomes, 24h spend, and scout memory in SqliteStateStore (node:sqlite)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-sqlite-"));
+    const dbPath = path.join(tmpDir, "state.db");
+    const store1 = new SqliteStateStore(dbPath);
+    try {
+      const ok1 = await store1.acquireLease("demo", "GH-1", "worker-a", 60_000);
+      assert.equal(ok1, true);
+      const conflict = await store1.acquireLease("demo", "GH-1", "worker-b", 60_000);
+      assert.equal(conflict, false);
+      await store1.releaseLease("demo", "GH-1", "worker-a");
+      const ok2 = await store1.acquireLease("demo", "GH-1", "worker-b", 60_000);
+      assert.equal(ok2, true);
+
+      await store1.recordApproval("demo", {
+        issueId: "GH-2",
+        gateId: "human",
+        approvedBy: "alice",
+        approvedAt: new Date().toISOString(),
+      });
+      assert.equal(await store1.hasApproval("demo", "GH-2", "human"), true);
+      assert.equal(await store1.hasApproval("demo", "GH-2", "other"), false);
+
+      const nowIso = new Date().toISOString();
+      await store1.recordOutcome("demo", {
+        issueId: "GH-1",
+        title: "First",
+        finalStatus: "done",
+        attempts: 1,
+        tokensUsed: 1200,
+        costUsd: 0.25,
+        completedAt: nowIso,
+      });
+      await store1.recordOutcome("demo", {
+        issueId: "GH-2",
+        title: "Second",
+        finalStatus: "blocked",
+        attempts: 3,
+        tokensUsed: 800,
+        costUsd: 0.15,
+        completedAt: nowIso,
+      });
+      await store1.recordScoutRun("demo", ["Add SARIF Output", "add sarif output"], nowIso);
+      store1.close();
+
+      // Reopen fresh instance against same SQLite DB file
+      const store2 = new SqliteStateStore(dbPath);
+      try {
+        const loaded = await store2.load("demo");
+        assert.equal(loaded.totals.issuesProcessed, 2);
+        assert.equal(loaded.totals.issuesSucceeded, 1);
+        assert.equal(loaded.totals.tokensUsed, 2000);
+        assert.equal(computeRollingSpendUsd(loaded), 0.4);
+        assert.equal(countRecentConsecutiveFailures(loaded), 1);
+        assert.deepEqual(loaded.scoutedTitles, ["add sarif output"]);
+        assert.equal(loaded.lastScoutAt, nowIso);
+      } finally {
+        store2.close();
+      }
+    } finally {
+      store1.close();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries GitHub PR merge via update-branch when merge returns HTTP 409 (out-of-date branch)", async () => {
+    const originalFetch = globalThis.fetch;
+    const prevToken = process.env.GITHUB_TOKEN;
+    process.env.GITHUB_TOKEN = "ghp_test_rebase_token";
+    let mergeAttempts = 0;
+    let updatedBranch = false;
+
+    globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method === "GET" && url.endsWith("/pulls/12")) {
+        return jsonResponse({
+          number: 12,
+          title: "GH-10: Update CLI",
+          body: "Fixes #10",
+          state: "open",
+          draft: false,
+          merged: false,
+          html_url: "https://github.com/acme/repo/pull/12",
+          head: { ref: "factory/gh-10-xyz", sha: "aaa111", repo: { full_name: "acme/repo" } },
+          base: { ref: "main" },
+        });
+      }
+      if (method === "PUT" && url.endsWith("/pulls/12/merge")) {
+        mergeAttempts += 1;
+        if (mergeAttempts === 1) {
+          return new Response(JSON.stringify({ message: "Head branch was modified / out of date" }), { status: 409 });
+        }
+        return jsonResponse({ sha: "bbb222333", merged: true, message: "Merged" });
+      }
+      if (method === "PUT" && url.endsWith("/pulls/12/update-branch")) {
+        updatedBranch = true;
+        return jsonResponse({ message: "Updating pull request branch." }, 202);
+      }
+      if (method === "DELETE" && url.includes("/git/refs/heads/")) {
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`Unexpected call: ${method} ${url}`);
+    };
+
+    try {
+      const target = new GitHubPullRequestTargetPlugin();
+      const res = await target.merge({
+        config: {
+          plugin: "github-pr",
+          environment: "local",
+          repo: "acme/repo",
+          api_url: "http://mock-github.local",
+        },
+        ctx: { baseDir: ".", factoryName: "demo" },
+        ref: "12",
+      });
+      assert.equal(res.merged, true);
+      assert.equal(updatedBranch, true);
+      assert.equal(mergeAttempts, 2);
+      assert.equal(res.commitSha, "bbb222333");
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevToken;
+    }
   });
 });

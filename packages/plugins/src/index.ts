@@ -8,6 +8,7 @@ export * from "./local-target.js";
 export * from "./github-plugin.js";
 export * from "./linear-plugin.js";
 export * from "./file-state.js";
+export * from "./sqlite-state.js";
 export * from "./llm-judge.js";
 export * from "./twin-plugin.js";
 export * from "./docker-sandbox.js";

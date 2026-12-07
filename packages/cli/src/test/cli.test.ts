@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseFactoryYaml } from "@ffimpl/core";
 import { scaffoldFactory } from "../init.js";
+import { loadFactoryConfig } from "../cli.js";
+import { createFactoryUiApp } from "../ui-server.js";
+import { createDefaultPluginRegistry, createStateStore } from "@ffimpl/plugins";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../cli.js");
@@ -124,6 +127,56 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
       const scoutRes = await runCli(["scout", tmpDir, "--dry-run"]);
       assert.match(scoutRes.stdout, /Scout Summary:/);
       assert.match(scoutRes.stdout, /proposed=1 created=0/);
+
+      // 3c) Live Inspector UI handler serves HTML, /api/snapshot (sqlite), and /api/backlog
+      await fs.writeFile(
+        factoryYmlPath,
+        `${origYml}\nstate:\n  backend: sqlite\nscout:\n  worker: coder\n  mode: propose\n  sources: [AGENTS.md]\n`,
+        "utf8"
+      );
+      const loaded = await loadFactoryConfig(tmpDir);
+      const { store, backend, location } = createStateStore(loaded.config, loaded.baseDir);
+      assert.equal(backend, "sqlite");
+      const ui = createFactoryUiApp({
+        config: loaded.config,
+        baseDir: loaded.baseDir,
+        registry: createDefaultPluginRegistry(),
+        stateStore: store,
+        stateBackend: backend,
+        stateLocation: location,
+      });
+      const invoke = async (urlPath: string) => {
+        let status = 200;
+        let body = "";
+        await ui.handleRequest(
+          { url: urlPath, on: () => undefined } as unknown as import("node:http").IncomingMessage,
+          {
+            writeHead: (code: number) => { status = code; },
+            write: (chunk: string) => { body += chunk; },
+            end: (chunk?: string) => { if (chunk) body += chunk; },
+          } as unknown as import("node:http").ServerResponse
+        );
+        return { status, body };
+      };
+      try {
+        const htmlRes = await invoke("/");
+        assert.equal(htmlRes.status, 200);
+        assert.match(htmlRes.body, /ffimpl Live Inspector/);
+
+        const snapRes = await invoke("/api/snapshot");
+        assert.equal(snapRes.status, 200);
+        const snap = JSON.parse(snapRes.body) as { factoryName: string; stateBackend: string; scoutEnabled: boolean };
+        assert.equal(snap.factoryName, loaded.config.name);
+        assert.equal(snap.stateBackend, "sqlite");
+        assert.equal(snap.scoutEnabled, true);
+
+        const blRes = await invoke("/api/backlog");
+        assert.equal(blRes.status, 200);
+        const bl = JSON.parse(blRes.body) as { issues: unknown[] };
+        assert.equal(bl.issues.length, 1);
+      } finally {
+        ui.dispose();
+      }
 
       // 4) merge command on local-release target fails with a clear unsupported-target message
       await assert.rejects(
