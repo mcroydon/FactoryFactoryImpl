@@ -7,7 +7,7 @@ Provider plugins for **[FactoryFactoryImpl](https://github.com/mcroydon/FactoryF
 
 - **Backlogs:** `local-jsonl`, `github-issues` (with public-repo `trust:` actor authorization & `Depends on #N` dependency resolution), `linear` (with native `blocks` relations + Markdown fallback)
 - **Repos & Sandboxes:** `local-git` + `git worktree` (serialized merge queue & symlink escape guard), `github` (ephemeral HTTPS auth — never writes tokens to `.git/config`), hardened `docker` (`node:26-alpine`, `--network none --read-only --cap-drop=ALL`, optional `agent_image` + ephemeral host LLM egress proxy)
-- **Workers:** `shell`, live LLM API workers (`anthropic`, `openai`, `gemini`, `openai-compat`), multi-turn stdio MCP tool loop, CLI harnesses (`claude-code`, `codex`, `gemini-cli`, `command-agent`)
+- **Workers:** `shell`, live LLM API workers (`anthropic`, `openai`, `gemini`, `openai-compat`), multi-turn stdio MCP tool loop, CLI harnesses (`claude-code`, `codex`, `gemini-cli`, `pi`, `command-agent`)
 - **Gates, Targets & Twins:** `shell`, containerized hidden `holdout-suite`, `policy`, `llm-judge`, `human` (local `ffimpl approve`, authorized GitHub `/approve`, Slack alerts), `github-checks`, `local-release`, `github-pr` (Draft/Ready PRs + `ffimpl merge` ready/squash/branch-cleanup), `local-health` & `http-health` probes, `twins` (`process`/`docker`/`mock`)
 - **Extensibility:** Dynamic ESM/npm plugins + language-agnostic stdio JSON-RPC 2.0 plugin bridge
 

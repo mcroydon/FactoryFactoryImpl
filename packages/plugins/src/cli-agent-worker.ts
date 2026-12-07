@@ -16,7 +16,7 @@ import { LlmProxyHandle, ProxyProvider, startHostLlmProxy } from "./llm-proxy.js
 
 const execFileAsync = promisify(execFile);
 
-export type CliAgentPreset = "claude-code" | "codex" | "gemini-cli" | "command-agent";
+export type CliAgentPreset = "claude-code" | "codex" | "gemini-cli" | "pi" | "command-agent";
 
 function buildAgentPrompt(input: WorkerInput): string {
   if (input.readOnly) {
@@ -170,6 +170,101 @@ async function collectGitChanges(workspaceDir: string): Promise<FileChange[]> {
 
 export const DEFAULT_CLAUDE_ALLOWED_TOOLS = "Read,Edit,Write,MultiEdit,Glob,Grep";
 export const DEFAULT_CLAUDE_READONLY_TOOLS = "Read,Glob,Grep";
+export const DEFAULT_PI_ALLOWED_TOOLS = "read,edit,write,grep,find,ls";
+export const DEFAULT_PI_READONLY_TOOLS = "read,grep,find,ls";
+
+export interface PiJsonlParseResult {
+  text?: string;
+  inputTokens: number;
+  outputTokens: number;
+  error?: string;
+  parsedAny: boolean;
+}
+
+/**
+ * Parses `pi --mode json` strict LF-delimited JSONL output, extracting the final assistant
+ * text (from `message_end` or `agent_end`) and summing token usage across assistant turns.
+ */
+export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
+  let lastAssistantText: string | undefined;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let error: string | undefined;
+  let parsedAny = false;
+  let sawMessageEndAssistant = false;
+  let agentEndFallbackText: string | undefined;
+
+  const extractText = (content: unknown): string | undefined => {
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return undefined;
+    const parts = content
+      .filter((c): c is { type?: string; text?: string } => Boolean(c && typeof c === "object"))
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text!);
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  };
+
+  const extractUsage = (usage: unknown): { input: number; output: number } => {
+    if (!usage || typeof usage !== "object") return { input: 0, output: 0 };
+    const u = usage as Record<string, unknown>;
+    const inp = Number(u.input ?? u.input_tokens ?? 0) || 0;
+    const out = Number(u.output ?? u.output_tokens ?? 0) || 0;
+    return { input: inp, output: out };
+  };
+
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.trim();
+    if (!line.startsWith("{")) continue;
+    let ev: Record<string, unknown>;
+    try {
+      ev = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    parsedAny = true;
+
+    if (ev.type === "message_end" && ev.message && typeof ev.message === "object") {
+      const msg = ev.message as Record<string, unknown>;
+      if (msg.role === "assistant") {
+        sawMessageEndAssistant = true;
+        const txt = extractText(msg.content);
+        if (txt !== undefined) lastAssistantText = txt;
+        const u = extractUsage(msg.usage);
+        inputTokens += u.input;
+        outputTokens += u.output;
+        if (msg.stopReason === "error" || typeof msg.errorMessage === "string") {
+          error = String(msg.errorMessage ?? txt ?? "pi assistant turn ended with stopReason=error").slice(0, 400);
+        }
+      }
+    } else if (ev.type === "agent_end" && Array.isArray(ev.messages)) {
+      for (const m of ev.messages) {
+        if (!m || typeof m !== "object") continue;
+        const msg = m as Record<string, unknown>;
+        if (msg.role !== "assistant") continue;
+        const txt = extractText(msg.content);
+        if (txt !== undefined) agentEndFallbackText = txt;
+        if (!sawMessageEndAssistant) {
+          const u = extractUsage(msg.usage);
+          inputTokens += u.input;
+          outputTokens += u.output;
+        }
+        if (!error && (msg.stopReason === "error" || typeof msg.errorMessage === "string")) {
+          error = String(msg.errorMessage ?? txt ?? "pi agent ended with stopReason=error").slice(0, 400);
+        }
+      }
+    } else if (ev.type === "error") {
+      error = String(ev.error ?? ev.message ?? "pi emitted error event").slice(0, 400);
+    }
+  }
+
+  return {
+    text: lastAssistantText ?? agentEndFallbackText,
+    inputTokens,
+    outputTokens,
+    error,
+    parsedAny,
+  };
+}
 
 function hasAnyFlag(args: string[], names: string[]): boolean {
   return args.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
@@ -183,7 +278,7 @@ function hasAnyFlag(args: string[], names: string[]): boolean {
 export function buildCliAgentCommand(
   preset: CliAgentPreset,
   prompt: string,
-  config: { command?: string; model?: string; args?: unknown },
+  config: { command?: string; model?: string; provider?: unknown; args?: unknown },
   options: { readOnly?: boolean } = {}
 ): { bin: string; args: string[]; shell?: boolean; stdin?: string } {
   const extraArgs = Array.isArray(config.args) ? config.args.map(String) : [];
@@ -251,6 +346,31 @@ export function buildCliAgentCommand(
     return { bin, args };
   }
 
+  if (preset === "pi") {
+    const bin = typeof config.command === "string" ? config.command : "pi";
+    const args: string[] = [];
+    if (!hasAnyFlag(extraArgs, ["--mode"])) {
+      args.push("--mode", "json");
+    }
+    if (!hasAnyFlag(extraArgs, ["--no-session", "--session", "--continue", "-c", "--resume", "-r"])) {
+      args.push("--no-session");
+    }
+    if (readOnly) {
+      args.push("--tools", DEFAULT_PI_READONLY_TOOLS);
+    } else if (!hasAnyFlag(extraArgs, ["--tools", "--no-tools"])) {
+      // Omit `bash` by default on host (mirrors claude-code); override via `args: ["--tools", "read,edit,write,bash"]`
+      args.push("--tools", DEFAULT_PI_ALLOWED_TOOLS);
+    }
+    if (typeof config.provider === "string" && config.provider.trim() && !hasAnyFlag(extraArgs, ["--provider"])) {
+      args.push("--provider", config.provider.trim());
+    }
+    if (config.model && !hasAnyFlag(extraArgs, ["--model"])) {
+      args.push("--model", config.model);
+    }
+    args.push(...extraArgs, "-p", prompt);
+    return { bin, args };
+  }
+
   const command = config.command;
   if (!command) {
     throw new Error(`Worker (command-agent) requires \`command\``);
@@ -275,11 +395,46 @@ export function shouldContainerizeCliWorker(
   return Boolean(sandbox.agent_image) || sandbox.containerize_workers === true;
 }
 
-function presetToProxyProvider(preset: CliAgentPreset): ProxyProvider | undefined {
+function presetToProxyProvider(
+  preset: CliAgentPreset,
+  config?: { model?: string; provider?: unknown }
+): ProxyProvider | undefined {
   if (preset === "claude-code") return "anthropic";
   if (preset === "codex") return "openai";
   if (preset === "gemini-cli") return "gemini";
+  if (preset === "pi") {
+    const hint = `${typeof config?.provider === "string" ? config.provider : ""} ${config?.model ?? ""}`.toLowerCase();
+    if (hint.includes("anthropic") || hint.includes("claude")) return "anthropic";
+    if (hint.includes("openai") || hint.includes("gpt") || hint.includes("codex") || hint.includes("o3") || hint.includes("o4")) {
+      return "openai";
+    }
+    if (hint.includes("google") || hint.includes("gemini")) return "gemini";
+    if (process.env.ANTHROPIC_API_KEY) return "anthropic";
+    if (process.env.OPENAI_API_KEY) return "openai";
+    if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY) return "gemini";
+  }
   return undefined;
+}
+
+function resolvePiPreserveEnvKeys(config: { model?: string; provider?: unknown }): string[] {
+  const hint = `${typeof config.provider === "string" ? config.provider : ""} ${config.model ?? ""}`.toLowerCase();
+  if (hint.includes("anthropic") || hint.includes("claude")) return ["ANTHROPIC_API_KEY"];
+  if (hint.includes("openai") || hint.includes("gpt") || hint.includes("codex")) return ["OPENAI_API_KEY"];
+  if (hint.includes("google") || hint.includes("gemini")) return ["GEMINI_API_KEY", "GOOGLE_API_KEY"];
+  if (hint.includes("openrouter")) return ["OPENROUTER_API_KEY"];
+  if (hint.includes("xai") || hint.includes("grok")) return ["XAI_API_KEY"];
+  if (hint.includes("groq")) return ["GROQ_API_KEY"];
+  if (hint.includes("mistral")) return ["MISTRAL_API_KEY"];
+  return [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+  ];
 }
 
 /**
@@ -306,7 +461,7 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     let res: { stdout: string; stderr: string; exitCode: number };
 
     if (containerize && input.workspace.sandbox) {
-      const provider = presetToProxyProvider(this.name);
+      const provider = presetToProxyProvider(this.name, input.config);
       const image = input.workspace.sandbox.agent_image ?? input.workspace.sandbox.image;
       let proxy: LlmProxyHandle | undefined;
 
@@ -357,7 +512,9 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
             ? ["OPENAI_API_KEY"]
             : this.name === "gemini-cli"
               ? ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
-              : [];
+              : this.name === "pi"
+                ? resolvePiPreserveEnvKeys(input.config)
+                : [];
       const baseEnv: NodeJS.ProcessEnv =
         ctx.trust?.scrub_host_env !== false
           ? scrubHostEnv(process.env, preserveKeys)
@@ -393,33 +550,52 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     let reportedError: string | undefined;
     let permissionDenials: string[] = [];
 
-    // Parse structured JSON output if Claude Code or a custom agent emitted it
-    try {
-      const parsed = JSON.parse(res.stdout.trim()) as {
-        is_error?: boolean;
-        result?: string;
-        summary?: string;
-        permission_denials?: Array<{ tool_name?: string }>;
-        usage?: { input_tokens?: number; output_tokens?: number };
-      };
-      if (parsed.result) {
-        rawOutput = parsed.result;
-        summary = parsed.result.slice(0, 240);
-      } else if (parsed.summary) {
-        rawOutput = parsed.summary;
-        summary = parsed.summary.slice(0, 240);
+    // Parse structured JSONL output for Pi (`--mode json`), or single-object JSON for Claude Code / custom agents
+    let parsedStructured = false;
+    if (this.name === "pi") {
+      const piRes = parsePiJsonlOutput(res.stdout);
+      if (piRes.parsedAny) {
+        parsedStructured = true;
+        if (piRes.text !== undefined) {
+          rawOutput = piRes.text;
+          summary = piRes.text.slice(0, 240);
+        }
+        inputTokens = piRes.inputTokens;
+        outputTokens = piRes.outputTokens;
+        if (piRes.error) {
+          reportedError = piRes.error;
+        }
       }
-      inputTokens = parsed.usage?.input_tokens ?? 0;
-      outputTokens = parsed.usage?.output_tokens ?? 0;
-      if (parsed.is_error) {
-        reportedError = (parsed.result ?? parsed.summary ?? "CLI agent reported is_error=true").slice(0, 400);
+    }
+
+    if (!parsedStructured) {
+      try {
+        const parsed = JSON.parse(res.stdout.trim()) as {
+          is_error?: boolean;
+          result?: string;
+          summary?: string;
+          permission_denials?: Array<{ tool_name?: string }>;
+          usage?: { input_tokens?: number; output_tokens?: number };
+        };
+        if (parsed.result) {
+          rawOutput = parsed.result;
+          summary = parsed.result.slice(0, 240);
+        } else if (parsed.summary) {
+          rawOutput = parsed.summary;
+          summary = parsed.summary.slice(0, 240);
+        }
+        inputTokens = parsed.usage?.input_tokens ?? 0;
+        outputTokens = parsed.usage?.output_tokens ?? 0;
+        if (parsed.is_error) {
+          reportedError = (parsed.result ?? parsed.summary ?? "CLI agent reported is_error=true").slice(0, 400);
+        }
+        if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
+          permissionDenials = parsed.permission_denials.map((d) => d.tool_name ?? "unknown");
+        }
+      } catch {
+        const firstLine = res.stdout.trim().split("\n").pop();
+        if (firstLine) summary = firstLine.slice(0, 240);
       }
-      if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
-        permissionDenials = parsed.permission_denials.map((d) => d.tool_name ?? "unknown");
-      }
-    } catch {
-      const firstLine = res.stdout.trim().split("\n").pop();
-      if (firstLine) summary = firstLine.slice(0, 240);
     }
 
     if (reportedError) {

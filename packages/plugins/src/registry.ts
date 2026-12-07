@@ -58,6 +58,7 @@ export function createDefaultPluginRegistry(): PluginRegistry {
   registry.registerWorker(new CliAgentWorkerPlugin("claude-code"));
   registry.registerWorker(new CliAgentWorkerPlugin("codex"));
   registry.registerWorker(new CliAgentWorkerPlugin("gemini-cli"));
+  registry.registerWorker(new CliAgentWorkerPlugin("pi"));
   registry.registerWorker(new CliAgentWorkerPlugin("command-agent"));
   registry.registerWorker(new RpcWorkerPlugin());
 

@@ -620,18 +620,32 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
   // Check workers (live LLM API keys + CLI coding agent binaries)
   for (const [id, worker] of Object.entries(config.workers)) {
     const baseUrl = typeof worker.base_url === "string" ? worker.base_url : undefined;
-    if (worker.plugin === "claude-code" || worker.plugin === "codex" || worker.plugin === "gemini-cli") {
+    if (
+      worker.plugin === "claude-code" ||
+      worker.plugin === "codex" ||
+      worker.plugin === "gemini-cli" ||
+      worker.plugin === "pi"
+    ) {
       if (shouldContainerizeCliWorker(worker.plugin, config.sandbox)) {
         const keyVar =
           worker.plugin === "claude-code"
             ? "ANTHROPIC_API_KEY"
             : worker.plugin === "codex"
               ? "OPENAI_API_KEY"
-              : "GEMINI_API_KEY";
+              : worker.plugin === "gemini-cli"
+                ? "GEMINI_API_KEY"
+                : "ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY";
         const keyOk =
           worker.plugin === "gemini-cli"
             ? Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)
-            : Boolean(process.env[keyVar]);
+            : worker.plugin === "pi"
+              ? Boolean(
+                  process.env.ANTHROPIC_API_KEY ||
+                    process.env.OPENAI_API_KEY ||
+                    process.env.GEMINI_API_KEY ||
+                    process.env.GOOGLE_API_KEY
+                )
+              : Boolean(process.env[keyVar]);
         checks.push({
           ok: keyOk,
           label: `worker.${id} (${worker.plugin} · containerized)`,
@@ -647,7 +661,9 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
               ? "claude"
               : worker.plugin === "codex"
                 ? "codex"
-                : "gemini";
+                : worker.plugin === "gemini-cli"
+                  ? "gemini"
+                  : "pi";
         const ok = await hasBinary(bin);
         const dockerTip =
           ok && config.sandbox?.plugin === "docker"
@@ -696,6 +712,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
   const claudeOk = await hasBinary("claude");
   const codexOk = await hasBinary("codex");
   const geminiOk = await hasBinary("gemini");
+  const piOk = await hasBinary("pi");
   const ghToken = await resolveGitHubToken();
   const hasGitRepo = await fs
     .access(path.join(targetDir, ".git"))
@@ -706,6 +723,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
     claudeOk ? "claude" : null,
     codexOk ? "codex" : null,
     geminiOk ? "gemini" : null,
+    piOk ? "pi" : null,
   ].filter(Boolean) as string[];
 
   const apiKeys = [
@@ -755,7 +773,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
       detail:
         cliHarnesses.length > 0
           ? `detected: ${cliHarnesses.join(", ")}`
-          : "none found in PATH (claude, codex, gemini)",
+          : "none found in PATH (claude, codex, gemini, pi)",
     },
     {
       ok: apiKeys.length > 0,
@@ -818,10 +836,11 @@ async function main(): Promise<void> {
       workerFlag !== "claude-code" &&
       workerFlag !== "codex" &&
       workerFlag !== "gemini-cli" &&
+      workerFlag !== "pi" &&
       workerFlag !== "coding-agent"
     ) {
       throw new Error(
-        `Invalid --worker "${workerFlag}". Expected claude-code, codex, gemini-cli, or coding-agent.`
+        `Invalid --worker "${workerFlag}". Expected claude-code, codex, gemini-cli, pi, or coding-agent.`
       );
     }
 

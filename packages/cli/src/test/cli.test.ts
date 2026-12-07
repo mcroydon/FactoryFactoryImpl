@@ -315,4 +315,21 @@ pipeline:
     assert.deepEqual(parseIssueIdsFlag("GH-1, 42"), ["GH-1", "42"]);
     assert.throws(() => parseIssueIdsFlag(true), /Invalid --issue/);
   });
+
+  it("scaffolds a pi worker cleanly via init --worker pi", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-init-pi-"));
+    try {
+      const res = await scaffoldFactory({
+        dir: tmpDir,
+        template: "local",
+        worker: "pi",
+      });
+      assert.equal(res.worker, "pi");
+      const yamlText = await fs.readFile(path.join(tmpDir, "factory.yml"), "utf8");
+      const { config } = parseFactoryYaml(yamlText);
+      assert.equal(config.workers.coder.plugin, "pi");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -20,6 +20,9 @@ import {
   buildCliAgentCommand,
   CliAgentWorkerPlugin,
   DEFAULT_CLAUDE_READONLY_TOOLS,
+  DEFAULT_PI_ALLOWED_TOOLS,
+  DEFAULT_PI_READONLY_TOOLS,
+  parsePiJsonlOutput,
   shouldContainerizeCliWorker,
 } from "../cli-agent-worker.js";
 import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin, GitHubRepoPlugin } from "../github-plugin.js";
@@ -812,5 +815,93 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
       else process.env.GITHUB_TOKEN = prevToken;
     }
+  });
+
+  it("builds secure pi CLI commands (edit vs readOnly scout) and parses pi --mode json JSONL output", () => {
+    const editCmd = buildCliAgentCommand("pi", "Fix the bug", {
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+    });
+    assert.equal(editCmd.bin, "pi");
+    assert.deepEqual(editCmd.args, [
+      "--mode",
+      "json",
+      "--no-session",
+      "--tools",
+      DEFAULT_PI_ALLOWED_TOOLS,
+      "--provider",
+      "anthropic",
+      "--model",
+      "claude-sonnet-4-5",
+      "-p",
+      "Fix the bug",
+    ]);
+    assert.ok(!editCmd.args.includes("bash"));
+
+    const scoutCmd = buildCliAgentCommand(
+      "pi",
+      "Propose next issues",
+      { model: "openai/gpt-4.1" },
+      { readOnly: true }
+    );
+    assert.equal(scoutCmd.bin, "pi");
+    const toolsIdx = scoutCmd.args.indexOf("--tools");
+    assert.ok(toolsIdx >= 0);
+    assert.equal(scoutCmd.args[toolsIdx + 1], DEFAULT_PI_READONLY_TOOLS);
+    assert.ok(!scoutCmd.args[toolsIdx + 1].includes("edit"));
+    assert.ok(!scoutCmd.args[toolsIdx + 1].includes("write"));
+
+    // Custom --tools override respected in non-readOnly mode
+    const customToolsCmd = buildCliAgentCommand("pi", "Run tests", {
+      args: ["--tools", "read,edit,write,bash"],
+    });
+    assert.equal(customToolsCmd.args.filter((a) => a === "--tools").length, 1);
+
+    // Parse multi-turn `pi --mode json` JSONL stream
+    const jsonl = [
+      JSON.stringify({ type: "agent_start" }),
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Inspecting files..." }],
+          usage: { input: 300, output: 50 },
+          stopReason: "toolUse",
+        },
+      }),
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: '{"proposals":[{"title":"Add feature"}]}' }],
+          usage: { input: 420, output: 110 },
+          stopReason: "stop",
+        },
+      }),
+      JSON.stringify({
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [{ type: "text", text: '{"proposals":[{"title":"Add feature"}]}' }],
+          },
+        ],
+      }),
+    ].join("\n");
+
+    const parsed = parsePiJsonlOutput(jsonl);
+    assert.equal(parsed.parsedAny, true);
+    assert.equal(parsed.text, '{"proposals":[{"title":"Add feature"}]}');
+    assert.equal(parsed.inputTokens, 720);
+    assert.equal(parsed.outputTokens, 160);
+    assert.equal(parsed.error, undefined);
+
+    const errParsed = parsePiJsonlOutput(
+      JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "API rate limit" },
+      })
+    );
+    assert.equal(errParsed.error, "API rate limit");
   });
 });

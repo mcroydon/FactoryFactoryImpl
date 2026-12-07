@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export type InitTemplate = "local" | "github";
-export type InitWorker = "claude-code" | "codex" | "gemini-cli" | "coding-agent";
+export type InitWorker = "claude-code" | "codex" | "gemini-cli" | "pi" | "coding-agent";
 
 export interface InitOptions {
   dir: string;
@@ -280,6 +280,8 @@ export async function scaffoldFactory(options: InitOptions): Promise<InitResult>
     worker = "codex";
   } else if (await hasBin("gemini")) {
     worker = "gemini-cli";
+  } else if (await hasBin("pi")) {
+    worker = "pi";
   } else {
     worker = "coding-agent";
   }
