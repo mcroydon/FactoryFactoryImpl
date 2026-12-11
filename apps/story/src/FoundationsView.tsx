@@ -120,6 +120,18 @@ const SOTA_SYSTEMS: SotaSystem[] = [
       "Existing platform metadata doubles as an accurate map of service boundaries for coding agents.",
   },
   {
+    name: "Warp Factories & Open Factory Spec (OFS)",
+    links: [
+      { label: "warpdotdev/open-factory-spec", href: "https://github.com/warpdotdev/open-factory-spec" },
+      { label: "warp-factory-examples", href: "https://github.com/warpdotdev/warp-factory-examples" },
+    ],
+    model: "Multi-file declarative factory spec (`factory.yaml` + Markdown roles/scorers) run on Warp's Oz cloud ambient-agent platform.",
+    mechanisms:
+      "Directory-scoped `workers/*/worker.md` with a coordinating `foreman`, `blueprint.stages` with approval gates, `runners/*.yaml` cloud sandboxes, LLM-as-a-judge `scorers/*/scorer.md`, and SHA-pinned `benchmarks/`.",
+    takeaway:
+      "Separating a version-controlled factory spec from its execution runtime enables portable evaluation and replay—and lets local runtimes like `ffimpl` compile OFS definitions down to deterministic pipelines.",
+  },
+  {
     name: "Ralph Wiggum Loop (Geoffrey Huntley)",
     links: [
       { label: "how-to-ralph-wiggum", href: "https://github.com/ghuntley/how-to-ralph-wiggum" },
