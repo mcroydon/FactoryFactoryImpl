@@ -13,6 +13,7 @@ A **first-principles, tool-agnostic software factory** built to help engineers u
 ```text
 factory.yml  (declarative, diffable, 90% of use cases)  ──┐
 factory.ts   (optional CDK-style defineFactory(...))    ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / state / CloudEvents) ──▶ Plugins
+OFS repo     (Open Factory Spec `factory.yaml` import)  ──┘
 ```
 
 - **Terraform-inspired architecture without HCL lock-in:** strict separation between Core Engine (`plan`, `run`, implicit DAG, budgets, state) and pluggable Providers (`backlog`, `repo`, `sandbox`, `worker`, `gate`, `target`, `probe`).
@@ -93,7 +94,7 @@ npm run ffimpl -- plan examples/cdk-example
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 

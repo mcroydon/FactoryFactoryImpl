@@ -2,6 +2,7 @@ export * from "./schema.js";
 export * from "./events.js";
 export * from "./graph.js";
 export * from "./parser.js";
+export * from "./ofs.js";
 export * from "./plugins.js";
 export * from "./state.js";
 export * from "./telemetry.js";

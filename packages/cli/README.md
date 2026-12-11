@@ -14,6 +14,7 @@ npx @ffimpl/cli --help
 # Or install as a devDependency in your repo
 npm install -D @ffimpl/cli
 npx ffimpl init                          # Scaffold factory.yml, AGENTS.md, .gitignore (or --template github)
+npx ffimpl import <ofs-dir> --out factory.yml   # Compile an Open Factory Spec (OFS) repo to ffimpl factory.yml
 npx ffimpl doctor                        # Works before or after factory.yml exists
 npx ffimpl plan
 npx ffimpl run

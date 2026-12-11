@@ -347,4 +347,69 @@ pipeline:
       }
     }
   });
+
+  it("auto-detects Open Factory Spec directories in `ffimpl plan` and exports via `ffimpl import`", async () => {
+    const ofsDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-ofs-e2e-"));
+    try {
+      await fs.mkdir(path.join(ofsDir, "workers", "foreman"), { recursive: true });
+      await fs.mkdir(path.join(ofsDir, "workers", "implement"), { recursive: true });
+      await fs.mkdir(path.join(ofsDir, "scorers", "quality"), { recursive: true });
+      await fs.mkdir(path.join(ofsDir, "skills", "style"), { recursive: true });
+
+      await fs.writeFile(
+        path.join(ofsDir, "factory.yaml"),
+        `schemaVersion: v1alpha1
+name: ofs-cli-test
+workerDefaults:
+  harness: opencode
+blueprint:
+  stages:
+    - name: implement
+      worker: workers/implement
+`,
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(ofsDir, "workers", "foreman", "worker.md"),
+        `---\nworkerRole: FOREMAN\n---\nCoordinate work.\n`,
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(ofsDir, "workers", "implement", "worker.md"),
+        `---\nharness: opencode\n---\nWrite clean code.\n`,
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(ofsDir, "scorers", "quality", "scorer.md"),
+        `---\nminScore: 0.85\n---\nCheck correctness and tests.\n`,
+        "utf8"
+      );
+      await fs.writeFile(path.join(ofsDir, "skills", "style", "SKILL.md"), "# Style\n", "utf8");
+      await fs.writeFile(
+        path.join(ofsDir, "backlog.jsonl"),
+        `${JSON.stringify({ id: "ISS-1", title: "Sample OFS task", description: "Test", status: "todo" })}\n`,
+        "utf8"
+      );
+
+      // 1) Auto-detected directly by `ffimpl plan`
+      const planRes = await runCli(["plan", ofsDir]);
+      const plainPlan = planRes.stdout.replace(/\x1B\[[0-9;]*m/g, "");
+      assert.match(plainPlan, /Source Spec:\s+Open Factory Spec/);
+      assert.match(plainPlan, /worker\.implement → opencode/);
+      assert.match(plainPlan, /gate\.scorer-quality → llm-judge/);
+      assert.match(plainPlan, /Planned Actions \(1 claimable issue/);
+
+      // 2) Exported cleanly via `ffimpl import --out`
+      const outPath = path.join(ofsDir, "exported.factory.yml");
+      const importRes = await runCli(["import", ofsDir, "--out", outPath, "--mode", "local"]);
+      assert.match(importRes.stdout, /Imported Open Factory Spec/);
+      const exportedYaml = await fs.readFile(outPath, "utf8");
+      const { config } = parseFactoryYaml(exportedYaml);
+      assert.equal(config.name, "ofs-cli-test");
+      assert.equal(config.workers.implement.plugin, "opencode");
+      assert.equal(config.gates["scorer-quality"].plugin, "llm-judge");
+    } finally {
+      await fs.rm(ofsDir, { recursive: true, force: true });
+    }
+  });
 });

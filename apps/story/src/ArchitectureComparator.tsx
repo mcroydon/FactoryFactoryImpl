@@ -207,13 +207,31 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     },
   },
   {
+    id: "warp-ofs",
+    name: "Warp Factories & Open Factory Spec (OFS)",
+    shortName: "Warp / OFS",
+    autonomy: "Level 4",
+    category: "autonomous",
+    summary: "MIT-licensed multi-file factory spec (`factory.yaml` + `worker.md` + `scorer.md`) executed on Warp's Oz cloud runtime.",
+    primitives: {
+      backlog: { level: "native", note: "Event, webhook, and cron `automations/` ingesting GitHub, Linear, Jira, and Slack tasks." },
+      repo: { level: "native", note: "Versioned multi-directory spec (`factory.yaml`, `workers/`, `stages/`, `skills/SKILL.md`)." },
+      sandbox: { level: "native", note: "Cloud sandboxes declared via `runners/<name>.yaml` (Linux, macOS, Windows)." },
+      workers: { level: "native", note: "Mandatory LLM `foreman` orchestrator + specialist `worker.md` agents across multiple harnesses." },
+      pipeline: { level: "native", note: "Factory Blueprints (`blueprint.stages`) with semantic transitions and approval checkpoints." },
+      gates: { level: "native", note: "Human approval gates + LLM-as-a-judge `scorers/<slug>/scorer.md` & SHA-pinned `benchmarks/`." },
+      target: { level: "native", note: "Opens reviewable PRs synced back to GitHub with Warp session replay." },
+      probes: { level: "partial", note: "Cron/webhook automations & benchmark suites; prod regression probes are external." },
+    },
+  },
+  {
     id: "ffimpl",
     name: "FactoryFactoryImpl (ffimpl)",
     shortName: "ffimpl (this repo)",
     autonomy: "Level 0 → 5",
     category: "autonomous",
     isReference: true,
-    summary: "Unified declarative IR (`factory.yml` / `defineFactory`) spanning all 8 primitives with swappable plugins.",
+    summary: "Unified declarative IR (`factory.yml`, `factory.ts`, or Open Factory Spec import) spanning all 8 primitives locally or in CI.",
     primitives: {
       backlog: { level: "native", note: "Pluggable ledger with dependency queues (JSONL, GitHub `Depends on #N`, Linear `blocks`) + read-only `ffimpl scout`." },
       repo: { level: "native", note: "Auto-loads AGENTS.md, SKILL.md, ROADMAP.md, and Backstage catalog-info.yaml." },
@@ -230,12 +248,13 @@ const ARCHITECTURES: ArchitectureProfile[] = [
 const COMPARE_PRESETS: Array<{ label: string; ids: string[] }> = [
   { label: "StrongDM vs. Stripe", ids: ["strongdm", "stripe"] },
   { label: "Claude Ship vs. Symphony", ids: ["claude-ship", "openai-symphony"] },
+  { label: "Warp OFS vs. ffimpl", ids: ["warp-ofs", "ffimpl"] },
   { label: "Ralph Loop vs. Gas Town", ids: ["ralph-loop", "gas-town"] },
   { label: "StrongDM vs. ffimpl", ids: ["strongdm", "ffimpl"] },
 ];
 
 const CATEGORY_FILTERS: Array<{ id: "all" | SystemCategory; label: string }> = [
-  { id: "all", label: "All systems (10)" },
+  { id: "all", label: "All systems (11)" },
   { id: "autonomous", label: "Autonomous L4–L5" },
   { id: "ci-pr", label: "CI & PR Native" },
   { id: "fleet", label: "Multi-Repo / Fleet" },

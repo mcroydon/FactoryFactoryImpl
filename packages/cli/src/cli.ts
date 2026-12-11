@@ -15,8 +15,10 @@ import {
   FactoryConfig,
   FactoryEngine,
   generateFactoryJsonSchema,
+  isOpenFactorySpecYaml,
   parseFactoryObject,
   parseFactoryYaml,
+  renderCompiledFactoryYaml,
   resolveUnmetDependencies,
 } from "@ffimpl/core";
 import {
@@ -33,6 +35,7 @@ import {
   shouldContainerizeCliWorker,
 } from "@ffimpl/plugins";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
+import { loadOfsDirectory } from "./ofs-loader.js";
 import { startFactoryUiServer } from "./ui-server.js";
 
 const execFileAsync = promisify(execFile);
@@ -84,6 +87,8 @@ export async function loadFactoryConfig(targetArg?: string): Promise<{
   config: FactoryConfig;
   filePath: string;
   baseDir: string;
+  sourceFormat: "ffimpl" | "ofs";
+  ofsWarnings: string[];
 }> {
   const { filePath, baseDir } = await resolveConfigFile(targetArg);
   const ext = path.extname(filePath).toLowerCase();
@@ -92,12 +97,23 @@ export async function loadFactoryConfig(targetArg?: string): Promise<{
     const mod = (await import(pathToFileURL(filePath).href)) as { default?: unknown; factory?: unknown };
     const raw = mod.default ?? mod.factory;
     const { config } = parseFactoryObject(raw);
-    return { config, filePath, baseDir };
+    return { config, filePath, baseDir, sourceFormat: "ffimpl", ofsWarnings: [] };
   }
 
   const rawText = await fs.readFile(filePath, "utf8");
+  if (isOpenFactorySpecYaml(rawText)) {
+    const compiled = await loadOfsDirectory(baseDir, rawText);
+    return {
+      config: compiled.config,
+      filePath,
+      baseDir,
+      sourceFormat: "ofs",
+      ofsWarnings: compiled.warnings,
+    };
+  }
+
   const { config } = parseFactoryYaml(rawText);
-  return { config, filePath, baseDir };
+  return { config, filePath, baseDir, sourceFormat: "ffimpl", ofsWarnings: [] };
 }
 
 function formatEventLine(ev: FactoryCloudEvent): string {
@@ -459,6 +475,8 @@ ${C.bold}ffimpl${C.reset} — First-principles, tool-agnostic software factory C
 ${C.bold}Usage:${C.reset}
   ffimpl init       [dir] [--template local|github] [--repo owner/name] [--worker ...] [--actor user]
                                                              Scaffold factory.yml, AGENTS.md, and .gitignore
+  ffimpl import     [ofs-dir] [--out factory.yml] [--mode local|github] [--actor user] [--force]
+                                                             Compile an Open Factory Spec (OFS) repo into ffimpl factory.yml
   ffimpl doctor     [path]                                   Check environment, credentials, Docker, and CLI binaries
   ffimpl plan       [path] [--issue ID] [overrides...]       Validate config, resolve plugins, preview execution plan
   ffimpl run        [path] [--approve] [--max-issues N] [--issue ID] [overrides...]
@@ -923,6 +941,57 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "import") {
+    const { filePath, baseDir } = await resolveConfigFile(positional[0]);
+    const rawText = await fs.readFile(filePath, "utf8");
+    if (!isOpenFactorySpecYaml(rawText)) {
+      throw new Error(
+        `"${filePath}" does not appear to be an Open Factory Spec file (expected \`schemaVersion: v1alpha1\` / \`v1alpha2\`).`
+      );
+    }
+    const modeFlag = typeof flags.mode === "string" ? flags.mode : undefined;
+    if (modeFlag && modeFlag !== "local" && modeFlag !== "github") {
+      throw new Error(`Invalid --mode "${modeFlag}". Expected "local" or "github".`);
+    }
+    const compiled = await loadOfsDirectory(baseDir, rawText, {
+      mode: modeFlag as "local" | "github" | undefined,
+      defaultActor: typeof flags.actor === "string" ? flags.actor : undefined,
+    });
+    const rendered = renderCompiledFactoryYaml(compiled.config, [
+      `Compiled from Open Factory Spec (${compiled.sourceSchemaVersion}) via \`ffimpl import\``,
+      `Review trust.authorized_actors, worker plugins/models, and sandbox settings before running live.`,
+    ]);
+
+    if (typeof flags.out === "string") {
+      const outPath = path.resolve(process.cwd(), flags.out);
+      const exists = await fs.access(outPath).then(() => true).catch(() => false);
+      if (exists && !flags.force) {
+        throw new Error(`Refusing to overwrite existing "${outPath}" without --force.`);
+      }
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.writeFile(outPath, rendered, "utf8");
+      console.log(
+        `\n${C.green}✓ Imported Open Factory Spec${C.reset} (${compiled.sourceSchemaVersion}) → ${C.cyan}${flags.out}${C.reset}`
+      );
+      console.log(
+        `  ${C.dim}workers=${compiled.mappedWorkers.join(", ") || "(none)"} · scorers=${compiled.mappedScorers.length}${C.reset}`
+      );
+      if (compiled.warnings.length > 0) {
+        console.log(`\n${C.yellow}Compatibility Notes:${C.reset}`);
+        for (const w of compiled.warnings) console.log(`  ⚠ ${w}`);
+      }
+      console.log("");
+    } else {
+      if (compiled.warnings.length > 0) {
+        for (const w of compiled.warnings) {
+          console.error(`${C.yellow}⚠ ${w}${C.reset}`);
+        }
+      }
+      process.stdout.write(rendered);
+    }
+    return;
+  }
+
   if (cmd === "schema") {
     const schemaJson = JSON.stringify(generateFactoryJsonSchema(), null, 2) + "\n";
     if (typeof flags.out === "string") {
@@ -982,7 +1051,7 @@ async function main(): Promise<void> {
   }
 
   const configPathArg = cmd === "merge" ? positional[1] : positional[0];
-  const { config: rawConfig, filePath, baseDir } = await loadFactoryConfig(configPathArg);
+  const { config: rawConfig, filePath, baseDir, sourceFormat, ofsWarnings } = await loadFactoryConfig(configPathArg);
   const { config, activeOverrides } = applyCliConfigOverrides(rawConfig, flags);
   const issueIds = parseIssueIdsFlag(flags.issue);
 
@@ -1006,6 +1075,9 @@ async function main(): Promise<void> {
   if (cmd === "plan") {
     const plan = await engine.plan({ baseDir, issueIds });
     console.log(`\n${C.bold}Factory Plan:${C.reset} ${C.cyan}${plan.factoryName}${C.reset} ${C.dim}(${path.relative(process.cwd(), filePath) || filePath})${C.reset}`);
+    if (sourceFormat === "ofs") {
+      console.log(`${C.bold}Source Spec:${C.reset}  ${C.magenta}Open Factory Spec (auto-compiled to ffimpl/v1alpha1)${C.reset}`);
+    }
     if (activeOverrides.length > 0 || issueIds) {
       const parts = [...activeOverrides, ...(issueIds ? [`issue=${issueIds.join(",")}`] : [])];
       console.log(`${C.bold}CLI Overrides:${C.reset} ${C.yellow}${parts.join(", ")}${C.reset}`);
@@ -1020,9 +1092,10 @@ async function main(): Promise<void> {
       const ok = p.available ? `${C.green}✓${C.reset}` : `${C.red}✗${C.reset}`;
       console.log(`  ${ok} ${p.primitive}.${p.id} → ${p.plugin}`);
     }
-    if (plan.warnings.length > 0) {
+    const allWarnings = [...ofsWarnings, ...plan.warnings];
+    if (allWarnings.length > 0) {
       console.log(`\n${C.yellow}Warnings:${C.reset}`);
-      for (const w of plan.warnings) console.log(`  ⚠ ${w}`);
+      for (const w of allWarnings) console.log(`  ⚠ ${w}`);
     }
     console.log(`\n${C.bold}Planned Actions (${plan.plannedActions.length} claimable issue(s)):${C.reset}`);
     if (plan.plannedActions.length === 0) {
