@@ -91,8 +91,10 @@ export interface WorkspaceHandle {
   /** Repo context loaded from AGENTS.md / catalog-info.yaml */
   agentsMd?: string;
   catalogInfo?: string;
-  /** Active sandbox configuration (e.g. docker image/network) passed to workers & gates */
+  /** Active sandbox configuration (e.g. docker/podman/apple-container image/network) passed to workers & gates */
   sandbox?: SandboxConfig;
+  /** Workspace creation strategy used for this handle ("worktree" or container-native "clone") */
+  workspaceMode?: "worktree" | "clone";
 }
 
 export interface SkillDocument {
@@ -135,6 +137,8 @@ export interface WorkerResult {
     input: number;
     output: number;
   };
+  /** Exact USD cost reported directly by the worker/CLI (e.g. Claude Code total_cost_usd or Pi usage.cost.total); falls back to token estimate when omitted */
+  costUsd?: number;
   model?: string;
   toolCalls?: Array<{ tool: string; summary: string }>;
 }
@@ -275,6 +279,14 @@ export interface PluginContext {
   sandbox?: SandboxConfig;
   /** Optional interactive human approval hook (defaults to blocking unless auto-approved) */
   humanApproval?: (gateId: string, issue: Issue, workspace: WorkspaceHandle) => Promise<boolean>;
+  /** Optional real-time worker progress hook (wired by FactoryEngine to emit `factory.worker.progress`) */
+  onProgress?: (progress: {
+    kind: string;
+    message: string;
+    tool?: string;
+    path?: string;
+    metadata?: Record<string, unknown>;
+  }) => void;
 }
 
 export interface TwinHandle {

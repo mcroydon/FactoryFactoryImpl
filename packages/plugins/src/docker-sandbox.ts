@@ -30,16 +30,40 @@ export interface DockerRunOptions {
   stdin?: string;
 }
 
+export type ContainerSandboxPlugin = "docker" | "podman" | "apple-container";
+
+export function isContainerSandbox(sandbox?: SandboxConfig): boolean {
+  return (
+    sandbox?.plugin === "docker" ||
+    sandbox?.plugin === "podman" ||
+    sandbox?.plugin === "apple-container"
+  );
+}
+
+export function resolveContainerBin(sandbox: SandboxConfig): string {
+  if (typeof sandbox.runtime_bin === "string" && sandbox.runtime_bin.trim()) {
+    return sandbox.runtime_bin.trim();
+  }
+  if (typeof sandbox.docker_bin === "string" && sandbox.docker_bin.trim()) {
+    return sandbox.docker_bin.trim();
+  }
+  if (sandbox.plugin === "podman") return "podman";
+  if (sandbox.plugin === "apple-container") return "container";
+  return "docker";
+}
+
 /**
- * Builds the exact `docker run` argument vector for executing a command inside an
- * ephemeral, hardened container mounting only the isolated git worktree.
+ * Builds the exact container `run` argument vector for executing a command inside an
+ * ephemeral, hardened container (`docker`, rootless `podman`, or macOS `apple-container`)
+ * mounting only the isolated workspace.
  *
  * Enforces:
  *   - `--rm` (ephemeral container teardown)
  *   - `--network none` by default (zero outbound network)
- *   - `--cap-drop=ALL` & `--security-opt=no-new-privileges`
- *   - `--pids-limit 128`, `--memory 1g`, `--cpus 2`
- *   - `--read-only` rootfs + writable `/tmp` tmpfs + `HOME=/tmp` (unless `read_only: false`)
+ *   - For OCI (`docker` / `podman`): `--cap-drop=ALL`, `--security-opt=no-new-privileges`,
+ *     `--pids-limit 128`, `--memory 1g`, `--cpus 2`, `--read-only` + `/tmp` tmpfs
+ *   - For macOS `apple-container` (Virtualization.framework microVM): `--network`, `--memory`,
+ *     `--cpus`, `--volume`, `--workdir`, `--env`
  */
 export function buildDockerRunArgs(
   workspaceDir: string,
@@ -62,6 +86,32 @@ export function buildDockerRunArgs(
       : "128";
   const readOnly = sandbox.read_only !== false;
 
+  if (sandbox.plugin === "apple-container") {
+    const args: string[] = ["run", "--rm"];
+    if (options.interactiveStdin) {
+      args.push("-i");
+    }
+    args.push("--network", network, "--memory", memory, "--cpus", cpus);
+    const wsMount = options.workspaceReadOnly
+      ? `${workspaceDir}:${workdir}:ro`
+      : `${workspaceDir}:${workdir}`;
+    args.push("--volume", wsMount);
+    for (const mount of options.extraMounts ?? []) {
+      args.push("--volume", mount);
+    }
+    args.push("--workdir", workdir);
+    for (const [k, v] of Object.entries(passEnv)) {
+      args.push("--env", `${k}=${v}`);
+    }
+    args.push(image);
+    if (options.argv && options.argv.length > 0) {
+      args.push(...options.argv);
+    } else {
+      args.push("sh", "-c", command);
+    }
+    return args;
+  }
+
   const args: string[] = ["run", "--rm"];
   if (options.interactiveStdin) {
     args.push("-i");
@@ -81,7 +131,11 @@ export function buildDockerRunArgs(
   );
 
   if (options.allowHostGateway) {
-    args.push("--add-host=host.docker.internal:host-gateway");
+    args.push(
+      sandbox.plugin === "podman"
+        ? "--add-host=host.docker.internal:host-gateway"
+        : "--add-host=host.docker.internal:host-gateway"
+    );
   }
 
   if (readOnly) {
@@ -177,14 +231,13 @@ export async function runInWorkspaceSandbox(
   scrubEnv = true,
   dockerOptions: DockerRunOptions = {}
 ): Promise<SandboxExecResult> {
-  if (workspace.sandbox?.plugin === "docker") {
-    const dockerBin =
-      typeof workspace.sandbox.docker_bin === "string" ? workspace.sandbox.docker_bin : "docker";
+  if (workspace.sandbox && isContainerSandbox(workspace.sandbox)) {
+    const bin = resolveContainerBin(workspace.sandbox);
     const args = buildDockerRunArgs(workspace.path, command, workspace.sandbox, extraEnv, {
       ...dockerOptions,
       interactiveStdin: dockerOptions.interactiveStdin ?? dockerOptions.stdin !== undefined,
     });
-    const res = await spawnBuffered(dockerBin, args, timeoutMs, dockerOptions.stdin);
+    const res = await spawnBuffered(bin, args, timeoutMs, dockerOptions.stdin);
     return { ...res, containerized: true };
   }
 

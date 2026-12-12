@@ -27,9 +27,20 @@ export const RepoConfigSchema = z
 
 export const SandboxConfigSchema = z
   .object({
-    plugin: z.string().min(1).describe("Sandbox isolation provider (e.g. git-worktree, docker, none, memory)"),
+    plugin: z
+      .string()
+      .min(1)
+      .describe("Sandbox isolation provider (e.g. git-worktree, docker, podman, apple-container, none, memory)"),
     root: z.string().optional().describe("Directory where ephemeral sandboxes are created"),
-    image: z.string().optional().describe("Container image for docker sandbox gates/tests (e.g. node:26-alpine)"),
+    workspace_mode: z
+      .enum(["worktree", "clone"])
+      .optional()
+      .describe("Workspace creation strategy: 'worktree' (fast shared .git) or 'clone' (container-native self-contained .git)"),
+    runtime_bin: z
+      .string()
+      .optional()
+      .describe("Optional container CLI binary override (defaults to docker, podman, or container)"),
+    image: z.string().optional().describe("Container image for docker/podman/apple-container sandbox gates/tests (e.g. node:26-alpine)"),
     agent_image: z
       .string()
       .optional()
@@ -226,6 +237,18 @@ export const BudgetsConfigSchema = z
       .max(20)
       .optional()
       .describe("Circuit breaker: halt/pause `run` and `watch` after N consecutive blocked/failed outcomes"),
+    max_wall_time_ms: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Hard wall-clock time cap in milliseconds per factory run"),
+    max_files_changed: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Blast-radius cap: maximum distinct files a worker may modify per issue"),
   })
   .default({
     max_tokens_per_run: 100_000,
@@ -523,6 +546,8 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
         properties: {
           plugin: { type: "string" },
           root: { type: "string" },
+          workspace_mode: { type: "string", enum: ["worktree", "clone"] },
+          runtime_bin: { type: "string" },
           image: { type: "string" },
           agent_image: { type: "string" },
           containerize_workers: { type: "boolean" },
@@ -691,6 +716,8 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           max_cost_usd_per_run: { type: "number", exclusiveMinimum: 0 },
           max_cost_usd_per_day: { type: "number", exclusiveMinimum: 0 },
           max_consecutive_failures: { type: "integer", minimum: 1, maximum: 20 },
+          max_wall_time_ms: { type: "integer", minimum: 1 },
+          max_files_changed: { type: "integer", minimum: 1 },
         },
       },
       trust: {

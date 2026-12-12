@@ -14,8 +14,10 @@ import {
   FactoryCloudEvent,
   FactoryConfig,
   FactoryEngine,
+  formatBenchmarkMarkdown,
   generateFactoryJsonSchema,
   isOpenFactorySpecYaml,
+  parseBenchmarkVariants,
   parseFactoryObject,
   parseFactoryYaml,
   renderCompiledFactoryYaml,
@@ -27,13 +29,16 @@ import {
   createDefaultPluginRegistry,
   createStateStore,
   describeRpcPlugin,
+  isContainerSandbox,
   isLiveModel,
   loadExternalPlugins,
   resolveAcpCommand,
+  resolveContainerBin,
   resolveGitHubToken,
   resolveProviderCredentials,
   shouldContainerizeCliWorker,
 } from "@ffimpl/plugins";
+import { runBenchmarkSuite } from "./bench-runner.js";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
 import { createLiveRunRecorder } from "./observability.js";
 import { loadOfsDirectory } from "./ofs-loader.js";
@@ -159,13 +164,15 @@ function formatEventLine(ev: FactoryCloudEvent): string {
     case "factory.sandbox.created": {
       const plugin = d.sandboxPlugin ? String(d.sandboxPlugin) : d.isolated ? "git-worktree" : "none";
       const dockerMeta =
-        plugin === "docker"
+        plugin === "docker" || plugin === "podman" || plugin === "apple-container"
           ? ` (${String(d.sandboxImage ?? "node:26-alpine")}${d.sandboxAgentImage ? `, agent=${String(d.sandboxAgentImage)}` : ""}, network=${String(d.sandboxNetwork ?? "none")})`
           : "";
       return `  ${C.dim}sandbox${C.reset} ${tag}branch=${String(d.branch)} plugin=${plugin}${dockerMeta}${d.hasAgentsMd ? " (AGENTS.md loaded)" : ""}`;
     }
     case "factory.worker.invoked":
       return `  ${C.magenta}worker${C.reset}  ${tag}${String(d.workerId)} (${String(d["gen_ai.request.model"] ?? d.plugin)}) attempt=${String(d.attempt)}`;
+    case "factory.worker.progress":
+      return `  ${C.cyan}· step${C.reset}  ${tag}${String(d.tool ?? d.kind ?? "progress")}: ${String(d.message ?? "")}`;
     case "factory.worker.completed":
       return `  ${C.dim}result${C.reset}  ${tag}${String(d.summary ?? "")}`;
     case "factory.gate.evaluated": {
@@ -490,6 +497,8 @@ ${C.bold}Usage:${C.reset}
   ffimpl probe      [path] [--probe id] [--no-open-issue]    Run configured outer-loop probes & auto-file drift/regressions
   ffimpl scout      [path] [--dry-run] [--force] [--mode propose|auto] [--model M] [--worker-model id=M]
                                                              Proactively inspect ROADMAP/codebase/traces and propose next issues
+  ffimpl bench      [path] [--suite benchmarks/suite.yaml] [--compare w1,w2] [--models m1,m2] [--format table|markdown|json]
+                                                             Run SHA-pinned OFS-compatible replay benchmarks & compare harnesses/models
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
                                                              Ready & merge a staged PR via target plugin, then run post_merge
   ffimpl post-merge [path] [--sha S] [--pr N]                Run post_merge gates/probes on main & file regressions
@@ -602,27 +611,27 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
     });
   }
 
-  if (config.sandbox?.plugin === "docker") {
-    const dockerBin =
-      typeof config.sandbox.docker_bin === "string" ? config.sandbox.docker_bin : "docker";
-    const ok = await hasBinary(dockerBin);
+  if (config.sandbox && isContainerSandbox(config.sandbox)) {
+    const runtimeBin = resolveContainerBin(config.sandbox);
+    const ok = await hasBinary(runtimeBin);
+    const wsMode = config.sandbox.workspace_mode ?? "worktree";
     checks.push({
       ok,
-      label: `sandbox (docker: ${config.sandbox.image ?? "node:26-alpine"})`,
+      label: `sandbox (${config.sandbox.plugin}: ${config.sandbox.image ?? "node:26-alpine"})`,
       detail: ok
-        ? `\`${dockerBin}\` found in PATH (network=${config.sandbox.network ?? "none"}, read_only=${config.sandbox.read_only !== false})`
-        : `\`${dockerBin}\` not found in PATH — install Docker or switch sandbox to git-worktree`,
+        ? `\`${runtimeBin}\` found in PATH (network=${config.sandbox.network ?? "none"}, read_only=${config.sandbox.read_only !== false}, workspace_mode=${wsMode})`
+        : `\`${runtimeBin}\` not found in PATH — install ${config.sandbox.plugin} or switch sandbox to git-worktree`,
     });
 
     if (ok && config.sandbox.agent_image) {
-      const imgOk = await execFileAsync(dockerBin, ["image", "inspect", config.sandbox.agent_image])
+      const imgOk = await execFileAsync(runtimeBin, ["image", "inspect", config.sandbox.agent_image])
         .then(() => true)
         .catch(() => false);
       checks.push({
         ok: imgOk,
         label: `sandbox.agent_image (${config.sandbox.agent_image})`,
         detail: imgOk
-          ? "image present locally (CLI workers will run inside Docker via host LLM egress proxy)"
+          ? `image present locally (CLI workers will run inside ${config.sandbox.plugin} via host LLM egress proxy)`
           : `image not found locally — build with \`docker build -f docker/agent.Dockerfile -t ${config.sandbox.agent_image} .\``,
       });
     }
@@ -721,7 +730,7 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
                   : "pi";
         const ok = await hasBinary(bin);
         const dockerTip =
-          ok && config.sandbox?.plugin === "docker"
+          ok && isContainerSandbox(config.sandbox)
             ? " (runs on host without Bash; set `sandbox.agent_image` to containerize worker too)"
             : "";
         checks.push({
@@ -1231,6 +1240,64 @@ async function main(): Promise<void> {
     console.log(
       `\n${C.bold}Scout Summary:${C.reset} mode=${report.mode} proposed=${report.proposals.length} created=${report.createdIssues.length} tokens=${report.tokensUsed} cost=$${report.costUsd.toFixed(4)}${skipMeta}\n`
     );
+    return;
+  }
+
+  if (cmd === "bench") {
+    const firstWorker = Object.values(config.workers).find((w) => w.plugin !== "shell");
+    const variants = parseBenchmarkVariants({
+      compare: typeof flags.compare === "string" ? flags.compare : undefined,
+      models: typeof flags.models === "string" ? flags.models : undefined,
+      defaultWorkerPlugin: firstWorker?.plugin,
+      defaultModel: firstWorker?.model,
+    });
+    const taskFilter =
+      typeof flags.task === "string"
+        ? flags.task
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+    const fmt = typeof flags.format === "string" ? flags.format : "table";
+
+    console.log(
+      `\n${C.bold}Running Factory Benchmark:${C.reset} ${C.cyan}${config.name}${C.reset} ${C.dim}(variants=${variants.map((v) => v.label).join(", ")})${C.reset}`
+    );
+    const { report, savedPath } = await runBenchmarkSuite({
+      baseDir,
+      config,
+      registry,
+      suitePath: typeof flags.suite === "string" ? flags.suite : undefined,
+      variants,
+      taskFilter,
+      onProgress: (msg) => console.log(`  ${C.dim}${msg}${C.reset}`),
+    });
+
+    if (typeof flags.out === "string") {
+      const outPath = path.resolve(process.cwd(), flags.out);
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      const content =
+        fmt === "markdown"
+          ? formatBenchmarkMarkdown(report)
+          : JSON.stringify(report, null, 2) + "\n";
+      await fs.writeFile(outPath, content, "utf8");
+    }
+
+    if (fmt === "json") {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    } else if (fmt === "markdown") {
+      process.stdout.write("\n" + formatBenchmarkMarkdown(report));
+    } else {
+      console.log(`\n${C.bold}Benchmark Scorecard (${report.suiteName}):${C.reset}`);
+      for (const s of report.summaries) {
+        const cps = s.costPerSolvedUsd !== null ? `$${s.costPerSolvedUsd.toFixed(4)}/solved` : "n/a";
+        const color = s.passed === s.total ? C.green : s.passed > 0 ? C.yellow : C.red;
+        console.log(
+          `  ${color}${s.passed}/${s.total} (${s.passRate}%)${C.reset} ${C.bold}${s.label}${C.reset} ${C.dim}avgRetries=${s.avgAttempts} avgTime=${(s.avgWallTimeMs / 1000).toFixed(1)}s tokens=${s.totalTokens} cost=$${s.totalCostUsd.toFixed(4)} (${cps})${C.reset}`
+        );
+      }
+      console.log(`${C.dim}Saved scorecard → ${path.relative(process.cwd(), savedPath)}${C.reset}\n`);
+    }
     return;
   }
 

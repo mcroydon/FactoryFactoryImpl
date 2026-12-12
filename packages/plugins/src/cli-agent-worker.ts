@@ -11,7 +11,7 @@ import {
   WorkerPlugin,
   WorkerResult,
 } from "@ffimpl/core";
-import { runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
 import { LlmProxyHandle, ProxyProvider, startHostLlmProxy } from "./llm-proxy.js";
 import { AcpPresetName, AcpWorkerPlugin } from "./acp-worker.js";
 
@@ -178,18 +178,21 @@ export interface PiJsonlParseResult {
   text?: string;
   inputTokens: number;
   outputTokens: number;
+  costUsd?: number;
   error?: string;
   parsedAny: boolean;
 }
 
 /**
  * Parses `pi --mode json` strict LF-delimited JSONL output, extracting the final assistant
- * text (from `message_end` or `agent_end`) and summing token usage across assistant turns.
+ * text (from `message_end` or `agent_end`), token usage, and exact reported USD cost (`usage.cost.total`).
  */
 export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
   let lastAssistantText: string | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
+  let costTotal = 0;
+  let sawCost = false;
   let error: string | undefined;
   let parsedAny = false;
   let sawMessageEndAssistant = false;
@@ -205,12 +208,20 @@ export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
     return parts.length > 0 ? parts.join("\n") : undefined;
   };
 
-  const extractUsage = (usage: unknown): { input: number; output: number } => {
+  const extractUsage = (usage: unknown): { input: number; output: number; cost?: number } => {
     if (!usage || typeof usage !== "object") return { input: 0, output: 0 };
     const u = usage as Record<string, unknown>;
     const inp = Number(u.input ?? u.input_tokens ?? 0) || 0;
     const out = Number(u.output ?? u.output_tokens ?? 0) || 0;
-    return { input: inp, output: out };
+    let cost: number | undefined;
+    if (u.cost && typeof u.cost === "object" && typeof (u.cost as Record<string, unknown>).total === "number") {
+      cost = Number((u.cost as Record<string, unknown>).total);
+    } else if (typeof u.cost_usd === "number") {
+      cost = u.cost_usd;
+    } else if (typeof u.total_cost_usd === "number") {
+      cost = u.total_cost_usd;
+    }
+    return { input: inp, output: out, cost };
   };
 
   for (const rawLine of stdout.split("\n")) {
@@ -233,6 +244,10 @@ export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
         const u = extractUsage(msg.usage);
         inputTokens += u.input;
         outputTokens += u.output;
+        if (u.cost !== undefined && Number.isFinite(u.cost)) {
+          costTotal += u.cost;
+          sawCost = true;
+        }
         if (msg.stopReason === "error" || typeof msg.errorMessage === "string") {
           error = String(msg.errorMessage ?? txt ?? "pi assistant turn ended with stopReason=error").slice(0, 400);
         }
@@ -248,6 +263,10 @@ export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
           const u = extractUsage(msg.usage);
           inputTokens += u.input;
           outputTokens += u.output;
+          if (u.cost !== undefined && Number.isFinite(u.cost)) {
+            costTotal += u.cost;
+            sawCost = true;
+          }
         }
         if (!error && (msg.stopReason === "error" || typeof msg.errorMessage === "string")) {
           error = String(msg.errorMessage ?? txt ?? "pi agent ended with stopReason=error").slice(0, 400);
@@ -262,9 +281,109 @@ export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
     text: lastAssistantText ?? agentEndFallbackText,
     inputTokens,
     outputTokens,
+    ...(sawCost ? { costUsd: Number(costTotal.toFixed(6)) } : {}),
     error,
     parsedAny,
   };
+}
+
+export interface ClaudeJsonParseResult {
+  text?: string;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd?: number;
+  model?: string;
+  error?: string;
+  permissionDenials: string[];
+  parsedAny: boolean;
+}
+
+/**
+ * Parses single-object JSON output from Claude Code (`--output-format json`) or compatible CLI agents,
+ * extracting exact reported `total_cost_usd` / `modelUsage`, token usage, and `permission_denials`.
+ */
+export function parseClaudeJsonOutput(stdout: string): ClaudeJsonParseResult {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as {
+      is_error?: boolean;
+      result?: string;
+      summary?: string;
+      total_cost_usd?: number;
+      cost_usd?: number;
+      permission_denials?: Array<{ tool_name?: string }>;
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number;
+        cache_creation_input_tokens?: number;
+      };
+      modelUsage?: Record<
+        string,
+        {
+          inputTokens?: number;
+          outputTokens?: number;
+          cacheReadInputTokens?: number;
+          cacheCreationInputTokens?: number;
+          costUSD?: number;
+        }
+      >;
+    };
+
+    const text = parsed.result ?? parsed.summary;
+    let inputTokens =
+      (parsed.usage?.input_tokens ?? 0) +
+      (parsed.usage?.cache_read_input_tokens ?? 0) +
+      (parsed.usage?.cache_creation_input_tokens ?? 0);
+    let outputTokens = parsed.usage?.output_tokens ?? 0;
+    let costUsd: number | undefined =
+      typeof parsed.total_cost_usd === "number" && Number.isFinite(parsed.total_cost_usd)
+        ? parsed.total_cost_usd
+        : typeof parsed.cost_usd === "number" && Number.isFinite(parsed.cost_usd)
+          ? parsed.cost_usd
+          : undefined;
+    let model: string | undefined;
+
+    if (parsed.modelUsage && typeof parsed.modelUsage === "object") {
+      const entries = Object.entries(parsed.modelUsage);
+      if (entries.length > 0) {
+        model = entries[0][0];
+        let muCost = 0;
+        let sawMuCost = false;
+        let muIn = 0;
+        let muOut = 0;
+        for (const [, m] of entries) {
+          muIn += (m.inputTokens ?? 0) + (m.cacheReadInputTokens ?? 0) + (m.cacheCreationInputTokens ?? 0);
+          muOut += m.outputTokens ?? 0;
+          if (typeof m.costUSD === "number" && Number.isFinite(m.costUSD)) {
+            muCost += m.costUSD;
+            sawMuCost = true;
+          }
+        }
+        if (inputTokens === 0 && muIn > 0) inputTokens = muIn;
+        if (outputTokens === 0 && muOut > 0) outputTokens = muOut;
+        if (costUsd === undefined && sawMuCost) costUsd = Number(muCost.toFixed(6));
+      }
+    }
+
+    const permissionDenials = Array.isArray(parsed.permission_denials)
+      ? parsed.permission_denials.map((d) => d.tool_name ?? "unknown")
+      : [];
+
+    return {
+      text,
+      inputTokens,
+      outputTokens,
+      ...(costUsd !== undefined ? { costUsd: Number(costUsd.toFixed(6)) } : {}),
+      model,
+      error: parsed.is_error
+        ? (text ?? "CLI agent reported is_error=true").slice(0, 400)
+        : undefined,
+      permissionDenials,
+      parsedAny: true,
+    };
+  } catch {
+    return { inputTokens: 0, outputTokens: 0, permissionDenials: [], parsedAny: false };
+  }
 }
 
 function hasAnyFlag(args: string[], names: string[]): boolean {
@@ -390,7 +509,7 @@ export function shouldContainerizeCliWorker(
   preset: CliAgentPreset,
   sandbox?: SandboxConfig
 ): boolean {
-  if (!sandbox || sandbox.plugin !== "docker") return false;
+  if (!sandbox || !isContainerSandbox(sandbox)) return false;
   if (sandbox.containerize_workers === false) return false;
   if (preset === "command-agent") return true;
   return Boolean(sandbox.agent_image) || sandbox.containerize_workers === true;
@@ -567,6 +686,8 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     let rawOutput = res.stdout.trim();
     let inputTokens = 0;
     let outputTokens = 0;
+    let reportedCostUsd: number | undefined;
+    let reportedModel: string | undefined;
     let reportedError: string | undefined;
     let permissionDenials: string[] = [];
 
@@ -582,6 +703,7 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
         }
         inputTokens = piRes.inputTokens;
         outputTokens = piRes.outputTokens;
+        reportedCostUsd = piRes.costUsd;
         if (piRes.error) {
           reportedError = piRes.error;
         }
@@ -589,30 +711,19 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
     }
 
     if (!parsedStructured) {
-      try {
-        const parsed = JSON.parse(res.stdout.trim()) as {
-          is_error?: boolean;
-          result?: string;
-          summary?: string;
-          permission_denials?: Array<{ tool_name?: string }>;
-          usage?: { input_tokens?: number; output_tokens?: number };
-        };
-        if (parsed.result) {
-          rawOutput = parsed.result;
-          summary = parsed.result.slice(0, 240);
-        } else if (parsed.summary) {
-          rawOutput = parsed.summary;
-          summary = parsed.summary.slice(0, 240);
+      const claudeRes = parseClaudeJsonOutput(res.stdout);
+      if (claudeRes.parsedAny) {
+        if (claudeRes.text !== undefined) {
+          rawOutput = claudeRes.text;
+          summary = claudeRes.text.slice(0, 240);
         }
-        inputTokens = parsed.usage?.input_tokens ?? 0;
-        outputTokens = parsed.usage?.output_tokens ?? 0;
-        if (parsed.is_error) {
-          reportedError = (parsed.result ?? parsed.summary ?? "CLI agent reported is_error=true").slice(0, 400);
-        }
-        if (Array.isArray(parsed.permission_denials) && parsed.permission_denials.length > 0) {
-          permissionDenials = parsed.permission_denials.map((d) => d.tool_name ?? "unknown");
-        }
-      } catch {
+        inputTokens = claudeRes.inputTokens;
+        outputTokens = claudeRes.outputTokens;
+        reportedCostUsd = claudeRes.costUsd;
+        reportedModel = claudeRes.model;
+        if (claudeRes.error) reportedError = claudeRes.error;
+        permissionDenials = claudeRes.permissionDenials;
+      } else {
         const firstLine = res.stdout.trim().split("\n").pop();
         if (firstLine) summary = firstLine.slice(0, 240);
       }
@@ -635,7 +746,8 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
       rawOutput,
       changes,
       tokensUsed: { input: inputTokens, output: outputTokens },
-      model: input.config.model ?? this.name,
+      ...(reportedCostUsd !== undefined ? { costUsd: reportedCostUsd } : {}),
+      model: input.config.model ?? reportedModel ?? this.name,
     };
   }
 }

@@ -135,6 +135,16 @@
         "root": {
           "type": "string"
         },
+        "workspace_mode": {
+          "type": "string",
+          "enum": [
+            "worktree",
+            "clone"
+          ]
+        },
+        "runtime_bin": {
+          "type": "string"
+        },
         "image": {
           "type": "string"
         },
@@ -552,6 +562,14 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 20
+        },
+        "max_wall_time_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_files_changed": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },

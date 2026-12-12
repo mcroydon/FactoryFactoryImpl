@@ -531,4 +531,107 @@ blueprint:
       await fs.rm(ofsDir, { recursive: true, force: true });
     }
   });
+
+  it("runs OFS-compatible SHA-pinned `ffimpl bench` across variants and serves scorecards in `/api/benchmarks`", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-bench-cli-"));
+    try {
+      await execFileAsync("git", ["init", "-b", "main"], { cwd: tmpDir });
+      await execFileAsync("git", ["config", "user.email", "bench@ffimpl.local"], { cwd: tmpDir });
+      await execFileAsync("git", ["config", "user.name", "FFImpl Bench"], { cwd: tmpDir });
+      await fs.writeFile(path.join(tmpDir, "README.md"), "# Bench Repo\n", "utf8");
+      await fs.writeFile(
+        path.join(tmpDir, "factory.yml"),
+        `apiVersion: ffimpl/v1alpha1
+name: bench-demo
+backlog:
+  plugin: local-jsonl
+  path: backlog.jsonl
+repo:
+  plugin: local-git
+  path: .
+  default_branch: main
+sandbox:
+  plugin: git-worktree
+  cleanup: true
+workers:
+  coder:
+    plugin: coding-agent
+    model: mock-sonnet
+target:
+  plugin: local-release
+  path: releases
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: release
+    target: default
+`,
+        "utf8"
+      );
+      await fs.mkdir(path.join(tmpDir, "benchmarks", "tasks"), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, "benchmarks", "suite.yaml"),
+        `name: smoke-suite\nbaseCommit: HEAD\ntasks:\n  - tasks/t1.yaml\n`,
+        "utf8"
+      );
+      await fs.writeFile(
+        path.join(tmpDir, "benchmarks", "tasks", "t1.yaml"),
+        `id: t1\ntitle: Add smoke module\nprompt: Create src/t1.js\nverifyCommand: "node -e \\"process.exit(0)\\""\n`,
+        "utf8"
+      );
+      await execFileAsync("git", ["add", "."], { cwd: tmpDir });
+      await execFileAsync("git", ["commit", "-m", "initial"], { cwd: tmpDir });
+
+      const benchRes = await runCli([
+        "bench",
+        tmpDir,
+        "--models",
+        "mock-sonnet,mock-opus",
+        "--format",
+        "json",
+      ]);
+      const jsonStart = benchRes.stdout.indexOf("{");
+      assert.ok(jsonStart >= 0, "expected JSON benchmark output");
+      const parsed = JSON.parse(benchRes.stdout.slice(jsonStart)) as {
+        suiteName: string;
+        summaries: Array<{ label: string; passed: number; total: number }>;
+      };
+      assert.equal(parsed.suiteName, "smoke-suite");
+      assert.equal(parsed.summaries.length, 2);
+      assert.equal(parsed.summaries[0].passed, 1);
+      assert.equal(parsed.summaries[1].passed, 1);
+
+      // Verify saved benchmark scorecard is exposed by Live Inspector `/api/benchmarks`
+      const loaded = await loadFactoryConfig(tmpDir);
+      const { store, backend, location } = createStateStore(loaded.config, loaded.baseDir);
+      const ui = createFactoryUiApp({
+        config: loaded.config,
+        baseDir: loaded.baseDir,
+        registry: createDefaultPluginRegistry(),
+        stateStore: store,
+        stateBackend: backend,
+        stateLocation: location,
+      });
+      try {
+        let status = 200;
+        let body = "";
+        await ui.handleRequest(
+          { method: "GET", url: "/api/benchmarks", headers: {}, on: () => undefined } as unknown as import("node:http").IncomingMessage,
+          {
+            writeHead: (c: number) => { status = c; },
+            write: (chunk: string) => { body += chunk; },
+            end: (chunk?: string) => { if (chunk) body += chunk; },
+          } as unknown as import("node:http").ServerResponse
+        );
+        assert.equal(status, 200);
+        const data = JSON.parse(body) as { benchmarks: Array<{ suiteName: string }> };
+        assert.equal(data.benchmarks.length, 1);
+        assert.equal(data.benchmarks[0].suiteName, "smoke-suite");
+      } finally {
+        ui.dispose();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

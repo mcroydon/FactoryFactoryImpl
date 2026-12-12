@@ -495,6 +495,25 @@ export class AcpWorkerPlugin implements WorkerPlugin {
         if (content?.type === "text" && typeof content.text === "string") {
           assistantChunks.push(content.text);
         }
+      } else if (updateType === "tool_call" || updateType === "tool_call_update") {
+        const title = String(update.title ?? update.toolCallId ?? "tool");
+        const kind = String(update.kind ?? updateType);
+        const status = typeof update.status === "string" ? ` (${update.status})` : "";
+        const firstLoc = Array.isArray(update.locations)
+          ? (update.locations[0] as { path?: string } | undefined)?.path
+          : undefined;
+        ctx.onProgress?.({
+          kind: updateType,
+          tool: kind,
+          path: firstLoc,
+          message: `${title}${status}`,
+        });
+      } else if (updateType === "plan") {
+        const entries = Array.isArray(update.entries) ? update.entries.length : 0;
+        ctx.onProgress?.({
+          kind: "plan",
+          message: `Updated execution plan (${entries} step${entries === 1 ? "" : "s"})`,
+        });
       } else if (updateType === "usage" || update.usage) {
         recordUsage(update.usage ?? update);
       }
@@ -582,7 +601,7 @@ export class AcpWorkerPlugin implements WorkerPlugin {
         clientInfo: {
           name: "ffimpl",
           title: "FactoryFactoryImpl",
-          version: "0.2.7",
+          version: "0.2.8",
         },
       });
 

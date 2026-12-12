@@ -61,6 +61,8 @@ budgets:
   max_cost_usd_per_run: 5.00
   max_cost_usd_per_day: 10.00
   max_consecutive_failures: 3
+  max_wall_time_ms: 900000
+  max_files_changed: 25
 backlog:
   plugin: github-issues
   repo: mcroydon/linkrot-patrol
@@ -71,6 +73,7 @@ repo:
   default_branch: main
 sandbox:
   plugin: docker
+  workspace_mode: clone
   image: node:26-alpine
   network: none
 workers:
@@ -129,6 +132,15 @@ const SAMPLE_TRACE_JSONL = [
     subject: "GH-37",
     time: "2026-12-11T16:10:03.000Z",
     data: { stage: "code", workerId: "coder", plugin: "claude-code", attempt: 1, "gen_ai.request.model": "claude-sonnet-4-5" },
+  },
+  {
+    specversion: "1.0",
+    id: "ev-3b",
+    source: "factory://linkrot-patrol",
+    type: "factory.worker.progress",
+    subject: "GH-37",
+    time: "2026-12-11T16:10:15.000Z",
+    data: { workerId: "coder", kind: "tool_call", tool: "write_file", path: "action.yml", message: "write_file action.yml (completed)" },
   },
   {
     specversion: "1.0",
@@ -285,6 +297,8 @@ function summarizeTraceEvent(ev: FactoryCloudEvent): { badge: string; tone: stri
       return { badge: "CLAIM", tone: "info", text: `${String(d.issueId ?? "")} — ${String(d.title ?? "")}` };
     case "factory.worker.invoked":
       return { badge: "WORKER", tone: "purple", text: `${String(d.workerId ?? "")} (${String(d["gen_ai.request.model"] ?? d.plugin ?? "")}) attempt ${String(d.attempt ?? 1)}` };
+    case "factory.worker.progress":
+      return { badge: "STEP", tone: "info", text: `${String(d.workerId ?? "")}: ${String(d.message ?? d.tool ?? d.kind ?? "progress")}` };
     case "factory.worker.completed":
       return { badge: "RESULT", tone: "purple", text: String(d.summary ?? "") };
     case "factory.gate.evaluated":

@@ -401,6 +401,7 @@ export class FactoryEngine {
       totalTokensUsed: 0,
       totalCostUsd: 0,
       totalStageExecutions: 0,
+      startedAtMs: Date.now(),
     };
 
     const processedIds = new Set<string>();
@@ -543,6 +544,16 @@ export class FactoryEngine {
       }
 
       while (!mainUnhealthy && !haltedReason && outcomes.length < issueLimit) {
+        if (
+          budgets.max_wall_time_ms !== undefined &&
+          Date.now() - state.startedAtMs >= budgets.max_wall_time_ms
+        ) {
+          halt(
+            "wall_time",
+            `Run wall-clock budget exceeded (${Date.now() - state.startedAtMs}ms >= ${budgets.max_wall_time_ms}ms)`
+          );
+          break;
+        }
         if (state.totalTokensUsed >= budgets.max_tokens_per_run) {
           halt("run_tokens", `Run token budget reached (${state.totalTokensUsed} >= ${budgets.max_tokens_per_run})`);
           break;
@@ -747,12 +758,19 @@ export class FactoryEngine {
     issue: Issue,
     ctx: PluginContext,
     bus: EventBus,
-    state: { totalTokensUsed: number; totalCostUsd: number; totalStageExecutions: number },
+    state: {
+      totalTokensUsed: number;
+      totalCostUsd: number;
+      totalStageExecutions: number;
+      startedAtMs?: number;
+    },
     budgets: {
       max_tokens_per_run: number;
       max_issues_per_run: number;
       max_stage_executions: number;
       max_cost_usd_per_run?: number;
+      max_wall_time_ms?: number;
+      max_files_changed?: number;
     },
     releases: ReleaseArtifact[]
   ): Promise<IssueRunOutcome> {
@@ -816,6 +834,15 @@ export class FactoryEngine {
           break;
         }
         if (
+          budgets.max_wall_time_ms !== undefined &&
+          state.startedAtMs !== undefined &&
+          Date.now() - state.startedAtMs >= budgets.max_wall_time_ms
+        ) {
+          finalStatus = "blocked";
+          finalReason = `Run budget exceeded: max_wall_time_ms (${budgets.max_wall_time_ms}ms)`;
+          break;
+        }
+        if (
           budgets.max_cost_usd_per_run !== undefined &&
           state.totalCostUsd >= budgets.max_cost_usd_per_run
         ) {
@@ -841,11 +868,14 @@ export class FactoryEngine {
             bus
           );
           const tok = workerResult.tokensUsed.input + workerResult.tokensUsed.output;
-          const cost = estimateCostUsd(
-            workerResult.model ?? this.config.workers[stage.worker]?.model,
-            workerResult.tokensUsed.input,
-            workerResult.tokensUsed.output
-          );
+          const cost =
+            typeof workerResult.costUsd === "number" && Number.isFinite(workerResult.costUsd)
+              ? workerResult.costUsd
+              : estimateCostUsd(
+                  workerResult.model ?? this.config.workers[stage.worker]?.model,
+                  workerResult.tokensUsed.input,
+                  workerResult.tokensUsed.output
+                );
           tokensSpentOnIssue += tok;
           costSpentOnIssue += cost;
           state.totalTokensUsed += tok;
@@ -861,6 +891,16 @@ export class FactoryEngine {
               break;
             }
             workspace = await repoPlugin.applyChanges(this.config.repo, ctx, workspace, workerResult.changes);
+            if (
+              budgets.max_files_changed !== undefined &&
+              workspace.changes.length > budgets.max_files_changed
+            ) {
+              const reason = `Blast-radius budget exceeded: max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
+              bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
+              finalStatus = "blocked";
+              finalReason = reason;
+              break;
+            }
           }
           if (workerResult.summary) {
             priorNotes.push(`[${stage.worker}] ${workerResult.summary}`);
@@ -921,11 +961,14 @@ export class FactoryEngine {
               bus
             );
             const tok = res.tokensUsed.input + res.tokensUsed.output;
-            const cost = estimateCostUsd(
-              res.model ?? this.config.workers[memberId]?.model,
-              res.tokensUsed.input,
-              res.tokensUsed.output
-            );
+            const cost =
+              typeof res.costUsd === "number" && Number.isFinite(res.costUsd)
+                ? res.costUsd
+                : estimateCostUsd(
+                    res.model ?? this.config.workers[memberId]?.model,
+                    res.tokensUsed.input,
+                    res.tokensUsed.output
+                  );
             tokensSpentOnIssue += tok;
             costSpentOnIssue += cost;
             state.totalTokensUsed += tok;
@@ -938,6 +981,13 @@ export class FactoryEngine {
                 break;
               }
               workspace = await repoPlugin.applyChanges(this.config.repo, ctx, workspace, res.changes);
+              if (
+                budgets.max_files_changed !== undefined &&
+                workspace.changes.length > budgets.max_files_changed
+              ) {
+                teamFailedReason = `Blast-radius budget exceeded: max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
+                break;
+              }
             }
             if (res.summary) {
               priorNotes.push(`[${memberId}] ${res.summary}`);
@@ -1038,11 +1088,14 @@ export class FactoryEngine {
                         bus
                       );
                       const tok = wres.tokensUsed.input + wres.tokensUsed.output;
-                      const cost = estimateCostUsd(
-                        wres.model ?? this.config.workers[wid]?.model,
-                        wres.tokensUsed.input,
-                        wres.tokensUsed.output
-                      );
+                      const cost =
+                        typeof wres.costUsd === "number" && Number.isFinite(wres.costUsd) && wres.costUsd >= 0
+                          ? wres.costUsd
+                          : estimateCostUsd(
+                              wres.model ?? this.config.workers[wid]?.model,
+                              wres.tokensUsed.input,
+                              wres.tokensUsed.output
+                            );
                       tokensSpentOnIssue += tok;
                       costSpentOnIssue += cost;
                       state.totalTokensUsed += tok;
@@ -1330,6 +1383,26 @@ export class FactoryEngine {
       issue.id
     );
 
+    const workerCtx: PluginContext = {
+      ...ctx,
+      onProgress: (progress) => {
+        bus.emit(
+          "factory.worker.progress",
+          {
+            workerId,
+            plugin: workerCfg.plugin,
+            attempt,
+            kind: progress.kind,
+            message: progress.message,
+            ...(progress.tool ? { tool: progress.tool } : {}),
+            ...(progress.path ? { path: progress.path } : {}),
+            ...(progress.metadata ?? {}),
+          },
+          issue.id
+        );
+      },
+    };
+
     const res = await workerPlugin.execute(
       {
         issue,
@@ -1341,14 +1414,17 @@ export class FactoryEngine {
         workerId,
         config: workerCfg,
       },
-      ctx
+      workerCtx
     );
 
-    const costUsd = estimateCostUsd(
-      res.model ?? workerCfg.model,
-      res.tokensUsed.input,
-      res.tokensUsed.output
-    );
+    const costUsd =
+      typeof res.costUsd === "number" && Number.isFinite(res.costUsd)
+        ? res.costUsd
+        : estimateCostUsd(
+            res.model ?? workerCfg.model,
+            res.tokensUsed.input,
+            res.tokensUsed.output
+          );
 
     bus.emit(
       "factory.worker.completed",
@@ -2338,11 +2414,14 @@ export class FactoryEngine {
       );
 
       tokensUsed = workerRes.tokensUsed.input + workerRes.tokensUsed.output;
-      costUsd = estimateCostUsd(
-        workerRes.model ?? workerCfg.model,
-        workerRes.tokensUsed.input,
-        workerRes.tokensUsed.output
-      );
+      costUsd =
+        typeof workerRes.costUsd === "number" && Number.isFinite(workerRes.costUsd)
+          ? workerRes.costUsd
+          : estimateCostUsd(
+              workerRes.model ?? workerCfg.model,
+              workerRes.tokensUsed.input,
+              workerRes.tokensUsed.output
+            );
 
       bus.emit("factory.worker.completed", {
         stage: "scout",

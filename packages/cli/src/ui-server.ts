@@ -420,6 +420,14 @@ function renderInspectorHtml(factoryName: string, csrfToken: string, actionsEnab
             <span class="muted">No outcomes recorded yet.</span>
           </div>
         </section>
+
+        <section class="panel" id="bench-panel" style="display:none">
+          <div class="panel-head">
+            <span>Benchmark Scorecards</span>
+            <span class="muted" id="bench-meta"></span>
+          </div>
+          <div class="panel-body" id="bench-body"></div>
+        </section>
       </div>
     </div>
   </main>
@@ -444,6 +452,7 @@ function renderInspectorHtml(factoryName: string, csrfToken: string, actionsEnab
         case "factory.stage.started": return { label: "STAGE", cls: "info", text: (d.stage || "") + " (attempt " + (d.attempt || 1) + ")" };
         case "factory.stage.completed": return { label: d.passed ? "STAGE OK" : "RETRY", cls: d.passed ? "green" : "amber", text: (d.stage || "") + (d.reason ? ": " + d.reason : "") };
         case "factory.worker.invoked": return { label: "WORKER", cls: "purple", text: (d.workerId || "") + " (" + (d["gen_ai.request.model"] || d.plugin || "") + ") attempt " + (d.attempt || 1) };
+        case "factory.worker.progress": return { label: "STEP", cls: "info", text: (d.tool || d.kind || "progress") + ": " + (d.message || "") };
         case "factory.worker.completed": return { label: "RESULT", cls: "purple", text: d.summary || "" };
         case "factory.gate.evaluated": return { label: d.passed ? "PASS" : d.needsHuman ? "HUMAN" : "FAIL", cls: d.passed ? "green" : d.needsHuman ? "amber" : "red", text: (d.gateId || "") + ": " + (d.reason || "") };
         case "factory.retry.triggered": return { label: "RETRY", cls: "amber", text: (d.fromStage || "") + " -> " + (d.toStage || "") + " (#" + (d.retryCount || 1) + ")" };
@@ -726,6 +735,23 @@ function renderInspectorHtml(factoryName: string, csrfToken: string, actionsEnab
       document.querySelectorAll("#history-body tr[data-issue]").forEach(tr => {
         tr.addEventListener("click", () => openIssueDrawer(tr.getAttribute("data-issue")));
       });
+
+      const benches = snap.benchmarks || [];
+      const benchPanel = document.getElementById("bench-panel");
+      if (benches.length > 0) {
+        benchPanel.style.display = "block";
+        const latest = benches[0];
+        document.getElementById("bench-meta").textContent = latest.suiteName + " (" + benches.length + " run" + (benches.length === 1 ? "" : "s") + ")";
+        document.getElementById("bench-body").innerHTML =
+          '<table><thead><tr><th>Variant</th><th>Pass</th><th>Avg Time</th><th>$/Solved</th></tr></thead><tbody>' +
+          (latest.summaries || []).map(s =>
+            '<tr><td class="mono">' + esc(s.label) + '</td><td class="mono">' + esc(s.passed + '/' + s.total + ' (' + s.passRate + '%)') +
+            '</td><td class="mono">' + ((s.avgWallTimeMs || 0) / 1000).toFixed(1) + 's</td><td class="mono">' +
+            (s.costPerSolvedUsd !== null && s.costPerSolvedUsd !== undefined ? '$' + Number(s.costPerSolvedUsd).toFixed(4) : '—') + '</td></tr>'
+          ).join("") + '</tbody></table>';
+      } else {
+        benchPanel.style.display = "none";
+      }
     }
 
     async function refreshBacklog() {
@@ -853,12 +879,36 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
   const eventsPath = path.join(factoryDir, "events.jsonl");
   const runsDir = path.join(factoryDir, "runs");
   const artifactsDir = path.join(factoryDir, "artifacts");
+  const benchDir = path.join(factoryDir, "bench");
   const graph = buildFactoryGraph(options.config);
+
+  const listBenchmarks = async (): Promise<Array<Record<string, unknown>>> => {
+    try {
+      const files = (await fs.readdir(benchDir))
+        .filter((f) => f.endsWith(".json"))
+        .sort()
+        .reverse()
+        .slice(0, 10);
+      const reports: Array<Record<string, unknown>> = [];
+      for (const f of files) {
+        try {
+          const raw = await fs.readFile(path.join(benchDir, f), "utf8");
+          reports.push(JSON.parse(raw) as Record<string, unknown>);
+        } catch {
+          // skip unreadable report
+        }
+      }
+      return reports;
+    } catch {
+      return [];
+    }
+  };
 
   const buildSnapshot = async () => {
     const state = await options.stateStore.load(options.config.name);
     const events = await readEventsJsonl(eventsPath);
     const savedRuns = await listSavedRuns(runsDir);
+    const benchmarks = await listBenchmarks();
     return {
       factoryName: options.config.name,
       stateBackend: options.stateBackend,
@@ -873,6 +923,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       failStreak: countRecentConsecutiveFailures(state),
       events,
       savedRuns,
+      benchmarks,
     };
   };
 
@@ -942,6 +993,15 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     if (method === "GET" && reqUrl.pathname === "/api/runs") {
       try {
         json(res, 200, { runs: await listSavedRuns(runsDir) });
+      } catch (err) {
+        json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (method === "GET" && reqUrl.pathname === "/api/benchmarks") {
+      try {
+        json(res, 200, { benchmarks: await listBenchmarks() });
       } catch (err) {
         json(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }

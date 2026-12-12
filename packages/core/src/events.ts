@@ -29,6 +29,7 @@ export type FactoryEventType =
   | "factory.stage.started"
   | "factory.stage.completed"
   | "factory.worker.invoked"
+  | "factory.worker.progress"
   | "factory.worker.completed"
   | "factory.gate.evaluated"
   | "factory.retry.triggered"

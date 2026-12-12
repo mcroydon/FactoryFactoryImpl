@@ -235,12 +235,12 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     primitives: {
       backlog: { level: "native", note: "Pluggable ledger with dependency queues (JSONL, GitHub `Depends on #N`, Linear `blocks`) + read-only `ffimpl scout`." },
       repo: { level: "native", note: "Auto-loads AGENTS.md, SKILL.md, ROADMAP.md, and Backstage catalog-info.yaml." },
-      sandbox: { level: "native", note: "Per-issue git worktree or hardened read-only Docker container + auto-rebase & mutex merge queue." },
-      workers: { level: "native", note: "Shell, LLM + stdio MCP loops, CLI harnesses (Claude/Codex/Gemini/Pi), ACP (OpenCode/Goose/Copilot/Cursor/Gemini), and Teams." },
+      sandbox: { level: "native", note: "Per-issue git worktree or self-contained shallow clone (`workspace_mode: clone`) + Docker, rootless Podman, or macOS `apple-container`." },
+      workers: { level: "native", note: "Shell, LLM + stdio MCP loops, CLI harnesses (Claude/Codex/Gemini/Pi with exact USD cost), ACP (OpenCode/Goose/Copilot/Cursor/Gemini), and Teams." },
       pipeline: { level: "native", note: "Implicit DAG with bounded on_fail cycles, post_merge stages, SQLite/JSON state, and DOT / Mermaid export." },
-      gates: { level: "native", note: "Shell CI, containerized hidden holdout suites, policy caps, roadmap-aware LLM rubric judge, async human gates." },
+      gates: { level: "native", note: "Shell CI, containerized hidden holdout suites, policy & blast-radius caps, LLM rubric judge, async human gates, and SHA-pinned `ffimpl bench`." },
       target: { level: "native", note: "Local releases, GitHub Draft/Ready PRs (`ffimpl merge`, L4 `merge_policy`, L5 `auto_merge`), or JSON-RPC targets." },
-      probes: { level: "native", note: "Outer & post-merge probes (`ffimpl probe`), CloudEvents/OTLP, 24h circuit breakers, and `ffimpl ui` Live Inspector." },
+      probes: { level: "native", note: "Outer & post-merge probes (`ffimpl probe`), CloudEvents/OTLP + live ACP step streaming, 24h circuit breakers, and `ffimpl ui` Live Inspector & Scorecards." },
     },
   },
 ];

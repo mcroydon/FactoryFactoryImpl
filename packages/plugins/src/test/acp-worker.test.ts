@@ -154,6 +154,20 @@ async function handleAgentRequest(msg) {
     });
 
     if (editPerm.outcome.optionId === "allow") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-edit",
+            kind: "edit",
+            title: "Write src/hello.js",
+            locations: [{ path: "src/hello.js" }],
+          },
+        },
+      });
       await callClient("fs/write_text_file", {
         path: "src/hello.js",
         content: \`export const greeting = "hello from acp (\${sawModel})";\\n\`,
@@ -330,7 +344,8 @@ describe("@ffimpl/plugins (ACP — Agent Client Protocol worker & presets)", () 
         },
       };
 
-      // 1) Normal edit run via AcpWorkerPlugin
+      // 1) Normal edit run via AcpWorkerPlugin (including live progress callback)
+      const progressEvents: Array<{ kind: string; tool?: string; path?: string; message: string }> = [];
       const res = await acpWorker.execute(
         {
           workerId: "coder",
@@ -352,8 +367,9 @@ describe("@ffimpl/plugins (ACP — Agent Client Protocol worker & presets)", () 
           skills: [],
           priorNotes: [],
         },
-        baseCtx
+        { ...baseCtx, onProgress: (p) => progressEvents.push(p) }
       );
+      assert.ok(progressEvents.some((p) => p.kind === "tool_call" && p.path === "src/hello.js"));
 
       assert.equal(res.tokensUsed.input, 250);
       assert.equal(res.tokensUsed.output, 90);

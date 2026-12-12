@@ -8,14 +8,21 @@ import {
   exportGraphToMermaid,
   extractIssueIdPrefix,
   FactoryEngine,
+  formatBenchmarkMarkdown,
   generateFactoryJsonSchema,
   MemoryStateStore,
+  parseBenchmarkSuiteYaml,
+  parseBenchmarkTaskYaml,
+  parseBenchmarkVariants,
   parseFactoryYaml,
   parseIssueDependencies,
   parseScoutProposals,
   resolveUnmetDependencies,
+  summarizeBenchmarkResults,
   VirtualFactoryWorld,
   createVirtualPluginRegistry,
+  type FactoryCloudEvent,
+  type WorkerPlugin,
 } from "../index.js";
 
 describe("@ffimpl/core", () => {
@@ -854,5 +861,233 @@ pipeline:
     assert.equal(report.outcomes.length, 1);
     assert.equal(report.outcomes[0].issueId, "GH-42");
     assert.equal(world.issues.find((i) => i.id === "GH-10")?.status, "todo");
+  });
+
+  it("honors exact WorkerResult.costUsd, emits factory.worker.progress, and enforces max_files_changed and max_wall_time_ms", async () => {
+    // 1. Exact costUsd + live progress emission
+    const cfg = defineFactory({
+      name: "exact-cost-progress",
+      backlog: { plugin: "memory" },
+      repo: { plugin: "memory" },
+      workers: { coder: { plugin: "progress-worker", model: "claude-sonnet-4-6" } },
+      gates: { ci: { plugin: "shell", command: "npm test" } },
+      target: { plugin: "memory" },
+      budgets: { max_files_changed: 3, max_wall_time_ms: 60_000 },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "ci" },
+        { stage: "deploy", target: "default" },
+      ],
+    });
+
+    const world = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      files: { "src/app.ts": "export const ok = false;\n" },
+      issues: [{ id: "ISS-1", title: "Small fix", description: "Fix one file", status: "todo" }],
+    });
+    const reg = createVirtualPluginRegistry(world);
+    const progressWorker: WorkerPlugin = {
+      name: "progress-worker",
+      async execute(_input, ctx) {
+        ctx.onProgress?.({
+          kind: "tool_call",
+          message: "edit src/app.ts",
+          tool: "write_file",
+          path: "src/app.ts",
+        });
+        return {
+          summary: "Fixed app.ts",
+          changes: [{ path: "src/app.ts", action: "modify", content: "export const ok = true;\n", linesAdded: 1, linesRemoved: 1 }],
+          tokensUsed: { input: 10_000, output: 2_000 },
+          costUsd: 0.0425,
+          model: "claude-sonnet-4-6",
+        };
+      },
+    };
+    reg.registerWorker(progressWorker);
+
+    const events: FactoryCloudEvent[] = [];
+    const engine = new FactoryEngine(cfg, reg);
+    const report = await engine.run({ onEvent: (e) => events.push(e) });
+    assert.equal(report.outcomes[0].finalStatus, "done");
+    // Exact costUsd (0.0425) overrides token heuristic (which would be 0.06)
+    assert.equal(Number(report.outcomes[0].costUsd.toFixed(4)), 0.0425);
+    assert.equal(Number(report.totalCostUsd.toFixed(4)), 0.0425);
+    const progressEv = events.find((e) => e.type === "factory.worker.progress");
+    assert.ok(progressEv, "expected factory.worker.progress event");
+    assert.equal(progressEv.data.kind, "tool_call");
+    assert.equal(progressEv.data.message, "edit src/app.ts");
+
+    // 2. budgets.max_files_changed trips blast-radius cap
+    const blastCfg = defineFactory({
+      name: "blast-radius",
+      backlog: { plugin: "memory" },
+      repo: { plugin: "memory" },
+      workers: { noisy: { plugin: "noisy-worker" } },
+      gates: {},
+      target: { plugin: "memory" },
+      budgets: { max_files_changed: 2 },
+      pipeline: [
+        { stage: "code", worker: "noisy" },
+        { stage: "deploy", target: "default" },
+      ],
+    });
+    const world2 = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      files: {},
+      issues: [{ id: "ISS-2", title: "Too wide", description: "Touch 3 files", status: "todo" }],
+    });
+    const reg2 = createVirtualPluginRegistry(world2);
+    reg2.registerWorker({
+      name: "noisy-worker",
+      async execute() {
+        return {
+          summary: "Modified 3 files",
+          changes: [
+            { path: "a.ts", action: "create", content: "a", linesAdded: 1, linesRemoved: 0 },
+            { path: "b.ts", action: "create", content: "b", linesAdded: 1, linesRemoved: 0 },
+            { path: "c.ts", action: "create", content: "c", linesAdded: 1, linesRemoved: 0 },
+          ],
+          tokensUsed: { input: 100, output: 50 },
+        };
+      },
+    });
+    const blastReport = await new FactoryEngine(blastCfg, reg2).run();
+    assert.equal(blastReport.outcomes[0].finalStatus, "blocked");
+    assert.match(blastReport.outcomes[0].reason ?? "", /max_files_changed/);
+
+    // 3. budgets.max_wall_time_ms trips wall-clock cap
+    const wallCfg = defineFactory({
+      name: "wall-time",
+      backlog: { plugin: "memory" },
+      repo: { plugin: "memory" },
+      workers: { slow: { plugin: "slow-worker" } },
+      gates: {},
+      target: { plugin: "memory" },
+      budgets: { max_wall_time_ms: 15 },
+      pipeline: [
+        { stage: "code", worker: "slow" },
+        { stage: "deploy", target: "default" },
+      ],
+    });
+    const world3 = new VirtualFactoryWorld({
+      scenario: "apprentice",
+      files: {},
+      issues: [{ id: "ISS-3", title: "Slow", description: "Sleeps past wall time", status: "todo" }],
+    });
+    const reg3 = createVirtualPluginRegistry(world3);
+    reg3.registerWorker({
+      name: "slow-worker",
+      async execute() {
+        await new Promise((r) => setTimeout(r, 40));
+        return {
+          summary: "Done slowly",
+          changes: [{ path: "x.ts", action: "create", content: "x", linesAdded: 1, linesRemoved: 0 }],
+          tokensUsed: { input: 10, output: 10 },
+        };
+      },
+    });
+    const wallReport = await new FactoryEngine(wallCfg, reg3).run();
+    assert.equal(wallReport.outcomes[0].finalStatus, "blocked");
+    assert.match(wallReport.outcomes[0].reason ?? "", /max_wall_time_ms/);
+  });
+
+  it("parses OFS benchmark suites/tasks, expands variants, summarizes scorecards, and renders Markdown", () => {
+    const suite = parseBenchmarkSuiteYaml(`
+name: core-regression
+description: Replay real fixes
+tasks:
+  - ./tasks/fix-null.yaml
+`);
+    assert.equal(suite.name, "core-regression");
+    assert.deepEqual(suite.tasks, ["./tasks/fix-null.yaml"]);
+
+    const task = parseBenchmarkTaskYaml(
+      `
+id: fix-null
+title: Fix null dereference
+prompt: Guard against null user in parseSession()
+baseCommit: abc1234
+verifyCommand: npm test
+scorers:
+  - code-quality
+`,
+      "fallback"
+    );
+    assert.equal(task.id, "fix-null");
+    assert.equal(task.baseCommit, "abc1234");
+    assert.equal(task.verifyCommand, "npm test");
+    assert.deepEqual(task.scorers, ["code-quality"]);
+
+    const variants = parseBenchmarkVariants({
+      compare: "claude-code:claude-sonnet-4-6,opencode",
+      models: "claude-opus-4-6",
+      defaultWorkerPlugin: "claude-code",
+    });
+    assert.equal(variants.length, 3);
+    assert.equal(variants[0].workerPlugin, "claude-code");
+    assert.equal(variants[0].model, "claude-sonnet-4-6");
+    assert.equal(variants[1].workerPlugin, "opencode");
+    assert.equal(variants[2].model, "claude-opus-4-6");
+
+    const results = [
+      {
+        taskId: "t1",
+        taskTitle: "T1",
+        variantId: variants[0].id,
+        baseCommit: "abc1234",
+        passed: true,
+        finalStatus: "done",
+        attempts: 1,
+        wallTimeMs: 1200,
+        tokensUsed: 1000,
+        costUsd: 0.02,
+      },
+      {
+        taskId: "t2",
+        taskTitle: "T2",
+        variantId: variants[0].id,
+        baseCommit: "abc1234",
+        passed: true,
+        finalStatus: "done",
+        attempts: 2,
+        wallTimeMs: 800,
+        tokensUsed: 500,
+        costUsd: 0.01,
+      },
+      {
+        taskId: "t1",
+        taskTitle: "T1",
+        variantId: variants[1].id,
+        baseCommit: "abc1234",
+        passed: false,
+        finalStatus: "blocked",
+        attempts: 1,
+        wallTimeMs: 2500,
+        tokensUsed: 1200,
+        costUsd: 0.015,
+        reason: "Tests failed",
+      },
+    ];
+    const summaries = summarizeBenchmarkResults([variants[0], variants[1]], results);
+    assert.equal(summaries[0].passRate, 100);
+    assert.equal(summaries[0].totalCostUsd, 0.03);
+    assert.equal(summaries[1].passRate, 0);
+    const md = formatBenchmarkMarkdown({
+      benchId: "bench-test-1",
+      suiteName: suite.name,
+      factoryName: "test-factory",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      variants: [variants[0], variants[1]],
+      tasks: [
+        { id: "t1", title: "T1", baseCommit: "abc1234" },
+        { id: "t2", title: "T2", baseCommit: "abc1234" },
+      ],
+      results,
+      summaries,
+    });
+    assert.match(md, /core-regression/);
+    assert.match(md, /100%/);
+    assert.match(md, /\$0\.0300/);
   });
 });

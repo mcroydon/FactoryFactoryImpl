@@ -15,13 +15,19 @@ import {
   TrustConfigSchema,
   VirtualFactoryWorld,
 } from "@ffimpl/core";
-import { buildDockerRunArgs, runInWorkspaceSandbox } from "../docker-sandbox.js";
+import {
+  buildDockerRunArgs,
+  isContainerSandbox,
+  resolveContainerBin,
+  runInWorkspaceSandbox,
+} from "../docker-sandbox.js";
 import {
   buildCliAgentCommand,
   CliAgentWorkerPlugin,
   DEFAULT_CLAUDE_READONLY_TOOLS,
   DEFAULT_PI_ALLOWED_TOOLS,
   DEFAULT_PI_READONLY_TOOLS,
+  parseClaudeJsonOutput,
   parsePiJsonlOutput,
   shouldContainerizeCliWorker,
 } from "../cli-agent-worker.js";
@@ -903,5 +909,82 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       })
     );
     assert.equal(errParsed.error, "API rate limit");
+  });
+
+  it("captures exact USD cost from Claude Code & Pi JSON outputs, supports podman/apple-container args, and isolates container-native shallow clones", async () => {
+    // 1) Exact Claude Code total_cost_usd + cache token accounting
+    const claudeParsed = parseClaudeJsonOutput(
+      JSON.stringify({
+        result: "Implemented fix",
+        total_cost_usd: 0.0842,
+        usage: { input_tokens: 400, cache_read_input_tokens: 1200, output_tokens: 150 },
+        modelUsage: { "claude-sonnet-4-5": { costUSD: 0.0842 } },
+      })
+    );
+    assert.equal(claudeParsed.costUsd, 0.0842);
+    assert.equal(claudeParsed.inputTokens, 1600);
+    assert.equal(claudeParsed.outputTokens, 150);
+    assert.equal(claudeParsed.model, "claude-sonnet-4-5");
+
+    // 2) Exact Pi JSONL usage.cost.total summation
+    const piCost = parsePiJsonlOutput(
+      [
+        JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "step 1" }], usage: { input: 100, output: 20, cost: { total: 0.003 } } },
+        }),
+        JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "done" }], usage: { input: 200, output: 40, cost: { total: 0.007 } } },
+        }),
+      ].join("\n")
+    );
+    assert.equal(piCost.costUsd, 0.01);
+
+    // 3) Podman & macOS Apple container sandbox backends
+    const podmanCfg = { plugin: "podman", image: "node:26-alpine", network: "none" as const, workdir: "/workspace", read_only: true, cleanup: true };
+    const appleCfg = { plugin: "apple-container", image: "node:26-alpine", network: "none" as const, workdir: "/workspace", read_only: true, cleanup: true };
+    assert.equal(isContainerSandbox(podmanCfg), true);
+    assert.equal(isContainerSandbox(appleCfg), true);
+    assert.equal(resolveContainerBin(podmanCfg), "podman");
+    assert.equal(resolveContainerBin(appleCfg), "container");
+    const appleArgs = buildDockerRunArgs("/tmp/ws", "npm test", appleCfg, { FOO: "bar" });
+    assert.ok(appleArgs.includes("--volume"));
+    assert.ok(appleArgs.includes("--workdir"));
+    assert.ok(!appleArgs.includes("--cap-drop=ALL"));
+
+    // 4) Container-native shallow clone workspace (real `.git/` directory inside workspace, merges cleanly back to main)
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-clone-ws-"));
+    try {
+      const repoPlugin = new LocalGitRepoPlugin();
+      const repoCfg = { plugin: "local-git", path: "./repo", default_branch: "main" };
+      const sandboxCfg = {
+        plugin: "docker",
+        workspace_mode: "clone" as const,
+        network: "none" as const,
+        workdir: "/workspace",
+        read_only: true,
+        cleanup: true,
+      };
+      const ctx = { baseDir: tmpDir, factoryName: "clone-test" };
+      const issue = { id: "ISS-9", title: "Clone test", description: "Add file", status: "in_progress" as const };
+      let ws = await repoPlugin.createWorkspace(repoCfg, sandboxCfg, ctx, issue);
+      assert.equal(ws.workspaceMode, "clone");
+      const gitStat = await fs.lstat(path.join(ws.path, ".git"));
+      assert.equal(gitStat.isDirectory(), true, "clone workspace must contain a self-contained .git directory");
+
+      ws = await repoPlugin.applyChanges(repoCfg, ctx, ws, [
+        { path: "hello.txt", content: "from clone\n", linesAdded: 1, linesRemoved: 0 },
+      ]);
+      const merged = await repoPlugin.mergeWorkspace(repoCfg, ctx, ws, issue);
+      assert.ok(merged.commitSha.length >= 6);
+      const onMain = await fs.readFile(path.join(tmpDir, "repo", "hello.txt"), "utf8");
+      assert.equal(onMain, "from clone\n");
+      await repoPlugin.cleanupWorkspace(repoCfg, sandboxCfg, ctx, ws);
+      const wsExists = await fs.access(ws.path).then(() => true).catch(() => false);
+      assert.equal(wsExists, false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

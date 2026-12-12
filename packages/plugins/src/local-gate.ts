@@ -11,7 +11,7 @@ import {
   PluginContext,
   scrubHostEnv,
 } from "@ffimpl/core";
-import { runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
 import { resolveGitHubApiBase, resolveGitHubToken } from "./github-plugin.js";
 
 const execAsync = promisify(exec);
@@ -85,7 +85,7 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
 
     let passedCount = 0;
     const failures: string[] = [];
-    const inDocker = input.workspace.sandbox?.plugin === "docker";
+    const inDocker = isContainerSandbox(input.workspace.sandbox);
     const scrub = ctx.trust?.scrub_host_env !== false;
     const baseEnv = scrub ? scrubHostEnv(process.env) : { ...process.env };
 

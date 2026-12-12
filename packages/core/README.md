@@ -5,11 +5,12 @@ Browser- and Node-safe core engine for **[FactoryFactoryImpl](https://github.com
 > [!WARNING]
 > **Early development — not suitable for production use.** `@ffimpl/core` (`v0.x`) is experimental pre-1.0 software for learning and isolated experimentation. APIs and schemas may change.
 
-- Declarative `factory.yml` parser + CDK-style `defineFactory(...)` TypeScript helper
+- Declarative `factory.yml` parser, CDK-style `defineFactory(...)` TypeScript helper, and Open Factory Spec (OFS) compatibility compiler
 - Zod validation + JSON Schema Draft 2020-12 generator
 - Implicit DAG resolution + Graphviz DOT & Mermaid exporters
-- `FactoryEngine` (`plan` / `run`, bounded retry loops, leases, Digital Twins, `trust:` guardrails, USD budget circuit breakers)
-- CNCF CloudEvents 1.0 + OpenTelemetry GenAI (`gen_ai.*`) OTLP/JSON trace builder
+- `FactoryEngine` (`plan` / `run`, bounded retry loops, dependency queues, `post_merge`, leases, Digital Twins, `trust:` guardrails, exact USD cost accounting & `max_wall_time_ms` / `max_files_changed` blast-radius caps)
+- OFS-compatible benchmark suite parser & scorecard engine (`benchmarks/suite.yaml` + `tasks/*.yaml`)
+- CNCF CloudEvents 1.0 (including `factory.worker.progress`) + OpenTelemetry GenAI (`gen_ai.*`) OTLP/JSON trace builder
 - Browser-safe `VirtualFactoryWorld` + virtual plugins for in-browser simulation
 
 ## Install

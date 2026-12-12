@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
+import { isContainerSandbox } from "./docker-sandbox.js";
 import {
   FileChange,
   Issue,
@@ -126,7 +127,7 @@ export class LocalGitRepoPlugin implements RepoPlugin {
       const { agentsMd, catalogInfo } = await this.readContext(repoConfig, ctx);
 
       const isolated = Boolean(
-        sandboxConfig && (sandboxConfig.plugin === "git-worktree" || sandboxConfig.plugin === "docker")
+        sandboxConfig && (sandboxConfig.plugin === "git-worktree" || isContainerSandbox(sandboxConfig))
       );
       const slug = issue.id.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
 
@@ -143,20 +144,41 @@ export class LocalGitRepoPlugin implements RepoPlugin {
         };
       }
 
-      const sandboxRoot = path.resolve(ctx.baseDir, sandboxConfig?.root ?? "./.factory/worktrees");
+      const workspaceMode: "worktree" | "clone" = sandboxConfig?.workspace_mode ?? "worktree";
+      const sandboxRoot = path.resolve(
+        ctx.baseDir,
+        sandboxConfig?.root ?? (workspaceMode === "clone" ? "./.factory/clones" : "./.factory/worktrees")
+      );
       await fs.mkdir(sandboxRoot, { recursive: true });
 
       const uniqueSuffix = `${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`;
       const branch = `factory/${slug}-${uniqueSuffix}`;
       const worktreeDir = path.join(sandboxRoot, `${slug}-${uniqueSuffix}`);
 
-      await runGit(repoDir, ["worktree", "add", "-b", branch, worktreeDir, defaultBranch]);
+      if (workspaceMode === "clone") {
+        // Container-native self-contained shallow clone (real `.git/` directory inside `/workspace`,
+        // zero dependency on host `.git/worktrees/*` pointers)
+        await runGit(sandboxRoot, [
+          "clone",
+          "--no-hardlinks",
+          "--depth",
+          "1",
+          "--branch",
+          defaultBranch,
+          `file://${repoDir}`,
+          worktreeDir,
+        ]);
+        await runGit(worktreeDir, ["checkout", "-b", branch]);
+      } else {
+        await runGit(repoDir, ["worktree", "add", "-b", branch, worktreeDir, defaultBranch]);
+      }
 
       return {
         id: `ws-${slug}-${uniqueSuffix}`,
         branch,
         path: worktreeDir,
         isolated: true,
+        workspaceMode,
         changes: [],
         agentsMd,
         catalogInfo,
@@ -237,6 +259,10 @@ export class LocalGitRepoPlugin implements RepoPlugin {
       }
 
       if (workspace.isolated) {
+        // For container-native clones, fetch the isolated branch back into the parent repo first
+        if (workspace.workspaceMode === "clone") {
+          await runGit(repoDir, ["fetch", workspace.path, `${workspace.branch}:${workspace.branch}`]);
+        }
         // Ensure main repo is on defaultBranch, then merge the isolated branch
         await runGit(repoDir, ["checkout", defaultBranch]);
         await runGit(repoDir, ["merge", "--no-ff", workspace.branch, "-m", `Merge ${workspace.branch} (${issue.id})`]);
@@ -258,10 +284,14 @@ export class LocalGitRepoPlugin implements RepoPlugin {
     }
     const repoDir = this.resolveRepoDir(repoConfig, ctx);
     await this.withRepoLock(repoDir, async () => {
-      try {
-        await runGit(repoDir, ["worktree", "remove", "--force", workspace.path]);
-      } catch {
+      if (workspace.workspaceMode === "clone") {
         await fs.rm(workspace.path, { recursive: true, force: true });
+      } else {
+        try {
+          await runGit(repoDir, ["worktree", "remove", "--force", workspace.path]);
+        } catch {
+          await fs.rm(workspace.path, { recursive: true, force: true });
+        }
       }
       try {
         await runGit(repoDir, ["branch", "-D", workspace.branch]);

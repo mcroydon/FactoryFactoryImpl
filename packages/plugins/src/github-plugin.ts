@@ -509,6 +509,10 @@ export class GitHubRepoPlugin implements RepoPlugin {
       if (shouldPush) {
         const remoteUrl = this.resolveCleanRemoteUrl(repoConfig);
         const authArgs = await this.buildGitAuthArgs(remoteUrl);
+        if (workspace.workspaceMode === "clone") {
+          // Point clone's origin at the clean GitHub remote URL instead of the local file:// cache
+          await runGit(workspace.path, ["remote", "set-url", "origin", remoteUrl]).catch(() => undefined);
+        }
 
         // Speculative auto-rebase: if origin/<defaultBranch> advanced while this worker ran,
         // rebase cleanly onto origin/<defaultBranch> before pushing to avoid stale-branch 409s.

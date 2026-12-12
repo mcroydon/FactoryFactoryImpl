@@ -14,7 +14,7 @@ import {
   TargetPlugin,
   WorkspaceHandle,
 } from "@ffimpl/core";
-import { runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
 
 const execAsync = promisify(exec);
 
@@ -113,7 +113,7 @@ export class LocalHealthProbePlugin implements ProbePlugin {
   async check(config: ProbeConfig, ctx: PluginContext, release: ReleaseArtifact): Promise<ProbeResult> {
     if (config.command) {
       const scrub = ctx.trust?.scrub_host_env !== false;
-      const inDocker = ctx.sandbox?.plugin === "docker";
+      const inDocker = isContainerSandbox(ctx.sandbox);
       if (inDocker && ctx.sandbox) {
         const workdir = ctx.sandbox.workdir ?? "/workspace";
         const res = await runInWorkspaceSandbox(

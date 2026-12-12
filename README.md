@@ -36,7 +36,8 @@ npx ffimpl probe                    # run outer-loop probes on main & auto-file 
 npx ffimpl scout --dry-run          # read-only discovery: propose next issues from ROADMAP/code/traces
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
-npx ffimpl ui                       # local Live Inspector UI (SSE tail of CloudEvents, topology & state)
+npx ffimpl ui                       # local Live Inspector UI (SSE tail of CloudEvents, topology, runs & benchmarks)
+npx ffimpl bench --compare claude-code,opencode --format markdown   # replay SHA-pinned OFS benchmark suite across harnesses/models
 ```
 
 ### Build & Explore This Monorepo
@@ -93,8 +94,8 @@ npm run ffimpl -- plan examples/cdk-example
 ## Monorepo Layout
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
-- `packages/plugins` — Real local `git` / `git worktree`, hardened `docker` (`node:26-alpine`), `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
+- `packages/plugins` — Real local `git` / `git worktree` / container-native shallow `clone`, hardened `docker` / rootless `podman` / macOS `apple-container` sandboxes, `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
+- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
@@ -112,9 +113,11 @@ trust:
   scrub_host_env: true                            # Strip GITHUB_TOKEN & *_SECRET from gates/workers
 
 budgets:
-  max_cost_usd_per_run: 5.00                      # Hard per-run USD circuit breaker
+  max_cost_usd_per_run: 5.00                      # Hard per-run USD circuit breaker (uses exact CLI cost when reported)
   max_cost_usd_per_day: 15.00                     # Rolling 24-hour USD cap across `run` / `watch`
   max_consecutive_failures: 3                     # Auto-pause `watch` after N consecutive failures
+  max_wall_time_ms: 900000                        # Hard wall-clock cap per run
+  max_files_changed: 25                           # Max distinct modified files per issue
 
 merge_policy:
   reconcile_on_run: true                          # Land approved `in_review` PRs on `run` / `watch`
@@ -125,7 +128,7 @@ merge_policy:
 
 Additional built-in hardening:
 - **Ephemeral git auth:** `GitHubRepoPlugin` passes HTTPS tokens transiently via `git -c http.<origin>.extraheader=...` on `clone`/`fetch`/`push` only — tokens are never written to `.git/config`.
-- **Host credential scrubbing & hardened Docker:** Non-Docker shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker` (`node:26-alpine`) runs shell gates, hidden `holdout-suite` checks, and `local-health` probes with `--network none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g` (plus optional containerized CLI workers via `sandbox.agent_image` and an ephemeral host-side LLM egress proxy).
+- **Host credential scrubbing & hardened container sandboxes:** Non-container shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker | podman | apple-container` (`node:26-alpine`, plus optional `workspace_mode: clone` for self-contained `.git` inside `/workspace`) runs shell gates, hidden `holdout-suite` checks, and `local-health` probes in isolated containers/microVMs (`--network none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g` on Docker/Podman, plus optional containerized CLI workers via `sandbox.agent_image` and an ephemeral host-side LLM egress proxy).
 - **Safe outputs backstop & supervised overrides:** Keep `target.draft: true`, `auto_merge: false`, `scout.mode: propose`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`. When supervising locally, tune runtime behavior without editing `factory.yml` via `--auto-merge` / `--no-auto-merge`, `--draft` / `--no-draft`, `--reconcile-merges` / `--no-reconcile-merges`, `--scout-mode`, `--no-scout-on-idle`, `--scout-cooldown`, `--max-cost`, `--max-daily-cost`, `--concurrency`, `--issue`, `--model` / `--worker-model`, and `--keep-sandbox` (CLI overrides never relax `trust.*`).
 
 ## Hosting the Interactive Story
@@ -137,7 +140,7 @@ Additional built-in hardening:
 
 ## Roadmap & Known Shortcomings
 
-See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries, single-host `file`/`sqlite` state, and local-only `ffimpl ui`) alongside remaining planned work on strict egress firewalls, pluggable microVM sandboxes, multi-host state stores, and deterministic replay/benchmarking (`ffimpl bench`).
+See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries, single-host `file`/`sqlite` state, and local-only `ffimpl ui`) alongside remaining planned work on strict egress firewalls, cloud microVM sandboxes, multi-host state stores, and deterministic cassette replay (`ffimpl replay`).
 
 ## License
 

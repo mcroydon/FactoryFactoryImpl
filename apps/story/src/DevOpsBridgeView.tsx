@@ -211,8 +211,9 @@ export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsB
             </span>
           </aside>
 
-          <pre className="doc-code-block">{`factory.yml  (declarative, diffable)     ──┐
-factory.ts   (CDK-style defineFactory)   ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / CloudEvents) ──▶ Plugins`}</pre>
+          <pre className="doc-code-block">{`factory.yml  (declarative, diffable)       ──┐
+factory.ts   (CDK-style defineFactory)     ──┼──▶ Canonical JSON IR ──▶ Engine (plan / run / CloudEvents) ──▶ Plugins
+OFS repo     (Open Factory Spec import)    ──┘`}</pre>
 
           <pre className="doc-code-block">{`# Bootstrap in any new or existing repo via npm:
 npm install -D @ffimpl/cli
@@ -229,7 +230,9 @@ npx ffimpl scout --dry-run          # read-only scout: propose next issues from 
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
 npx ffimpl tick  --issue 42 --model claude-sonnet-4-5 --keep-sandbox  # target one issue & keep worktree for debugging
-npx ffimpl ui                       # open local Live Inspector at http://127.0.0.1:4310
+npx ffimpl import <ofs-dir> --out factory.yml                         # compile an Open Factory Spec repo to factory.yml
+npx ffimpl bench --compare claude-code,opencode --format markdown     # benchmark harnesses/models on SHA-pinned OFS suites
+npx ffimpl ui                       # open local Live Inspector (live graph, runs, ACP progress & benchmarks) at 127.0.0.1:4310
 
 # Or explore the bundled chapter examples in this repo:
 npm run ffimpl -- plan  examples/03-verification-loop
@@ -263,9 +266,11 @@ npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
   scrub_host_env: true                          # Strip GITHUB_TOKEN & *_SECRET from gates/workers
 
 budgets:
-  max_cost_usd_per_run: 5.00                    # Hard per-run USD circuit breaker
+  max_cost_usd_per_run: 5.00                    # Hard per-run USD cap (uses exact CLI cost when reported)
   max_cost_usd_per_day: 15.00                   # Rolling 24h USD cap across \`run\` / \`watch\`
   max_consecutive_failures: 3                   # Auto-pause \`watch\` on repeated failures
+  max_wall_time_ms: 900000                      # Hard per-run wall-clock cap
+  max_files_changed: 25                         # Max distinct modified files per issue
 
 merge_policy:
   reconcile_on_run: true                        # Land approved in_review PRs on \`run\` / \`watch\`
@@ -282,8 +287,10 @@ scout:
 
           <p className="doc-sub">
             Pair <code>trust:</code> with ephemeral git auth (<code>ffimpl</code> never persists tokens
-            in <code>.git/config</code>), hardened Docker sandboxes (<code>--network none --cap-drop=ALL</code>),
-            Draft PR targets (<code>draft: true</code>, <code>auto_merge: false</code>, <code>scout.mode: propose</code>),
+            in <code>.git/config</code>), hardened container sandboxes (<code>docker</code>, rootless <code>podman</code>,
+            or macOS <code>apple-container</code> with <code>workspace_mode: clone</code> and{" "}
+            <code>--network none --cap-drop=ALL</code>), Draft PR targets (<code>draft: true</code>,{" "}
+            <code>auto_merge: false</code>, <code>scout.mode: propose</code>),
             and GitHub branch protection on <code>main</code> so an untrusted prompt can never merge code or
             exfiltrate secrets. When supervising locally, you can dial autonomy, budgets, targeting, or models via
             runtime CLI flags (<code>--auto-merge</code>, <code>--scout-mode auto</code>, <code>--max-cost</code>,{" "}
