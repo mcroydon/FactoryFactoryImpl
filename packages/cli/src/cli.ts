@@ -35,6 +35,7 @@ import {
   shouldContainerizeCliWorker,
 } from "@ffimpl/plugins";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
+import { createLiveRunRecorder } from "./observability.js";
 import { loadOfsDirectory } from "./ofs-loader.js";
 import { startFactoryUiServer } from "./ui-server.js";
 
@@ -1127,6 +1128,7 @@ async function main(): Promise<void> {
     }
     const dryRun = Boolean(flags["dry-run"]);
     const { store: stateStore } = createStateStore(config, baseDir);
+    const recorder = createLiveRunRecorder(baseDir, config.name, "merge", { persistLive: !dryRun });
     const report = await engine.merge({
       baseDir,
       ref,
@@ -1138,24 +1140,14 @@ async function main(): Promise<void> {
       openIssueOnFailure: !Boolean(flags["no-open-issue"]),
       stateStore,
       onEvent: (ev) => {
+        recorder.onEvent(ev);
         const line = formatEventLine(ev);
         if (line) console.log(line);
       },
     });
 
     if (!dryRun) {
-      const factoryDir = path.join(baseDir, ".factory");
-      await fs.mkdir(factoryDir, { recursive: true });
-      await fs.writeFile(
-        path.join(factoryDir, "events.jsonl"),
-        report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
-        "utf8"
-      );
-      await fs.writeFile(
-        path.join(factoryDir, "traces.otlp.json"),
-        JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
-        "utf8"
-      );
+      await recorder.finalize(report.events);
     }
 
     const pmSummary = report.postMerge
@@ -1172,6 +1164,7 @@ async function main(): Promise<void> {
 
   if (cmd === "post-merge") {
     const { store: stateStore } = createStateStore(config, baseDir);
+    const recorder = createLiveRunRecorder(baseDir, config.name, "post-merge");
     const report = await engine.runPostMerge({
       baseDir,
       commitSha: typeof flags.sha === "string" ? flags.sha : undefined,
@@ -1179,23 +1172,13 @@ async function main(): Promise<void> {
       openIssueOnFailure: !Boolean(flags["no-open-issue"]),
       stateStore,
       onEvent: (ev) => {
+        recorder.onEvent(ev);
         const line = formatEventLine(ev);
         if (line) console.log(line);
       },
     });
 
-    const factoryDir = path.join(baseDir, ".factory");
-    await fs.mkdir(factoryDir, { recursive: true });
-    await fs.writeFile(
-      path.join(factoryDir, "events.jsonl"),
-      report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
-      "utf8"
-    );
-    await fs.writeFile(
-      path.join(factoryDir, "traces.otlp.json"),
-      JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
-      "utf8"
-    );
+    await recorder.finalize(report.events);
 
     console.log(
       `\n${C.bold}Post-Merge Summary:${C.reset} healthy=${report.healthy} stages=${report.stages.length} openedIssues=${report.openedIssueIds.length} releases=${report.releases.length}\n`
@@ -1215,6 +1198,7 @@ async function main(): Promise<void> {
     }
     const { store: stateStore } = createStateStore(config, baseDir);
     const sourceContents = await readScoutSources(baseDir, config.scout?.sources ?? []);
+    const recorder = createLiveRunRecorder(baseDir, config.name, "scout", { persistLive: false });
     const report = await engine.runScout({
       baseDir,
       dryRun,
@@ -1240,18 +1224,7 @@ async function main(): Promise<void> {
     }
 
     if (!dryRun && !report.skipped) {
-      const factoryDir = path.join(baseDir, ".factory");
-      await fs.mkdir(factoryDir, { recursive: true });
-      await fs.writeFile(
-        path.join(factoryDir, "events.jsonl"),
-        report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
-        "utf8"
-      );
-      await fs.writeFile(
-        path.join(factoryDir, "traces.otlp.json"),
-        JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
-        "utf8"
-      );
+      await recorder.finalize(report.events);
     }
 
     const skipMeta = report.skipped ? ` skipped=true (${report.skipReason})` : "";
@@ -1269,28 +1242,19 @@ async function main(): Promise<void> {
             .map((s) => s.trim())
             .filter(Boolean)
         : undefined;
+    const recorder = createLiveRunRecorder(baseDir, config.name, "probe");
     const report = await engine.runProbes({
       baseDir,
       probeIds,
       openIssueOnFailure: !Boolean(flags["no-open-issue"]),
       onEvent: (ev) => {
+        recorder.onEvent(ev);
         const line = formatEventLine(ev);
         if (line) console.log(line);
       },
     });
 
-    const factoryDir = path.join(baseDir, ".factory");
-    await fs.mkdir(factoryDir, { recursive: true });
-    await fs.writeFile(
-      path.join(factoryDir, "events.jsonl"),
-      report.events.map((e) => JSON.stringify(e)).join("\n") + "\n",
-      "utf8"
-    );
-    await fs.writeFile(
-      path.join(factoryDir, "traces.otlp.json"),
-      JSON.stringify(buildOtlpTracePayload(report.events, config.name), null, 2) + "\n",
-      "utf8"
-    );
+    await recorder.finalize(report.events);
 
     console.log(
       `\n${C.bold}Probe Summary:${C.reset} healthy=${report.healthy} checked=${report.checks.length} openedIssues=${report.openedIssueIds.length}\n`
@@ -1372,31 +1336,11 @@ async function main(): Promise<void> {
     const autoApprove = Boolean(flags.approve);
     const maxIssues = cmd === "tick" ? 1 : flags["max-issues"] ? Number(flags["max-issues"]) : undefined;
 
-    const persistObservability = async (events: readonly FactoryCloudEvent[]) => {
-      const factoryDir = path.join(baseDir, ".factory");
-      await fs.mkdir(factoryDir, { recursive: true });
-      const logPath = path.join(factoryDir, "events.jsonl");
-      const jsonl = events.map((e) => JSON.stringify(e)).join("\n") + "\n";
-      await fs.writeFile(logPath, jsonl, "utf8");
-
-      const otlpPath = path.join(factoryDir, "traces.otlp.json");
-      await fs.writeFile(
-        otlpPath,
-        JSON.stringify(buildOtlpTracePayload(events, config.name), null, 2) + "\n",
-        "utf8"
-      );
-
-      const otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
-      if (otlpEndpoint) {
-        const exp = await exportOtlpTraces(events, config.name, otlpEndpoint).catch(() => null);
-        if (exp?.ok) {
-          console.log(`${C.dim}Exported ${exp.spanCount} OTel spans to ${otlpEndpoint}${C.reset}`);
-        }
-      }
-      return { logPath, otlpPath };
-    };
-
     const runCycle = async () => {
+      const recorder = createLiveRunRecorder(baseDir, config.name, cmd, { persistLive: true });
+      let streamingStarted = cmd !== "watch";
+      const idleBuffer: FactoryCloudEvent[] = [];
+
       const report = await engine.run({
         baseDir,
         maxIssues,
@@ -1405,12 +1349,31 @@ async function main(): Promise<void> {
         ownerId: `cli-${process.pid}`,
         humanApproval: autoApprove ? async () => true : undefined,
         onEvent: (ev) => {
+          if (!streamingStarted) {
+            if (
+              ev.type !== "factory.plan.created" &&
+              ev.type !== "factory.run.started" &&
+              ev.type !== "factory.run.completed"
+            ) {
+              streamingStarted = true;
+              for (const buffered of idleBuffer) recorder.onEvent(buffered);
+              idleBuffer.length = 0;
+              recorder.onEvent(ev);
+            } else {
+              idleBuffer.push(ev);
+            }
+          } else {
+            recorder.onEvent(ev);
+          }
           const line = formatEventLine(ev);
           if (line) console.log(line);
         },
       });
-      if (report.outcomes.length > 0 || report.merges.length > 0 || cmd !== "watch") {
-        const { logPath } = await persistObservability(report.events);
+      if (report.outcomes.length > 0 || report.merges.length > 0 || Boolean(report.haltedReason) || cmd !== "watch") {
+        const { logPath, exportedSpans } = await recorder.finalize(report.events, report.outcomes);
+        if (exportedSpans) {
+          console.log(`${C.dim}Exported ${exportedSpans} OTel spans to ${process.env.OTEL_EXPORTER_OTLP_ENDPOINT}${C.reset}`);
+        }
         const costStr = `$${report.totalCostUsd.toFixed(4)}`;
         const mergedCount = report.merges.filter((m) => m.result.merged).length;
         const mergeMeta = mergedCount > 0 ? ` merges=${mergedCount}` : "";
@@ -1461,6 +1424,7 @@ async function main(): Promise<void> {
           Date.now() - lastProbeAt >= probeIntervalSec * 1000
         ) {
           lastProbeAt = Date.now();
+          const probeRec = createLiveRunRecorder(baseDir, config.name, "probe", { persistLive: false });
           const probeReport = await engine.runProbes({
             baseDir,
             openIssueOnFailure: !Boolean(flags["no-open-issue"]),
@@ -1470,7 +1434,7 @@ async function main(): Promise<void> {
             },
           });
           if (!probeReport.healthy || probeReport.openedIssueIds.length > 0) {
-            await persistObservability(probeReport.events);
+            await probeRec.finalize(probeReport.events);
           }
         }
 
@@ -1484,6 +1448,7 @@ async function main(): Promise<void> {
         if (rep.outcomes.length === 0 && rep.merges.length === 0) {
           if (scoutOnIdle && config.scout) {
             const sourceContents = await readScoutSources(baseDir, config.scout.sources ?? []);
+            const scoutRec = createLiveRunRecorder(baseDir, config.name, "scout", { persistLive: false });
             const scoutRep = await engine.runScout({
               baseDir,
               mode: scoutModeOverride,
@@ -1495,7 +1460,7 @@ async function main(): Promise<void> {
               },
             });
             if (!scoutRep.skipped && scoutRep.createdIssues.length > 0) {
-              await persistObservability(scoutRep.events);
+              await scoutRec.finalize(scoutRep.events);
             }
           }
           console.log(`${C.dim}[${new Date().toLocaleTimeString()}] Idle — no claimable issues${C.reset}`);

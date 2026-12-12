@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { parseFactoryYaml } from "@ffimpl/core";
 import { scaffoldFactory } from "../init.js";
 import { applyCliConfigOverrides, loadFactoryConfig, parseIssueIdsFlag, parseScoutModeFlag } from "../cli.js";
+import { createLiveRunRecorder } from "../observability.js";
 import { createFactoryUiApp } from "../ui-server.js";
 import { createDefaultPluginRegistry, createStateStore } from "@ffimpl/plugins";
 
@@ -179,35 +180,153 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
         stateBackend: backend,
         stateLocation: location,
       });
-      const invoke = async (urlPath: string) => {
+      const invoke = async (
+        urlPath: string,
+        opts: { method?: string; headers?: Record<string, string>; body?: string; targetUi?: typeof ui } = {}
+      ) => {
         let status = 200;
         let body = "";
-        await ui.handleRequest(
-          { url: urlPath, on: () => undefined } as unknown as import("node:http").IncomingMessage,
-          {
-            writeHead: (code: number) => { status = code; },
-            write: (chunk: string) => { body += chunk; },
-            end: (chunk?: string) => { if (chunk) body += chunk; },
-          } as unknown as import("node:http").ServerResponse
-        );
+        const target = opts.targetUi ?? ui;
+        const listeners: Record<string, Array<(arg?: unknown) => void>> = {};
+        const req = {
+          method: opts.method ?? "GET",
+          url: urlPath,
+          headers: opts.headers ?? {},
+          on: (event: string, cb: (arg?: unknown) => void) => {
+            (listeners[event] ??= []).push(cb);
+            if (event === "end") {
+              if (opts.body) {
+                for (const d of listeners.data ?? []) d(Buffer.from(opts.body, "utf8"));
+              }
+              cb();
+            }
+          },
+        } as unknown as import("node:http").IncomingMessage;
+        await target.handleRequest(req, {
+          writeHead: (code: number) => { status = code; },
+          write: (chunk: string) => { body += chunk; },
+          end: (chunk?: string) => { if (chunk) body += chunk; },
+        } as unknown as import("node:http").ServerResponse);
         return { status, body };
       };
       try {
+        // Record incremental live events + per-issue artifact via createLiveRunRecorder
+        const rec = createLiveRunRecorder(loaded.baseDir, loaded.config.name, "tick");
+        const ev1 = {
+          specversion: "1.0" as const,
+          id: "ev-live-1",
+          source: `factory://${loaded.config.name}`,
+          type: "factory.gate.evaluated" as const,
+          subject: "ISS-1",
+          time: new Date().toISOString(),
+          datacontenttype: "application/json" as const,
+          data: { stage: "verify", gateId: "unit-tests", passed: true, reason: "All tests passed" },
+        };
+        rec.onEvent(ev1);
+        await rec.finalize([ev1], [
+          {
+            issueId: "ISS-1",
+            title: "Sample issue",
+            finalStatus: "done",
+            attempts: 1,
+            tokensUsed: 900,
+            costUsd: 0.02,
+          },
+        ]);
+
         const htmlRes = await invoke("/");
         assert.equal(htmlRes.status, 200);
         assert.match(htmlRes.body, /ffimpl Live Inspector/);
+        assert.match(htmlRes.body, /Blueprint Topology \(Live SVG\)/);
 
         const snapRes = await invoke("/api/snapshot");
         assert.equal(snapRes.status, 200);
-        const snap = JSON.parse(snapRes.body) as { factoryName: string; stateBackend: string; scoutEnabled: boolean };
+        const snap = JSON.parse(snapRes.body) as {
+          factoryName: string;
+          stateBackend: string;
+          scoutEnabled: boolean;
+          savedRuns: Array<{ id: string }>;
+        };
         assert.equal(snap.factoryName, loaded.config.name);
         assert.equal(snap.stateBackend, "sqlite");
         assert.equal(snap.scoutEnabled, true);
+        assert.ok(snap.savedRuns.some((r) => r.id === rec.runId));
+
+        // Archived run fetch & path-traversal rejection
+        const runRes = await invoke(`/api/runs/${rec.runId}`);
+        assert.equal(runRes.status, 200);
+        const runData = JSON.parse(runRes.body) as { events: unknown[] };
+        assert.equal(runData.events.length, 1);
+        const badRunRes = await invoke("/api/runs/..%2Fsecret");
+        assert.equal(badRunRes.status, 400);
+
+        // Per-issue drill-down artifact endpoint
+        const issueRes = await invoke("/api/issue/ISS-1");
+        assert.equal(issueRes.status, 200);
+        const issueData = JSON.parse(issueRes.body) as { issueId: string; finalStatus: string; events: unknown[] };
+        assert.equal(issueData.issueId, "ISS-1");
+        assert.equal(issueData.finalStatus, "done");
+        assert.equal(issueData.events.length, 1);
 
         const blRes = await invoke("/api/backlog");
         assert.equal(blRes.status, 200);
         const bl = JSON.parse(blRes.body) as { issues: unknown[] };
         assert.equal(bl.issues.length, 1);
+
+        // CSRF guard blocks unauthorized POST /api/approve
+        const noCsrf = await invoke("/api/approve", {
+          method: "POST",
+          body: JSON.stringify({ issueId: "ISS-1" }),
+        });
+        assert.equal(noCsrf.status, 403);
+
+        // Valid CSRF records approval in SqliteStateStore
+        const okApprove = await invoke("/api/approve", {
+          method: "POST",
+          headers: { "x-ffimpl-csrf": ui.csrfToken },
+          body: JSON.stringify({ issueId: "ISS-1", by: "alice" }),
+        });
+        assert.equal(okApprove.status, 200);
+        assert.equal(await store.hasApproval(loaded.config.name, "ISS-1"), true);
+
+        // Probe & Scout (dry-run) operator actions succeed with CSRF
+        const probeAction = await invoke("/api/probe", {
+          method: "POST",
+          headers: { "x-ffimpl-csrf": ui.csrfToken },
+          body: "{}",
+        });
+        assert.equal(probeAction.status, 200);
+        assert.equal((JSON.parse(probeAction.body) as { healthy: boolean }).healthy, true);
+
+        const scoutAction = await invoke("/api/scout", {
+          method: "POST",
+          headers: { "x-ffimpl-csrf": ui.csrfToken },
+          body: JSON.stringify({ dryRun: true, force: true }),
+        });
+        assert.equal(scoutAction.status, 200);
+        assert.equal((JSON.parse(scoutAction.body) as { dryRun: boolean; mode: string }).mode, "propose");
+
+        // Non-loopback host disables interactive POST actions even with valid CSRF
+        const remoteUi = createFactoryUiApp({
+          config: loaded.config,
+          baseDir: loaded.baseDir,
+          registry: createDefaultPluginRegistry(),
+          stateStore: store,
+          stateBackend: backend,
+          stateLocation: location,
+          host: "0.0.0.0",
+        });
+        try {
+          const blockedRemote = await invoke("/api/approve", {
+            method: "POST",
+            headers: { "x-ffimpl-csrf": remoteUi.csrfToken },
+            body: JSON.stringify({ issueId: "ISS-1" }),
+            targetUi: remoteUi,
+          });
+          assert.equal(blockedRemote.status, 403);
+        } finally {
+          remoteUi.dispose();
+        }
       } finally {
         ui.dispose();
       }

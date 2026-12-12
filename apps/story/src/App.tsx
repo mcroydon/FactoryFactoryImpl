@@ -16,6 +16,7 @@ import { CHAPTERS } from "./chapters";
 import { ConfigDiffPane } from "./ConfigDiffPane";
 import { DevOpsBridgeView } from "./DevOpsBridgeView";
 import { FoundationsView } from "./FoundationsView";
+import { ToolsView } from "./ToolsView";
 import {
   analyzeSafeguards,
   CHAOS_FAULTS,
@@ -31,7 +32,8 @@ type InspectorTab = "events" | "backlog" | "workspace" | "export";
 type StoryView =
   | { kind: "foundations" }
   | { kind: "chapter"; index: number }
-  | { kind: "bridge" };
+  | { kind: "bridge" }
+  | { kind: "tools" };
 
 function loadInitialState(): {
   view: StoryView;
@@ -51,6 +53,9 @@ function loadInitialState(): {
   }
   if (decoded.view === "bridge") {
     return { view: { kind: "bridge" }, chaos: {}, hasCustomSpec: false };
+  }
+  if (decoded.view === "tools") {
+    return { view: { kind: "tools" }, chaos: {}, hasCustomSpec: false };
   }
   const idx = CHAPTERS.findIndex(
     (c) => c.id === decoded.chapterId || c.number === decoded.chapterId
@@ -596,6 +601,20 @@ export function App() {
               </button>
             );
           })}
+
+          <span className="nav-divider" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`chapter-tab ${view.kind === "tools" ? "active" : ""}`}
+            onClick={() => {
+              setView({ kind: "tools" });
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            <span className="ch-num">⌘</span>
+            <span className="ch-name">Tools</span>
+          </button>
         </nav>
 
         <div className="topbar-right">
@@ -647,6 +666,8 @@ export function App() {
           }}
         />
       )}
+
+      {view.kind === "tools" && <ToolsView />}
 
       {view.kind === "chapter" && (
         <>
