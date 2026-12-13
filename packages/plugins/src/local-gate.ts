@@ -237,6 +237,16 @@ export class PolicyGatePlugin implements GatePlugin {
  *   - Remote GitHub Issue/PR `/approve` comments (when GitHub repo & token are present)
  *   - Slack incoming webhook alerts (`slack_webhook` or `SLACK_WEBHOOK_URL`) when paused
  */
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function stripMarkdownCodeAndQuotes(body: string): string {
+  // Remove fenced code blocks (```...``` or ~~~...~~~) and quoted reply lines (`> ...`)
+  return body
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/~~~[\s\S]*?~~~/g, "")
+    .replace(/^\s*>.*$/gm, "");
+}
+
 export class HumanGatePlugin implements GatePlugin {
   readonly name = "human";
 
@@ -250,13 +260,14 @@ export class HumanGatePlugin implements GatePlugin {
       (typeof input.issue.metadata?.githubRepo === "string"
         ? input.issue.metadata.githubRepo
         : undefined);
-    if (!ghNum || !repo) return null;
+    if (!ghNum || !repo || !REPO_SLUG_RE.test(repo) || repo.includes("..")) return null;
 
     const token = await resolveGitHubToken();
     if (!token) return null;
 
     const apiBase = resolveGitHubApiBase(input.config);
     const res = await fetch(`${apiBase}/repos/${repo}/issues/${ghNum}/comments?per_page=30`, {
+      signal: AbortSignal.timeout(10_000),
       headers: {
         authorization: `Bearer ${token}`,
         accept: "application/vnd.github+json",
@@ -277,7 +288,8 @@ export class HumanGatePlugin implements GatePlugin {
       : undefined;
 
     const approval = comments.find((c) => {
-      if (!/^\s*\/approve\b/im.test(c.body ?? "")) return false;
+      const cleanedBody = stripMarkdownCodeAndQuotes(c.body ?? "");
+      if (!/^\s*\/approve\b/im.test(cleanedBody)) return false;
       if (!requireMatch) return true;
       return isActorAuthorized(c.user?.login, c.author_association, ctx.trust, gateApprovers);
     });
@@ -303,6 +315,7 @@ export class HumanGatePlugin implements GatePlugin {
 
     const res = await fetch(webhook, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text }),
     }).catch(() => null);

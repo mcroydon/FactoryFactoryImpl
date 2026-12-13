@@ -239,6 +239,13 @@ const BOOLEAN_FLAGS = new Set([
   "reconcile-merges",
   "no-reconcile-merges",
   "keep-sandbox",
+  "trust-config",
+  "allow-anonymous-read",
+  "allow-host-bench",
+  "allow-autonomy-override",
+  "watch",
+  "no-watch",
+  "paused",
 ]);
 
 export function parseScoutModeFlag(
@@ -655,15 +662,21 @@ async function runDoctor(
     });
 
     if (ok && config.sandbox.agent_image) {
-      const imgOk = await execFileAsync(runtimeBin, ["image", "inspect", config.sandbox.agent_image])
-        .then(() => true)
-        .catch(() => false);
+      const img = config.sandbox.agent_image.trim();
+      const imgValid = Boolean(img) && !img.startsWith("-") && !/\s/.test(img);
+      const imgOk = imgValid
+        ? await execFileAsync(runtimeBin, ["image", "inspect", "--", img])
+            .then(() => true)
+            .catch(() => false)
+        : false;
       checks.push({
         ok: imgOk,
         label: `sandbox.agent_image (${config.sandbox.agent_image})`,
-        detail: imgOk
-          ? `image present locally (CLI workers will run inside ${config.sandbox.plugin} via host LLM egress proxy)`
-          : `image not found locally — build with \`docker build -f docker/agent.Dockerfile -t ${config.sandbox.agent_image} .\``,
+        detail: !imgValid
+          ? "invalid container image name (must not start with '-' or contain whitespace)"
+          : imgOk
+            ? `image present locally (CLI workers will run inside ${config.sandbox.plugin} via host LLM egress proxy)`
+            : `image not found locally — build with \`docker build -f docker/agent.Dockerfile -t ${config.sandbox.agent_image} .\``,
       });
     }
   }
@@ -907,11 +920,18 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
 
 async function readScoutSources(baseDir: string, sources: string[]): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  const root = path.resolve(baseDir);
+  const realRoot = await fs.realpath(baseDir).catch(() => path.resolve(baseDir));
   for (const rel of sources) {
-    const abs = path.resolve(root, rel);
-    if (!abs.startsWith(root + path.sep) && abs !== root) continue;
-    const raw = await fs.readFile(abs, "utf8").catch(() => null);
+    const abs = path.resolve(realRoot, rel);
+    const relCheck = path.relative(realRoot, abs);
+    if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) continue;
+    const lst = await fs.lstat(abs).catch(() => null);
+    if (!lst || lst.isSymbolicLink() || !lst.isFile()) continue;
+    const realAbs = await fs.realpath(abs).catch(() => null);
+    if (!realAbs) continue;
+    const realRel = path.relative(realRoot, realAbs);
+    if (realRel.startsWith("..") || path.isAbsolute(realRel)) continue;
+    const raw = await fs.readFile(realAbs, "utf8").catch(() => null);
     if (!raw) continue;
     out[rel] = rel.endsWith(".jsonl") ? raw.slice(-6000) : raw.slice(0, 6000);
   }
@@ -1442,6 +1462,7 @@ async function main(): Promise<void> {
         : undefined;
     const allowAnonymousRead = Boolean(flags["allow-anonymous-read"]);
     const allowHostBench = Boolean(flags["allow-host-bench"]);
+    const allowAutonomyOverride = Boolean(flags["allow-autonomy-override"]);
     const webhookSecret =
       typeof flags["webhook-secret"] === "string"
         ? flags["webhook-secret"]
@@ -1533,6 +1554,7 @@ async function main(): Promise<void> {
                   githubOAuth,
                   allowAnonymousRead,
                   allowHostBench,
+                  allowAutonomyOverride,
                   webhookSecret,
                   scheduler: {
                     enabled: schedulerEnabled,
@@ -1564,6 +1586,7 @@ async function main(): Promise<void> {
             githubOAuth,
             allowAnonymousRead,
             allowHostBench,
+            allowAutonomyOverride,
             webhookSecret,
             scheduler: {
               enabled: schedulerEnabled,

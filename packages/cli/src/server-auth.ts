@@ -33,6 +33,8 @@ export interface ServerAuthOptions {
   cloudflareAccess?: CloudflareAccessConfig;
   githubOAuth?: GitHubOAuthConfig;
   authorizedActors?: string[];
+  /** Optional read-only actors granted Control Plane read access without mutation rights */
+  readonlyActors?: string[];
   webhookSecret?: string;
   /** Explicitly permit unauthenticated read-only access on non-loopback hosts (default: false) */
   allowAnonymousRead?: boolean;
@@ -51,6 +53,8 @@ export interface AuthSession {
   reason?: string;
   /** Unix epoch seconds when a cookie session expires */
   exp?: number;
+  /** Unique session identifier for cookie-backed sessions (used for per-session CSRF derivation) */
+  jti?: string;
 }
 
 export interface WebhookTriggerResult {
@@ -333,11 +337,11 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     }
   };
 
-  const signSessionCookie = (
+  const createSessionCookie = (
     actor: string,
     method: "token" | "github-oauth",
     ttlSeconds = defaultSessionTtl
-  ): string => {
+  ): { value: string; jti: string; exp: number } => {
     const jti = randomBytes(12).toString("hex");
     const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
     const payload = Buffer.from(
@@ -345,8 +349,17 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
       "utf8"
     ).toString("base64url");
     const sig = createHmac("sha256", sessionSecret).update(payload).digest("base64url");
-    return `${payload}.${sig}`;
+    return { value: `${payload}.${sig}`, jti, exp };
   };
+
+  const signSessionCookie = (
+    actor: string,
+    method: "token" | "github-oauth",
+    ttlSeconds = defaultSessionTtl
+  ): string => createSessionCookie(actor, method, ttlSeconds).value;
+
+  const deriveCsrfToken = (sessionKey: string): string =>
+    createHmac("sha256", sessionSecret).update(`ffimpl-csrf:${sessionKey}`).digest("hex").slice(0, 32);
 
   const verifySessionCookie = (
     token: string | undefined
@@ -393,14 +406,35 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
   const fromTrustedProxy = (req: http.IncomingMessage): boolean =>
     Boolean(proxyConfig && isTrustedProxyIp(req.socket?.remoteAddress, trustedProxies));
 
-  const buildCookieHeader = (req: http.IncomingMessage, value: string, maxAgeSeconds: number): string => {
+  const isSecureRequest = (req: http.IncomingMessage): boolean => {
     const proto = fromTrustedProxy(req) ? headerValue(req, "x-forwarded-proto") ?? "" : "";
-    const secure =
+    return (
       proto.toLowerCase() === "https" ||
-      Boolean(options.githubOAuth?.publicUrl?.startsWith("https://"));
+      Boolean(options.githubOAuth?.publicUrl?.startsWith("https://"))
+    );
+  };
+
+  const buildCookieHeader = (req: http.IncomingMessage, value: string, maxAgeSeconds: number): string => {
+    const secure = isSecureRequest(req);
     return [
       `ffimpl_session=${encodeURIComponent(value)}`,
       "Path=/",
+      "HttpOnly",
+      "SameSite=Lax",
+      `Max-Age=${maxAgeSeconds}`,
+      ...(secure ? ["Secure"] : []),
+    ].join("; ");
+  };
+
+  const buildOAuthStateCookieHeader = (
+    req: http.IncomingMessage,
+    value: string,
+    maxAgeSeconds = 600
+  ): string => {
+    const secure = isSecureRequest(req);
+    return [
+      `ffimpl_oauth_state=${encodeURIComponent(value)}`,
+      "Path=/auth/github",
       "HttpOnly",
       "SameSite=Lax",
       `Max-Age=${maxAgeSeconds}`,
@@ -419,16 +453,54 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     }
   };
 
+  const isSameOriginAllowed = (req: http.IncomingMessage): boolean => {
+    const origin = headerValue(req, "origin");
+    if (!origin) return true;
+    try {
+      const parsedOrigin = new URL(origin);
+      const expected = new URL(getPublicOrigin(req));
+      if (parsedOrigin.origin === expected.origin) return true;
+      const hostHeader = headerValue(req, "host");
+      if (hostHeader && parsedOrigin.host.toLowerCase() === hostHeader.toLowerCase()) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const isDisallowedFormContentType = (req: http.IncomingMessage): boolean => {
+    const ct = (headerValue(req, "content-type") ?? "").toLowerCase();
+    if (!ct) return false;
+    return (
+      ct.startsWith("application/x-www-form-urlencoded") ||
+      ct.startsWith("text/plain") ||
+      ct.startsWith("multipart/form-data")
+    );
+  };
+
   const buildProxySession = (proxyActor: string): AuthSession => {
-    const allowed = isActorAuthorized(proxyActor, options.authorizedActors);
+    const canMutate = isActorAuthorized(proxyActor, options.authorizedActors);
+    const canRead = canMutate || isActorAuthorized(proxyActor, options.readonlyActors);
+    if (!canRead) {
+      return {
+        authenticated: false,
+        canMutate: false,
+        actor: proxyActor,
+        method: "proxy",
+        authRequired: true,
+        reason: `Proxy identity "${proxyActor}" is not in trust.authorized_actors or trust.readonly_actors.`,
+      };
+    }
     return {
       authenticated: true,
-      canMutate: allowed,
+      canMutate,
       actor: proxyActor,
       method: "proxy",
       authRequired: true,
-      ...(!allowed
-        ? { reason: `Proxy identity "${proxyActor}" is not in trust.authorized_actors.` }
+      ...(!canMutate
+        ? { reason: `Proxy identity "${proxyActor}" has read-only access (not in trust.authorized_actors).` }
         : {}),
     };
   };
@@ -453,17 +525,39 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     const cookies = parseCookies(headerValue(req, "cookie"));
     const session = verifySessionCookie(cookies.ffimpl_session);
     if (session) {
-      const allowed =
-        session.method === "token" || isActorAuthorized(session.actor, options.authorizedActors);
+      if (session.method === "token") {
+        return {
+          authenticated: true,
+          canMutate: true,
+          actor: session.actor,
+          method: "cookie",
+          authRequired: hasExplicitAuth,
+          exp: session.exp,
+          jti: session.jti,
+        };
+      }
+      const canMutate = isActorAuthorized(session.actor, options.authorizedActors);
+      const canRead = canMutate || isActorAuthorized(session.actor, options.readonlyActors);
+      if (!canRead) {
+        return {
+          authenticated: false,
+          canMutate: false,
+          actor: session.actor,
+          method: "cookie",
+          authRequired: true,
+          reason: `User "${session.actor}" is not listed in trust.authorized_actors or trust.readonly_actors.`,
+        };
+      }
       return {
         authenticated: true,
-        canMutate: allowed,
+        canMutate,
         actor: session.actor,
         method: "cookie",
         authRequired: hasExplicitAuth,
         exp: session.exp,
-        ...(!allowed
-          ? { reason: `User "${session.actor}" is not listed in trust.authorized_actors.` }
+        jti: session.jti,
+        ...(!canMutate
+          ? { reason: `User "${session.actor}" has read-only access (not in trust.authorized_actors).` }
           : {}),
       };
     }
@@ -598,6 +692,17 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     return typeof exp === "number" && exp >= Date.now();
   };
 
+  const verifyAndConsumeOAuthState = (req: http.IncomingMessage, state: string): boolean => {
+    if (!state) return false;
+    const cookies = parseCookies(headerValue(req, "cookie"));
+    const cookieState = cookies.ffimpl_oauth_state;
+    if (!cookieState || !safeEqualString(state, cookieState)) {
+      oauthStates.delete(state);
+      return false;
+    }
+    return consumeOAuthState(state);
+  };
+
   const getPublicOrigin = (req: http.IncomingMessage): string => {
     if (options.githubOAuth?.publicUrl) {
       return options.githubOAuth.publicUrl.replace(/\/+$/, "");
@@ -623,12 +728,18 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     authenticate,
     authenticateRequest,
     isLoopbackOriginAllowed,
+    isSameOriginAllowed,
+    isDisallowedFormContentType,
     verifyOperatorToken,
+    createSessionCookie,
     signSessionCookie,
+    deriveCsrfToken,
     revokeSessionCookie,
     buildCookieHeader,
+    buildOAuthStateCookieHeader,
     createOAuthState,
     consumeOAuthState,
+    verifyAndConsumeOAuthState,
     getPublicOrigin,
   };
 }

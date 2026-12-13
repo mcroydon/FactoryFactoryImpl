@@ -14,6 +14,7 @@ import {
   FactoryEngine,
   parseBenchmarkVariants,
   PluginRegistry,
+  redactFactoryConfigYaml,
   resolveUnmetDependencies,
   StateStore,
 } from "@ffimpl/core";
@@ -75,6 +76,8 @@ export interface FactoryUiServerOptions {
   allowAnonymousRead?: boolean;
   /** Explicitly allow running benchmark `verifyCommand` on the host over HTTP without a container/remote sandbox */
   allowHostBench?: boolean;
+  /** Explicitly allow HTTP `/api/tick` requests to weaken autonomy settings (`draft: false`, `autoMerge: true`) */
+  allowAutonomyOverride?: boolean;
   /** Optional HMAC-SHA256 secret for `/webhooks/github` and `/webhooks/linear` */
   webhookSecret?: string;
   /** Optional embedded background scheduler (`ffimpl serve` / `ffimpl ui --watch`) */
@@ -83,6 +86,10 @@ export interface FactoryUiServerOptions {
   uiAssetsDir?: string;
   /** Optional shared CSRF token (used by multi-factory server so one session spans all factories) */
   csrfToken?: string;
+  /** Optional shared session secret (used by multi-factory server for cross-factory cookies & CSRF) */
+  sessionSecret?: string;
+  /** Optional union of OAuth-eligible actors across mounted factories (used by multi-factory callback) */
+  oauthAllowedActors?: string[];
 }
 
 export interface FactoryUiServerHandle {
@@ -158,21 +165,45 @@ async function listSavedRuns(runsDir: string): Promise<Array<{ id: string; size:
   }
 }
 
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "content-security-policy":
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+};
+
 async function readRawBody(req: http.IncomingMessage, maxBytes = 256_000): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
+    let settled = false;
     req.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       total += buf.length;
       if (total > maxBytes) {
+        settled = true;
+        try {
+          req.destroy?.();
+        } catch {
+          // ignore
+        }
         reject(new Error("Request body too large"));
         return;
       }
       chunks.push(buf);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
@@ -190,12 +221,18 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
 
 async function readScoutSourcesForUi(baseDir: string, sources: string[]): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
+  const realBase = await fs.realpath(baseDir).catch(() => path.resolve(baseDir));
   for (const rel of sources) {
     try {
-      const full = path.resolve(baseDir, rel);
-      const r = path.relative(baseDir, full);
+      const full = path.resolve(realBase, rel);
+      const r = path.relative(realBase, full);
       if (r.startsWith("..") || path.isAbsolute(r)) continue;
-      out[rel] = (await fs.readFile(full, "utf8")).slice(0, 6000);
+      const lst = await fs.lstat(full);
+      if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      const realFull = await fs.realpath(full);
+      const realRel = path.relative(realBase, realFull);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) continue;
+      out[rel] = (await fs.readFile(realFull, "utf8")).slice(0, 6000);
     } catch {
       // optional source file may not exist yet
     }
@@ -222,16 +259,7 @@ async function checkBinary(bin: string, args: string[] = ["--version"]): Promise
 }
 
 function redactConfigYaml(raw: string): string {
-  return raw.replace(
-    /((?:token|secret|password|api_key|webhook_url)\s*:\s*)(.+)/gi,
-    (_m, prefix: string, val: string) => {
-      const trimmed = val.trim();
-      if (trimmed.startsWith("$") || trimmed.startsWith("env:") || trimmed === '""' || trimmed === "''") {
-        return `${prefix}${val}`;
-      }
-      return `${prefix}***REDACTED***`;
-    }
-  );
+  return redactFactoryConfigYaml(raw);
 }
 
 function buildFallbackHtml(factoryName: string): string {
@@ -276,13 +304,29 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     cloudflareAccess: options.cloudflareAccess,
     githubOAuth: options.githubOAuth,
     authorizedActors: options.config.trust?.authorized_actors,
+    readonlyActors: options.config.trust?.readonly_actors,
     allowAnonymousRead: options.allowAnonymousRead,
     webhookSecret: options.webhookSecret,
+    sessionSecret: options.sessionSecret,
   });
 
-  // In-process run serialization & scheduler state
+  const getCsrfTokenForSession = (session: import("./server-auth.js").AuthSession): string => {
+    if (session.method === "cookie" && session.jti) {
+      return auth.deriveCsrfToken(session.jti);
+    }
+    if (session.method === "proxy") {
+      return auth.deriveCsrfToken(`proxy:${session.actor}`);
+    }
+    return csrfToken;
+  };
+
+  // In-process run serialization, webhook deduplication & scheduler state
   let activeOperation: { kind: string; issueId?: string; startedAt: string } | null = null;
   let activePromise: Promise<void> | null = null;
+  let probeInFlight = false;
+  const seenWebhookDeliveries = new Map<string, number>();
+  const WEBHOOK_DELIVERY_TTL_MS = 15 * 60 * 1000;
+  const WEBHOOK_DELIVERY_MAX = 1000;
   let schedulerEnabled = Boolean(options.scheduler?.enabled);
   let schedulerPaused = Boolean(options.scheduler?.paused);
   const schedulerIntervalSec = Math.max(5, options.scheduler?.intervalSec ?? 60);
@@ -441,6 +485,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     const next: FactoryConfig = structuredClone(options.config);
     if (typeof overrides.model === "string" && overrides.model.trim()) {
       for (const w of Object.values(next.workers)) {
+        if (w.plugin === "shell") continue;
         w.model = overrides.model.trim();
       }
     }
@@ -601,9 +646,10 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     res: http.ServerResponse,
     status: number,
     payload: unknown,
-    extraHeaders: Record<string, string> = {}
+    extraHeaders: Record<string, string | string[]> = {}
   ) => {
     res.writeHead(status, {
+      ...SECURITY_HEADERS,
       "content-type": "application/json",
       "cache-control": "no-store",
       ...extraHeaders,
@@ -645,7 +691,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     if (session.method !== "token") {
       const header = req.headers?.["x-ffimpl-csrf"];
       const provided = Array.isArray(header) ? header[0] : header;
-      if (!provided || !safeEqualString(provided, csrfToken)) {
+      const expectedCsrf = getCsrfTokenForSession(session);
+      if (!provided || !safeEqualString(provided, expectedCsrf)) {
         json(res, 403, { error: "Missing or invalid x-ffimpl-csrf token." });
         return null;
       }
@@ -655,20 +702,25 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
   const serveStaticFile = async (pathname: string, res: http.ServerResponse): Promise<boolean> => {
     const cleanPath = pathname === "/" ? "/index.html" : pathname;
-    const candidate = path.resolve(uiAssetsDir, `.${cleanPath}`);
-    const rel = path.relative(uiAssetsDir, candidate);
+    const realAssets = await fs.realpath(uiAssetsDir).catch(() => path.resolve(uiAssetsDir));
+    const candidate = path.resolve(realAssets, `.${cleanPath}`);
+    const rel = path.relative(realAssets, candidate);
     if (rel.startsWith("..") || path.isAbsolute(rel)) {
       return false;
     }
     try {
-      const st = await fs.stat(candidate);
-      if (!st.isFile()) return false;
-      const ext = path.extname(candidate).toLowerCase();
-      const body = await fs.readFile(candidate);
+      const lst = await fs.lstat(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) return false;
+      const realCandidate = await fs.realpath(candidate);
+      const realRel = path.relative(realAssets, realCandidate);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) return false;
+      const ext = path.extname(realCandidate).toLowerCase();
+      const body = await fs.readFile(realCandidate);
       const cacheControl = cleanPath.startsWith("/assets/")
         ? "public, max-age=31536000, immutable"
         : "no-store";
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         "content-type": MIME_TYPES[ext] ?? "application/octet-stream",
         "cache-control": cacheControl,
       });
@@ -679,7 +731,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
   };
 
-  const runDoctorChecks = async () => {
+  const runDoctorChecks = async (includeConfigYaml = true) => {
     const checks: DoctorCheck[] = [];
     const gitVer = await checkBinary("git", ["--version"]);
     checks.push({
@@ -756,17 +808,19 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     });
 
     let configYaml: string | null = null;
-    const candidatePaths = [
-      options.configPath,
-      path.join(options.baseDir, "factory.yml"),
-      path.join(options.baseDir, "factory.yaml"),
-    ].filter((p): p is string => Boolean(p));
-    for (const p of candidatePaths) {
-      try {
-        configYaml = redactConfigYaml(await fs.readFile(p, "utf8"));
-        break;
-      } catch {
-        // try next
+    if (includeConfigYaml) {
+      const candidatePaths = [
+        options.configPath,
+        path.join(options.baseDir, "factory.yml"),
+        path.join(options.baseDir, "factory.yaml"),
+      ].filter((p): p is string => Boolean(p));
+      for (const p of candidatePaths) {
+        try {
+          configYaml = redactConfigYaml(await fs.readFile(p, "utf8"));
+          break;
+        } catch {
+          // try next
+        }
       }
     }
 
@@ -815,7 +869,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       json(res, 200, {
         ...session,
         factoryName: options.config.name,
-        csrfToken: session.canMutate ? csrfToken : null,
+        csrfToken: session.canMutate ? getCsrfTokenForSession(session) : null,
         hasTokenAuth: auth.hasTokenAuth,
         hasGitHubOAuth: auth.hasGitHubOAuth,
         hasTrustProxy: auth.hasTrustProxy,
@@ -825,6 +879,10 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
     if (method === "POST" && pathname === "/api/auth/login") {
       try {
+        if (auth.isDisallowedFormContentType(req) || !auth.isSameOriginAllowed(req)) {
+          json(res, 403, { error: "Rejected cross-origin or form-encoded login request." });
+          return;
+        }
         if (!auth.hasTokenAuth) {
           json(res, 400, { error: "Token login is not enabled on this server." });
           return;
@@ -835,12 +893,13 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           json(res, 401, { error: "Invalid operator token." });
           return;
         }
-        const cookieVal = auth.signSessionCookie("operator", "token");
+        const created = auth.createSessionCookie("operator", "token");
+        const sessionCsrf = auth.deriveCsrfToken(created.jti);
         json(
           res,
           200,
-          { authenticated: true, canMutate: true, actor: "operator", csrfToken },
-          { "set-cookie": auth.buildCookieHeader(req, cookieVal, auth.sessionTtlSeconds) }
+          { authenticated: true, canMutate: true, actor: "operator", csrfToken: sessionCsrf },
+          { "set-cookie": auth.buildCookieHeader(req, created.value, auth.sessionTtlSeconds) }
         );
       } catch (err) {
         json(res, 400, { error: err instanceof Error ? err.message : String(err) });
@@ -849,6 +908,19 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/auth/logout") {
+      if (auth.isDisallowedFormContentType(req) || !auth.isSameOriginAllowed(req)) {
+        json(res, 403, { error: "Rejected cross-origin or form-encoded logout request." });
+        return;
+      }
+      const session = await auth.authenticateRequest(req);
+      if (session.authenticated && session.method === "cookie") {
+        const header = req.headers?.["x-ffimpl-csrf"];
+        const provided = Array.isArray(header) ? header[0] : header;
+        if (!provided || !safeEqualString(provided, getCsrfTokenForSession(session))) {
+          json(res, 403, { error: "Missing or invalid x-ffimpl-csrf token." });
+          return;
+        }
+      }
       auth.revokeSessionCookie(req);
       json(
         res,
@@ -871,7 +943,11 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       authorizeUrl.searchParams.set("redirect_uri", redirectUri);
       authorizeUrl.searchParams.set("scope", "read:user");
       authorizeUrl.searchParams.set("state", state);
-      res.writeHead(302, { location: authorizeUrl.toString() });
+      res.writeHead(302, {
+        ...SECURITY_HEADERS,
+        location: authorizeUrl.toString(),
+        "set-cookie": auth.buildOAuthStateCookieHeader(req, state, 600),
+      });
       res.end();
       return;
     }
@@ -883,11 +959,17 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       }
       const code = reqUrl.searchParams.get("code") ?? "";
       const state = reqUrl.searchParams.get("state") ?? "";
-      if (!code || !auth.consumeOAuthState(state)) {
-        json(res, 400, { error: "Invalid or expired GitHub OAuth state." });
+      if (!code || !auth.verifyAndConsumeOAuthState(req, state)) {
+        json(
+          res,
+          400,
+          { error: "Invalid or expired GitHub OAuth state." },
+          { "set-cookie": auth.buildOAuthStateCookieHeader(req, "", 0) }
+        );
         return;
       }
       try {
+        const redirectUri = `${auth.getPublicOrigin(req)}/auth/github/callback`;
         const tokenResp = await fetch("https://github.com/login/oauth/access_token", {
           method: "POST",
           headers: { accept: "application/json", "content-type": "application/json" },
@@ -895,7 +977,9 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
             client_id: options.githubOAuth.clientId,
             client_secret: options.githubOAuth.clientSecret,
             code,
+            redirect_uri: redirectUri,
           }),
+          signal: AbortSignal.timeout(10_000),
         });
         const tokenData = (await tokenResp.json()) as { access_token?: string; error?: string };
         if (!tokenData.access_token) {
@@ -908,20 +992,34 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
             accept: "application/vnd.github+json",
             "user-agent": "ffimpl-server",
           },
+          signal: AbortSignal.timeout(10_000),
         });
         const userData = (await userResp.json()) as { login?: string };
         if (!userData.login) {
           json(res, 401, { error: "Failed to resolve GitHub username." });
           return;
         }
-        if (!isActorAuthorized(userData.login, options.config.trust?.authorized_actors)) {
-          json(res, 403, { error: `GitHub user "${userData.login}" is not in trust.authorized_actors.` });
+        const allowedForOAuth = options.oauthAllowedActors ?? [
+          ...(options.config.trust?.authorized_actors ?? []),
+          ...(options.config.trust?.readonly_actors ?? []),
+        ];
+        if (!isActorAuthorized(userData.login, allowedForOAuth)) {
+          json(
+            res,
+            403,
+            { error: `GitHub user "${userData.login}" is not in trust.authorized_actors.` },
+            { "set-cookie": auth.buildOAuthStateCookieHeader(req, "", 0) }
+          );
           return;
         }
         const cookieVal = auth.signSessionCookie(userData.login, "github-oauth");
         res.writeHead(302, {
+          ...SECURITY_HEADERS,
           location: "/",
-          "set-cookie": auth.buildCookieHeader(req, cookieVal, auth.sessionTtlSeconds),
+          "set-cookie": [
+            auth.buildCookieHeader(req, cookieVal, auth.sessionTtlSeconds),
+            auth.buildOAuthStateCookieHeader(req, "", 0),
+          ],
         });
         res.end();
       } catch (err) {
@@ -950,7 +1048,62 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           json(res, 401, { error: "Invalid webhook HMAC signature." });
           return;
         }
+
+        // Delivery ID deduplication (prevents replay bursts from re-triggering work)
+        const deliveryHdr = isGithub ? req.headers["x-github-delivery"] : req.headers["linear-delivery"];
+        const deliveryId = Array.isArray(deliveryHdr) ? deliveryHdr[0]?.trim() : deliveryHdr?.trim();
+        if (deliveryId) {
+          const nowMs = Date.now();
+          for (const [k, exp] of seenWebhookDeliveries.entries()) {
+            if (exp <= nowMs) seenWebhookDeliveries.delete(k);
+          }
+          if (seenWebhookDeliveries.has(deliveryId)) {
+            json(res, 200, { ok: true, duplicate: true, summary: `Duplicate delivery ${deliveryId} ignored` });
+            return;
+          }
+          if (seenWebhookDeliveries.size >= WEBHOOK_DELIVERY_MAX) {
+            const oldest = seenWebhookDeliveries.keys().next().value;
+            if (oldest) seenWebhookDeliveries.delete(oldest);
+          }
+          seenWebhookDeliveries.set(deliveryId, nowMs + WEBHOOK_DELIVERY_TTL_MS);
+        }
+
         const payload = JSON.parse(rawBody.toString("utf8") || "{}") as Record<string, unknown>;
+
+        // Verify target repository / team binding when present in payload & factory config
+        if (isGithub) {
+          const repoSlug = typeof options.config.repo.repo === "string" ? options.config.repo.repo : "";
+          const targetRepo = typeof options.config.target?.repo === "string" ? options.config.target.repo : "";
+          const backlogRepo =
+            typeof options.config.backlog.repo === "string" ? options.config.backlog.repo : "";
+          const expectedRepo = (repoSlug || targetRepo || backlogRepo).trim().toLowerCase();
+          const payloadRepo =
+            typeof (payload.repository as Record<string, unknown> | undefined)?.full_name === "string"
+              ? ((payload.repository as Record<string, unknown>).full_name as string).trim().toLowerCase()
+              : "";
+          if (expectedRepo && payloadRepo && payloadRepo !== expectedRepo) {
+            json(res, 403, {
+              error: `Webhook repository "${payloadRepo}" does not match factory repo "${expectedRepo}".`,
+            });
+            return;
+          }
+        } else {
+          const expectedTeam = (
+            typeof options.config.backlog.team === "string" ? options.config.backlog.team : ""
+          )
+            .trim()
+            .toLowerCase();
+          const dataObj = payload.data as Record<string, unknown> | undefined;
+          const teamObj = dataObj?.team as Record<string, unknown> | undefined;
+          const payloadTeam = typeof teamObj?.key === "string" ? teamObj.key.trim().toLowerCase() : "";
+          if (expectedTeam && payloadTeam && payloadTeam !== expectedTeam) {
+            json(res, 403, {
+              error: `Webhook team "${payloadTeam}" does not match factory team "${expectedTeam}".`,
+            });
+            return;
+          }
+        }
+
         const eventHeader = req.headers["x-github-event"];
         const ghEvent = Array.isArray(eventHeader) ? eventHeader[0] : eventHeader;
         const parsed = isGithub
@@ -962,19 +1115,29 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
         if (parsed.trigger === "tick" && !schedulerPaused) {
           void runSchedulerCycle("webhook", parsed.issueId);
-        } else if (parsed.trigger === "probe" && !schedulerPaused && Object.keys(options.config.probes ?? {}).length > 0) {
+        } else if (
+          parsed.trigger === "probe" &&
+          !schedulerPaused &&
+          !probeInFlight &&
+          Object.keys(options.config.probes ?? {}).length > 0
+        ) {
+          probeInFlight = true;
           void (async () => {
-            const engine = new FactoryEngine(options.config, options.registry);
-            const rec = createLiveRunRecorder(options.baseDir, options.config.name, "webhook-probe", {
-              dataDir: factoryDir,
-            });
-            const probeReport = await engine.runProbes({
-              baseDir: options.baseDir,
-              openIssueOnFailure: true,
-              onEvent: rec.onEvent,
-            });
-            await rec.finalize(probeReport.events);
-            await pushSseSnapshot();
+            try {
+              const engine = new FactoryEngine(options.config, options.registry);
+              const rec = createLiveRunRecorder(options.baseDir, options.config.name, "webhook-probe", {
+                dataDir: factoryDir,
+              });
+              const probeReport = await engine.runProbes({
+                baseDir: options.baseDir,
+                openIssueOnFailure: true,
+                onEvent: rec.onEvent,
+              });
+              await rec.finalize(probeReport.events);
+              await pushSseSnapshot();
+            } finally {
+              probeInFlight = false;
+            }
           })();
         }
 
@@ -1037,9 +1200,10 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/doctor") {
-      if (!(await requireReadAuth(req, res))) return;
+      const session = await requireReadAuth(req, res);
+      if (!session) return;
       try {
-        json(res, 200, await runDoctorChecks());
+        json(res, 200, await runDoctorChecks(session.canMutate));
       } catch (err) {
         json(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
@@ -1159,6 +1323,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
         return;
       }
       res.writeHead(200, {
+        ...SECURITY_HEADERS,
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         connection: "keep-alive",
@@ -1226,6 +1391,15 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       if (!(await requireMutateAuth(req, res))) return;
       try {
         const body = await readJsonBody(req);
+        const wantsNonDraft = body.draft === false && options.config.target?.draft !== false;
+        const wantsAutoMerge = body.autoMerge === true && options.config.target?.auto_merge !== true;
+        if ((wantsNonDraft || wantsAutoMerge) && !options.allowAutonomyOverride) {
+          json(res, 403, {
+            error:
+              "Security violation: autonomy-weakening overrides (draft=false, autoMerge=true) are disabled over HTTP unless --allow-autonomy-override is enabled.",
+          });
+          return;
+        }
         const issueId = typeof body.issueId === "string" && body.issueId.trim() ? body.issueId.trim() : undefined;
         const report = await runTickOperation({
           issueId,
@@ -1298,8 +1472,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           return;
         }
         const gateId = typeof body.gateId === "string" && body.gateId.trim() ? body.gateId.trim() : "*";
-        const approvedBy =
-          typeof body.by === "string" && body.by.trim() ? body.by.trim() : session.actor;
+        const approvedBy = session.actor;
         const record = {
           issueId,
           gateId,
@@ -1488,7 +1661,11 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     if (method === "GET" && !pathname.startsWith("/api/") && !pathname.startsWith("/webhooks/")) {
       if (await serveStaticFile(pathname, res)) return;
       if (await serveStaticFile("/index.html", res)) return;
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      });
       res.end(buildFallbackHtml(options.config.name));
       return;
     }

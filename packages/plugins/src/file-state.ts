@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import {
@@ -48,7 +49,7 @@ export class FileStateStore implements StateStore {
 
   private async writeDisk(state: FactoryState): Promise<void> {
     await fs.mkdir(path.dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${randomBytes(6).toString("hex")}.tmp`;
     await fs.writeFile(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
     await fs.rename(tmp, this.filePath);
   }

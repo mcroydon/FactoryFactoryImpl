@@ -49,6 +49,14 @@ async function resolveGitIdentityEnv(cwd: string): Promise<Record<string, string
   return extra;
 }
 
+function validateBranchName(branch: string | undefined): string {
+  const clean = (branch ?? "main").trim();
+  if (!clean || clean.startsWith("-") || /\s/.test(clean) || clean.includes("..")) {
+    throw new Error(`Security violation: invalid git default_branch "${branch ?? ""}"`);
+  }
+  return clean;
+}
+
 async function runGit(cwd: string, args: string[]): Promise<string> {
   const extraEnv =
     args[0] === "commit" || args[0] === "merge" ? await resolveGitIdentityEnv(cwd) : undefined;
@@ -126,7 +134,7 @@ export class LocalGitRepoPlugin implements RepoPlugin {
   ): Promise<WorkspaceHandle> {
     const repoDir = this.resolveRepoDir(repoConfig, ctx);
     return this.withRepoLock(repoDir, async () => {
-      const defaultBranch = repoConfig.default_branch ?? "main";
+      const defaultBranch = validateBranchName(repoConfig.default_branch);
       await this.ensureGitRepo(repoDir, defaultBranch);
       const { agentsMd, catalogInfo } = await this.readContext(repoConfig, ctx);
 
@@ -263,7 +271,7 @@ export class LocalGitRepoPlugin implements RepoPlugin {
         );
       }
 
-      const defaultBranch = repoConfig.default_branch ?? "main";
+      const defaultBranch = validateBranchName(repoConfig.default_branch);
 
       // Stage and commit inside workspace (works for both isolated worktree and direct repo)
       await runGit(workspace.path, ["add", "-A"]);

@@ -22,12 +22,15 @@ FROM node:26-alpine
 ARG INSTALL_CLAUDE=1
 ARG INSTALL_CODEX=0
 ARG INSTALL_GEMINI=0
+ARG CLAUDE_CODE_VERSION=1
+ARG CODEX_VERSION=0
+ARG GEMINI_CLI_VERSION=0
 
 RUN apk add --no-cache git ripgrep ca-certificates
 
-RUN if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g @anthropic-ai/claude-code; fi \
- && if [ "$INSTALL_CODEX" = "1" ]; then npm install -g @openai/codex; fi \
- && if [ "$INSTALL_GEMINI" = "1" ]; then npm install -g @google/gemini-cli; fi \
+RUN if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; fi \
+ && if [ "$INSTALL_CODEX" = "1" ]; then npm install -g "@openai/codex@${CODEX_VERSION}"; fi \
+ && if [ "$INSTALL_GEMINI" = "1" ]; then npm install -g "@google/gemini-cli@${GEMINI_CLI_VERSION}"; fi \
  && npm cache clean --force
 
 # Run as unprivileged `node` user (UID 1000) with read-only rootfs + /tmp tmpfs at runtime

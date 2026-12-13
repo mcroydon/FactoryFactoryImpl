@@ -13,6 +13,7 @@ export interface PgQueryResult<R = Record<string, unknown>> {
 
 export interface PgQueryable {
   query<R = Record<string, unknown>>(text: string, params?: unknown[]): Promise<PgQueryResult<R>>;
+  connect?: () => Promise<PgQueryable & { release?: () => void }>;
   end?: () => Promise<void>;
 }
 
@@ -127,33 +128,57 @@ export class PostgresStateStore implements StateStore {
     };
   }
 
-  private async saveState(factoryName: string, state: FactoryState): Promise<void> {
-    const db = await this.getClient();
-    const updatedAt = new Date().toISOString();
-    const copy: FactoryState = { ...state, factoryName, updatedAt };
-    await db.query(
-      `INSERT INTO ${this.tableName} (factory_name, state_json, updated_at)
-       VALUES ($1, $2::jsonb, $3::timestamptz)
-       ON CONFLICT (factory_name) DO UPDATE SET state_json = EXCLUDED.state_json, updated_at = EXCLUDED.updated_at`,
-      [factoryName, JSON.stringify(copy), updatedAt]
-    );
+  private async withStateTransaction(
+    factoryName: string,
+    mutate: (state: FactoryState) => void
+  ): Promise<void> {
+    const rootDb = await this.getClient();
+    const dedicated = rootDb.connect ? await rootDb.connect() : rootDb;
+    const release = (dedicated as { release?: () => void }).release;
+    try {
+      await dedicated.query("BEGIN");
+      const res = await dedicated.query<{ state_json: FactoryState | string }>(
+        `SELECT state_json FROM ${this.tableName} WHERE factory_name = $1 FOR UPDATE`,
+        [factoryName]
+      );
+      const raw = res.rows[0]?.state_json;
+      const st: FactoryState =
+        raw === undefined
+          ? createEmptyState(factoryName)
+          : typeof raw === "string"
+            ? (JSON.parse(raw) as FactoryState)
+            : { ...createEmptyState(factoryName), ...raw };
+      mutate(st);
+      const updatedAt = new Date().toISOString();
+      const copy: FactoryState = { ...st, factoryName, updatedAt };
+      await dedicated.query(
+        `INSERT INTO ${this.tableName} (factory_name, state_json, updated_at)
+         VALUES ($1, $2::jsonb, $3::timestamptz)
+         ON CONFLICT (factory_name) DO UPDATE SET state_json = EXCLUDED.state_json, updated_at = EXCLUDED.updated_at`,
+        [factoryName, JSON.stringify(copy), updatedAt]
+      );
+      await dedicated.query("COMMIT");
+    } catch (err) {
+      await dedicated.query("ROLLBACK").catch(() => undefined);
+      throw err;
+    } finally {
+      release?.call(dedicated);
+    }
   }
 
   async acquireLease(factoryName: string, issueId: string, ownerId: string, ttlMs: number): Promise<boolean> {
     const db = await this.getClient();
-    const now = new Date();
-    const expires = new Date(now.getTime() + ttlMs);
     const res = await db.query<{ owner_id: string }>(
       `INSERT INTO ${this.tableName}_leases (factory_name, issue_id, owner_id, acquired_at, expires_at)
-       VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz)
+       VALUES ($1, $2, $3, NOW(), NOW() + ($4 * INTERVAL '1 millisecond'))
        ON CONFLICT (factory_name, issue_id) DO UPDATE
          SET owner_id = EXCLUDED.owner_id,
-             acquired_at = EXCLUDED.acquired_at,
-             expires_at = EXCLUDED.expires_at
-         WHERE ${this.tableName}_leases.expires_at <= $4::timestamptz
+             acquired_at = NOW(),
+             expires_at = NOW() + ($4 * INTERVAL '1 millisecond')
+         WHERE ${this.tableName}_leases.expires_at <= NOW()
             OR ${this.tableName}_leases.owner_id = EXCLUDED.owner_id
        RETURNING owner_id`,
-      [factoryName, issueId, ownerId, now.toISOString(), expires.toISOString()]
+      [factoryName, issueId, ownerId, Math.max(1, Math.floor(ttlMs))]
     );
     return res.rows.length > 0 && res.rows[0].owner_id === ownerId;
   }
@@ -167,9 +192,9 @@ export class PostgresStateStore implements StateStore {
   }
 
   async recordApproval(factoryName: string, record: ApprovalRecord): Promise<void> {
-    const st = await this.load(factoryName);
-    st.approvals.push(record);
-    await this.saveState(factoryName, st);
+    await this.withStateTransaction(factoryName, (st) => {
+      st.approvals.push(record);
+    });
   }
 
   async hasApproval(factoryName: string, issueId: string, gateId?: string): Promise<boolean> {
@@ -180,28 +205,28 @@ export class PostgresStateStore implements StateStore {
   }
 
   async recordOutcome(factoryName: string, outcome: HistoricalOutcome): Promise<void> {
-    const st = await this.load(factoryName);
-    st.history.push(outcome);
-    if (st.history.length > 500) {
-      st.history = st.history.slice(-500);
-    }
-    st.totals.issuesProcessed += 1;
-    if (outcome.finalStatus === "done") st.totals.issuesSucceeded += 1;
-    st.totals.tokensUsed += outcome.tokensUsed;
-    st.totals.costUsd = Number((st.totals.costUsd + outcome.costUsd).toFixed(6));
-    await this.saveState(factoryName, st);
+    await this.withStateTransaction(factoryName, (st) => {
+      st.history.push(outcome);
+      if (st.history.length > 500) {
+        st.history = st.history.slice(-500);
+      }
+      st.totals.issuesProcessed += 1;
+      if (outcome.finalStatus === "done") st.totals.issuesSucceeded += 1;
+      st.totals.tokensUsed += outcome.tokensUsed;
+      st.totals.costUsd = Number((st.totals.costUsd + outcome.costUsd).toFixed(6));
+    });
   }
 
   async recordScoutRun(factoryName: string, titles: string[], ranAt?: string): Promise<void> {
-    const st = await this.load(factoryName);
-    st.lastScoutAt = ranAt ?? new Date().toISOString();
-    const existing = new Set(st.scoutedTitles ?? []);
-    for (const t of titles) {
-      const norm = t.trim().toLowerCase();
-      if (norm) existing.add(norm);
-    }
-    st.scoutedTitles = [...existing].slice(-200);
-    await this.saveState(factoryName, st);
+    await this.withStateTransaction(factoryName, (st) => {
+      st.lastScoutAt = ranAt ?? new Date().toISOString();
+      const existing = new Set(st.scoutedTitles ?? []);
+      for (const t of titles) {
+        const norm = t.trim().toLowerCase();
+        if (norm) existing.add(norm);
+      }
+      st.scoutedTitles = [...existing].slice(-200);
+    });
   }
 
   async close(): Promise<void> {
@@ -242,6 +267,7 @@ export class HttpStateStore implements StateStore {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15_000),
     });
     if (!resp.ok) {
       const txt = await resp.text().catch(() => "");

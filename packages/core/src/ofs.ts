@@ -95,14 +95,20 @@ export function parseMarkdownFrontmatter(markdown: string): {
   return { frontmatter, body: match[2].trim() };
 }
 
+const RESERVED_PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function normalizeWorkerId(raw: string): string {
-  return raw
+  const cleaned = raw
     .trim()
     .replace(/^workers\//, "")
     .replace(/^agents\//, "")
     .replace(/\/(worker|agent)\.md$/i, "")
     .replace(/[^a-zA-Z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  if (!cleaned || RESERVED_PROTOTYPE_KEYS.has(cleaned.toLowerCase())) {
+    throw new Error(`Security violation: disallowed OFS identifier "${raw}"`);
+  }
+  return cleaned;
 }
 
 function extractRepoSlug(repositories: unknown): string | undefined {
@@ -355,7 +361,7 @@ export function compileOpenFactorySpec(
   }
 
   // 2. Parse workers/*/worker.md -> workers:
-  const workers: Record<string, WorkerConfig> = {};
+  const workers: Record<string, WorkerConfig> = Object.create(null);
   let foremanWorker: string | undefined;
   const sharedSkills = bundle.sharedSkillPaths ?? [];
 
@@ -396,7 +402,7 @@ export function compileOpenFactorySpec(
   }
 
   // 3. Parse scorers/*/scorer.md -> llm-judge gates
-  const gates: Record<string, GateConfig> = {};
+  const gates: Record<string, GateConfig> = Object.create(null);
   const mappedScorers: string[] = [];
 
   for (const [rawSlug, scorerMd] of Object.entries(bundle.scorers ?? {})) {
@@ -441,7 +447,7 @@ export function compileOpenFactorySpec(
     if (st.transitions) sawSemanticTransitions = true;
 
     if (st.worker) {
-      if (!workers[st.worker]) {
+      if (!Object.prototype.hasOwnProperty.call(workers, st.worker)) {
         const mapped = mapOfsHarnessToPlugin(defaults.harness, defaults.model, st.worker, warnings);
         workers[st.worker] = {
           plugin: mapped.plugin,
@@ -600,8 +606,8 @@ export function compileOpenFactorySpec(
           plugin: "git-worktree",
           cleanup: true,
         },
-    workers,
-    gates,
+    workers: { ...workers },
+    gates: { ...gates },
     target:
       mode === "github"
         ? {

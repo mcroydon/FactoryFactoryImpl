@@ -8,27 +8,50 @@ import {
   OfsWorkerFile,
 } from "@ffimpl/core";
 
-async function readDirSafe(dir: string) {
-  return fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+async function isPathConfined(realBase: string, candidatePath: string): Promise<string | null> {
+  try {
+    const lst = await fs.lstat(candidatePath);
+    if (lst.isSymbolicLink()) return null;
+    const realTarget = await fs.realpath(candidatePath);
+    const rel = path.relative(realBase, realTarget);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    return realTarget;
+  } catch {
+    return null;
+  }
 }
 
-async function readFileIfExists(filePath: string): Promise<string | null> {
-  return fs.readFile(filePath, "utf8").catch(() => null);
+async function readDirSafe(dir: string, realBase: string) {
+  const safeDir = await isPathConfined(realBase, dir);
+  if (!safeDir) return [];
+  return fs.readdir(safeDir, { withFileTypes: true }).catch(() => []);
 }
 
-async function findSkillPaths(rootDir: string, baseDir: string): Promise<string[]> {
+async function readFileIfExists(filePath: string, realBase: string): Promise<string | null> {
+  const safeFile = await isPathConfined(realBase, filePath);
+  if (!safeFile) return null;
+  const lst = await fs.lstat(safeFile).catch(() => null);
+  if (!lst || !lst.isFile()) return null;
+  return fs.readFile(safeFile, "utf8").catch(() => null);
+}
+
+async function findSkillPaths(rootDir: string, realBase: string): Promise<string[]> {
   const results: string[] = [];
-  const entries = await readDirSafe(rootDir);
+  const entries = await readDirSafe(rootDir, realBase);
   for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
     const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
       const skillMd = path.join(full, "SKILL.md");
-      const exists = await fs.access(skillMd).then(() => true).catch(() => false);
-      if (exists) {
-        results.push(path.relative(baseDir, skillMd).replace(/\\/g, "/"));
+      const safeSkill = await isPathConfined(realBase, skillMd);
+      if (safeSkill) {
+        results.push(path.relative(realBase, safeSkill).replace(/\\/g, "/"));
       }
     } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
-      results.push(path.relative(baseDir, full).replace(/\\/g, "/"));
+      const safeFile = await isPathConfined(realBase, full);
+      if (safeFile) {
+        results.push(path.relative(realBase, safeFile).replace(/\\/g, "/"));
+      }
     }
   }
   return results.sort();
@@ -43,10 +66,11 @@ export async function loadOfsDirectory(
   factoryYamlText: string,
   options: OfsCompileOptions = {}
 ): Promise<OfsCompileResult> {
-  const workers: Record<string, OfsWorkerFile> = {};
-  const stages: Record<string, string> = {};
-  const scorers: Record<string, string> = {};
-  const runners: Record<string, string> = {};
+  const realBase = await fs.realpath(baseDir).catch(() => path.resolve(baseDir));
+  const workers: Record<string, OfsWorkerFile> = Object.create(null);
+  const stages: Record<string, string> = Object.create(null);
+  const scorers: Record<string, string> = Object.create(null);
+  const runners: Record<string, string> = Object.create(null);
   const automationNames: string[] = [];
 
   // 1. Workers (`workers/<name>/worker.md` or legacy `agents/<name>/agent.md`)
@@ -54,59 +78,62 @@ export async function loadOfsDirectory(
     ["workers", "worker.md"],
     ["agents", "agent.md"],
   ] as const) {
-    const dir = path.join(baseDir, folder);
-    for (const entry of await readDirSafe(dir)) {
-      if (!entry.isDirectory()) continue;
+    const dir = path.join(realBase, folder);
+    for (const entry of await readDirSafe(dir, realBase)) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       const mdPath = path.join(dir, entry.name, fileName);
-      const md = await readFileIfExists(mdPath);
+      const md = await readFileIfExists(mdPath, realBase);
       if (md === null) continue;
-      if (!workers[entry.name]) {
-        const skillPaths = await findSkillPaths(path.join(dir, entry.name, "skills"), baseDir);
+      if (!Object.prototype.hasOwnProperty.call(workers, entry.name)) {
+        const skillPaths = await findSkillPaths(path.join(dir, entry.name, "skills"), realBase);
         workers[entry.name] = { markdown: md, skillPaths };
       }
     }
   }
 
   // 2. Stages (`stages/<name>.md`)
-  for (const entry of await readDirSafe(path.join(baseDir, "stages"))) {
-    if (!entry.isFile() || !/\.md$/i.test(entry.name)) continue;
-    const content = await readFileIfExists(path.join(baseDir, "stages", entry.name));
+  for (const entry of await readDirSafe(path.join(realBase, "stages"), realBase)) {
+    if (!entry.isFile() || entry.isSymbolicLink() || !/\.md$/i.test(entry.name)) continue;
+    const content = await readFileIfExists(path.join(realBase, "stages", entry.name), realBase);
     if (content !== null) {
       stages[entry.name.replace(/\.md$/i, "")] = content.trim();
     }
   }
 
   // 3. Scorers (`scorers/<slug>/scorer.md`)
-  for (const entry of await readDirSafe(path.join(baseDir, "scorers"))) {
-    if (!entry.isDirectory()) continue;
-    const content = await readFileIfExists(path.join(baseDir, "scorers", entry.name, "scorer.md"));
+  for (const entry of await readDirSafe(path.join(realBase, "scorers"), realBase)) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const content = await readFileIfExists(
+      path.join(realBase, "scorers", entry.name, "scorer.md"),
+      realBase
+    );
     if (content !== null) {
       scorers[entry.name] = content;
     }
   }
 
   // 4. Runners (`runners/<name>.yaml|yml`)
-  for (const entry of await readDirSafe(path.join(baseDir, "runners"))) {
-    if (!entry.isFile() || !/\.ya?ml$/i.test(entry.name)) continue;
-    const content = await readFileIfExists(path.join(baseDir, "runners", entry.name));
+  for (const entry of await readDirSafe(path.join(realBase, "runners"), realBase)) {
+    if (!entry.isFile() || entry.isSymbolicLink() || !/\.ya?ml$/i.test(entry.name)) continue;
+    const content = await readFileIfExists(path.join(realBase, "runners", entry.name), realBase);
     if (content !== null) {
       runners[entry.name.replace(/\.ya?ml$/i, "")] = content;
     }
   }
 
   // 5. Shared skills (`skills/*/SKILL.md` or `skills/*.md`)
-  const sharedSkillPaths = await findSkillPaths(path.join(baseDir, "skills"), baseDir);
+  const sharedSkillPaths = await findSkillPaths(path.join(realBase, "skills"), realBase);
 
   // 6. Automations & Benchmarks (detected for transparency warnings)
-  for (const entry of await readDirSafe(path.join(baseDir, "automations"))) {
+  for (const entry of await readDirSafe(path.join(realBase, "automations"), realBase)) {
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory() || entry.isFile()) {
       automationNames.push(entry.name.replace(/\.md$/i, ""));
     }
   }
-  const hasBenchmarks = await fs
-    .access(path.join(baseDir, "benchmarks", "suite.yaml"))
-    .then(() => true)
-    .catch(() => false);
+  const hasBenchmarks = Boolean(
+    await isPathConfined(realBase, path.join(realBase, "benchmarks", "suite.yaml"))
+  );
 
   const bundle: OfsBundle = {
     factoryYaml: factoryYamlText,

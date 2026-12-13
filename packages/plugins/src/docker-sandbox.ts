@@ -1,4 +1,5 @@
 import { exec, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { lstatSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -6,6 +7,7 @@ import { SandboxConfig, scrubHostEnv, WorkspaceHandle } from "@ffimpl/core";
 import { isRemoteSandbox, runInRemoteSandbox } from "./remote-sandbox.js";
 
 const execAsync = promisify(exec);
+const MAX_CONTAINER_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export interface SandboxExecResult {
   stdout: string;
@@ -31,6 +33,8 @@ export interface DockerRunOptions {
   argv?: string[];
   /** Optional stdin payload piped when running inside Docker. */
   stdin?: string;
+  /** Optional deterministic/generated container name for reliable timeout cleanup (`docker rm -f`). */
+  containerName?: string;
 }
 
 export type ContainerSandboxPlugin = "docker" | "podman" | "apple-container";
@@ -126,11 +130,19 @@ export function buildDockerRunArgs(
   }
 
   const args: string[] = ["run", "--rm"];
+  if (options.containerName) {
+    args.push("--name", options.containerName);
+  }
   if (options.interactiveStdin) {
     args.push("-i");
   }
 
+  const containerUser =
+    typeof sandbox.user === "string" && sandbox.user.trim() ? sandbox.user.trim() : "1000:1000";
+
   args.push(
+    "--user",
+    containerUser,
     "--network",
     network,
     "--cap-drop=ALL",
@@ -180,8 +192,9 @@ export function buildDockerRunArgs(
     ...(readOnly ? { HOME: "/tmp" } : {}),
     ...passEnv,
   };
-  for (const [k, v] of Object.entries(effectiveEnv)) {
-    args.push("-e", `${k}=${v}`);
+  for (const k of Object.keys(effectiveEnv)) {
+    // Pass key name only so secret values are inherited from child process env and never exposed in `ps` argv
+    args.push("-e", k);
   }
 
   args.push(image);
@@ -197,27 +210,55 @@ function spawnBuffered(
   bin: string,
   args: string[],
   timeoutMs: number,
-  stdinPayload?: string
+  stdinPayload?: string,
+  childEnv?: NodeJS.ProcessEnv,
+  containerName?: string
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve) => {
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(childEnv ? { env: childEnv } : {}),
+    });
     let stdout = "";
     let stderr = "";
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     let settled = false;
 
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
         child.kill("SIGTERM");
+        if (containerName) {
+          try {
+            const rm = spawn(bin, ["rm", "-f", containerName], { stdio: "ignore" });
+            rm.on("error", () => undefined);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
         resolve({ stdout, stderr: `${stderr}\nContainer command timed out after ${timeoutMs}ms`.trim(), exitCode: 124 });
       }
     }, timeoutMs);
 
     child.stdout.on("data", (d: Buffer) => {
-      stdout += d.toString("utf8");
+      if (stdoutBytes < MAX_CONTAINER_OUTPUT_BYTES) {
+        const remaining = MAX_CONTAINER_OUTPUT_BYTES - stdoutBytes;
+        const slice = d.length > remaining ? d.subarray(0, remaining) : d;
+        stdout += slice.toString("utf8");
+        stdoutBytes += slice.length;
+      }
     });
     child.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
+      if (stderrBytes < MAX_CONTAINER_OUTPUT_BYTES) {
+        const remaining = MAX_CONTAINER_OUTPUT_BYTES - stderrBytes;
+        const slice = d.length > remaining ? d.subarray(0, remaining) : d;
+        stderr += slice.toString("utf8");
+        stderrBytes += slice.length;
+      }
+    });
+    child.stdin.on("error", () => {
+      // Ignore EPIPE when container exits before stdin finishes writing
     });
     child.on("error", (err) => {
       if (!settled) {
@@ -266,11 +307,21 @@ export async function runInWorkspaceSandbox(
 
   if (workspace.sandbox && isContainerSandbox(workspace.sandbox)) {
     const bin = resolveContainerBin(workspace.sandbox);
+    const isOci = workspace.sandbox.plugin !== "apple-container";
+    const containerName = isOci
+      ? dockerOptions.containerName ?? `ffimpl-${randomBytes(6).toString("hex")}`
+      : undefined;
     const args = buildDockerRunArgs(workspace.path, command, workspace.sandbox, extraEnv, {
       ...dockerOptions,
+      containerName,
       interactiveStdin: dockerOptions.interactiveStdin ?? dockerOptions.stdin !== undefined,
     });
-    const res = await spawnBuffered(bin, args, timeoutMs, dockerOptions.stdin);
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...(workspace.sandbox.read_only !== false ? { HOME: "/tmp" } : {}),
+      ...extraEnv,
+    };
+    const res = await spawnBuffered(bin, args, timeoutMs, dockerOptions.stdin, childEnv, containerName);
     return { ...res, containerized: true };
   }
 

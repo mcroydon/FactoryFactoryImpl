@@ -125,6 +125,7 @@ async function githubFetch<T>(
 ): Promise<T> {
   const res = await fetch(`${apiBase}${endpointPath}`, {
     ...init,
+    signal: init.signal ?? AbortSignal.timeout(15_000),
     headers: {
       authorization: `Bearer ${token}`,
       accept: "application/vnd.github+json",
@@ -215,6 +216,7 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
         body: string | null;
         state: string;
         locked?: boolean;
+        updated_at?: string;
         pull_request?: unknown;
         user?: { login?: string } | null;
         author_association?: string;
@@ -276,11 +278,60 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
       } else if (issuePolicy === "locked-only") {
         allowed = authorTrusted || Boolean(i.locked);
       } else if (issuePolicy === "labeled-by-authorized") {
-        // On GitHub, only users with triage/write access can apply labels
+        // Verify required labels were applied by an authorized actor AND no post-label body edit occurred
         const hasRequiredLabels =
           Boolean(config.labels?.length) &&
           config.labels!.every((req) => labels.includes(req));
-        allowed = authorTrusted || hasRequiredLabels;
+        if (authorTrusted) {
+          allowed = true;
+        } else if (hasRequiredLabels) {
+          const events = await githubFetch<
+            Array<{
+              event?: string;
+              created_at?: string;
+              actor?: { login?: string } | null;
+              label?: { name?: string } | null;
+            }>
+          >(apiBase, token, `/repos/${repo}/issues/${i.number}/events?per_page=100`).catch(() => []);
+
+          const explicitActors = [
+            ...(ctx.trust?.authorized_actors ?? []),
+            ...(extraActors ?? []),
+          ]
+            .map((a) => a.trim().toLowerCase())
+            .filter(Boolean);
+
+          const requiredSet = new Set(config.labels ?? []);
+          const verifiedLabels = new Set<string>();
+          let latestLabelMs = 0;
+
+          for (const ev of events) {
+            if (ev.event !== "labeled") continue;
+            const lblName = ev.label?.name ?? "";
+            if (!requiredSet.has(lblName)) continue;
+            const actorLogin = ev.actor?.login?.trim().toLowerCase();
+            if (!actorLogin) continue;
+            // If explicit authorized_actors are configured, labeler must be in that allowlist.
+            // Otherwise, on GitHub only triage/write users can apply labels, and labeler must not be the untrusted author.
+            const labelerAllowed =
+              explicitActors.length > 0
+                ? explicitActors.includes(actorLogin)
+                : actorLogin !== (authorLogin ?? "").trim().toLowerCase();
+            if (!labelerAllowed) continue;
+            verifiedLabels.add(lblName);
+            const evMs = ev.created_at ? Date.parse(ev.created_at) : 0;
+            if (!Number.isNaN(evMs) && evMs > latestLabelMs) {
+              latestLabelMs = evMs;
+            }
+          }
+
+          const allLabelsVerified = [...requiredSet].every((req) => verifiedLabels.has(req));
+          const updatedMs = i.updated_at ? Date.parse(i.updated_at) : 0;
+          // Allow 2s slack for GitHub setting updated_at alongside the label event; locked issues cannot be edited by outsiders
+          const notEditedAfterLabel =
+            Boolean(i.locked) || !i.updated_at || Number.isNaN(updatedMs) || updatedMs <= latestLabelMs + 2000;
+          allowed = allLabelsVerified && notEditedAfterLabel;
+        }
       }
 
       if (!allowed) continue;

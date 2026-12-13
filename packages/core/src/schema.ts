@@ -292,6 +292,10 @@ export const TrustConfigSchema = z.object({
     .array(z.string().min(1))
     .default([])
     .describe("Explicit allowlist of actor logins (e.g. GitHub usernames) authorized to trigger work or /approve"),
+  readonly_actors: z
+    .array(z.string().min(1))
+    .optional()
+    .describe("Optional allowlist of actor logins granted read-only Control Plane access without mutation rights"),
   allowed_associations: z
     .array(AuthorAssociationSchema)
     .default(["OWNER", "MEMBER", "COLLABORATOR"])
@@ -769,6 +773,7 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
         description: "Public-repo authorization, actor allowlist, deny_paths, and host credential scrubbing",
         properties: {
           authorized_actors: { type: "array", items: { type: "string" } },
+          readonly_actors: { type: "array", items: { type: "string" } },
           allowed_associations: {
             type: "array",
             items: {

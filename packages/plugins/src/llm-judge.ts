@@ -1,5 +1,11 @@
 import { promises as fs } from "node:fs";
-import { GateInput, GatePlugin, GateResult, PluginContext } from "@ffimpl/core";
+import {
+  GateInput,
+  GatePlugin,
+  GateResult,
+  PluginContext,
+  wrapUntrustedIssueInput,
+} from "@ffimpl/core";
 import { callLlmJson, isLiveModel } from "./llm-client.js";
 import { assertSafeWorkspacePath } from "./workspace-security.js";
 
@@ -78,7 +84,9 @@ export class LlmJudgeGatePlugin implements GatePlugin {
           `Respond ONLY with JSON: {"score": 0.92, "summary": "...", "criteriaResults": [{"criterion": "...", "met": true, "note": "..."}]}`,
         ].join("\n"),
         prompt: [
-          `## Issue ${input.issue.id}: ${input.issue.title}\n${input.issue.description}`,
+          input.issue.metadata?.untrustedAuthor
+            ? `## Issue ${input.issue.id}\n${wrapUntrustedIssueInput(`Title: ${input.issue.title}\n${input.issue.description}`)}`
+            : `## Issue ${input.issue.id}: ${input.issue.title}\n${input.issue.description}`,
           `## Rubric\n${rubric}`,
           `## Acceptance Criteria\n${criteria.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
           input.workspace.agentsMd ? `## AGENTS.md\n${input.workspace.agentsMd}` : "",

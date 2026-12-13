@@ -1,6 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { PluginContext, TwinConfig, TwinHandle, TwinPlugin } from "@ffimpl/core";
+import {
+  PluginContext,
+  sanitizeInjectedEnv,
+  scrubHostEnv,
+  TwinConfig,
+  TwinHandle,
+  TwinPlugin,
+} from "@ffimpl/core";
 
 const execFileAsync = promisify(execFile);
 
@@ -8,7 +15,7 @@ async function waitForReadyUrl(url: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
       if (res.ok) return;
     } catch {
       // still starting up
@@ -16,6 +23,15 @@ async function waitForReadyUrl(url: string, timeoutMs: number): Promise<void> {
     await new Promise((r) => setTimeout(r, 150));
   }
   throw new Error(`Digital Twin readiness probe timed out after ${timeoutMs}ms waiting for ${url}`);
+}
+
+export function normalizeTwinPortMapping(port: string): string {
+  const trimmed = port.trim();
+  // Prefix unprefixed `hostPort:containerPort` mappings with `127.0.0.1:` so twins never expose on 0.0.0.0 by default
+  if (/^\d+(?:-\d+)?:\d+(?:-\d+)?(?:\/(?:tcp|udp))?$/i.test(trimmed)) {
+    return `127.0.0.1:${trimmed}`;
+  }
+  return trimmed;
 }
 
 /**
@@ -33,15 +49,17 @@ export class ProcessTwinPlugin implements TwinPlugin {
       throw new Error(`Process twin "${name}" requires a \`command\` property`);
     }
 
-    const exportedEnv: Record<string, string> = { ...(config.env ?? {}) };
+    const exportedEnv: Record<string, string> = sanitizeInjectedEnv({ ...(config.env ?? {}) });
     if (config.ready_url) {
       exportedEnv[`TWIN_${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_URL`] = config.ready_url;
     }
 
+    const baseEnv =
+      ctx.trust?.scrub_host_env === false ? { ...process.env } : scrubHostEnv(process.env);
     const child = spawn(config.command, {
       cwd: ctx.baseDir,
       shell: true,
-      env: { ...process.env, ...exportedEnv },
+      env: { ...baseEnv, ...exportedEnv },
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -110,22 +128,35 @@ export class DockerTwinPlugin implements TwinPlugin {
     }
     const dockerBin = typeof config.docker_bin === "string" ? config.docker_bin : "docker";
     const containerName = `ff-twin-${name.replace(/[^a-z0-9-]/gi, "")}-${Date.now().toString(36)}`;
-    const args: string[] = ["run", "-d", "--rm", "--name", containerName];
+    const args: string[] = [
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      containerName,
+      "--cap-drop=ALL",
+      "--security-opt=no-new-privileges",
+      "--pids-limit",
+      "128",
+      "--memory",
+      "512m",
+    ];
 
     for (const port of config.ports ?? []) {
-      args.push("-p", port);
+      args.push("-p", normalizeTwinPortMapping(port));
     }
-    for (const [k, v] of Object.entries(config.env ?? {})) {
-      args.push("-e", `${k}=${v}`);
+    const safeEnv = sanitizeInjectedEnv(config.env ?? {});
+    for (const k of Object.keys(safeEnv)) {
+      args.push("-e", k);
     }
     args.push(config.image);
     if (config.command) {
       args.push("sh", "-c", config.command);
     }
 
-    await execFileAsync(dockerBin, args);
+    await execFileAsync(dockerBin, args, { env: { ...process.env, ...safeEnv } });
 
-    const exportedEnv: Record<string, string> = { ...(config.env ?? {}) };
+    const exportedEnv: Record<string, string> = { ...safeEnv };
     if (config.ready_url) {
       exportedEnv[`TWIN_${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_URL`] = config.ready_url;
     }

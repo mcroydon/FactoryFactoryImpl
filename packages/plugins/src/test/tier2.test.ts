@@ -19,9 +19,14 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
     const stateRows = new Map<string, string>();
     const leaseRows = new Map<string, { owner_id: string; acquired_at: string; expires_at: string }>();
 
+    const seenSql: string[] = [];
     const mockPg: PgQueryable = {
       async query(text: string, params: unknown[] = []) {
         const sql = text.replace(/\s+/g, " ").trim();
+        seenSql.push(sql);
+        if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
+          return { rows: [] };
+        }
         if (sql.startsWith("CREATE TABLE")) {
           return { rows: [] };
         }
@@ -42,12 +47,18 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
           return { rows } as never;
         }
         if (sql.startsWith("INSERT INTO") && sql.includes("_leases")) {
-          const [factory, issueId, ownerId, acquiredAt, expiresAt] = params.map(String);
+          const factory = String(params[0]);
+          const issueId = String(params[1]);
+          const ownerId = String(params[2]);
+          const ttlMs = Number(params[3]);
+          const nowMs = Date.now();
+          const acquiredAt = new Date(nowMs).toISOString();
+          const expiresAt = new Date(nowMs + ttlMs).toISOString();
           const key = `${factory}::${issueId}`;
           const existing = leaseRows.get(key);
           if (
             !existing ||
-            Date.parse(existing.expires_at) <= Date.parse(acquiredAt) ||
+            Date.parse(existing.expires_at) <= nowMs ||
             existing.owner_id === ownerId
           ) {
             leaseRows.set(key, { owner_id: ownerId, acquired_at: acquiredAt, expires_at: expiresAt });
@@ -80,6 +91,11 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
     assert.equal(await store.acquireLease("demo", "GH-1", "worker-a", 60_000), true);
     assert.equal(await store.acquireLease("demo", "GH-1", "worker-b", 60_000), false);
     assert.equal(await store.acquireLease("demo", "GH-1", "worker-a", 60_000), true);
+    // F-22: Lease SQL uses DB-side NOW() (not client clocks)
+    assert.ok(
+      seenSql.some((s) => s.includes("_leases") && s.includes("NOW()") && s.includes("INTERVAL '1 millisecond'")),
+      "PostgresStateStore.acquireLease must use DB-side NOW()"
+    );
 
     await store.recordApproval("demo", {
       issueId: "GH-1",
@@ -88,6 +104,9 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
       approvedAt: new Date().toISOString(),
     });
     assert.equal(await store.hasApproval("demo", "GH-1", "human"), true);
+    // F-22: JSONB state mutations use BEGIN + SELECT ... FOR UPDATE + COMMIT
+    assert.ok(seenSql.includes("BEGIN") && seenSql.includes("COMMIT"));
+    assert.ok(seenSql.some((s) => s.includes("FOR UPDATE")));
 
     await store.recordOutcome("demo", {
       issueId: "GH-1",

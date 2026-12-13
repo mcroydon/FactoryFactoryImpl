@@ -9,6 +9,7 @@ import { defineFactory, MemoryStateStore, type WorkerPlugin } from "@ffimpl/core
 import { createDefaultPluginRegistry } from "@ffimpl/plugins";
 import { parseUnifiedDiff, resolveIssueDiff } from "../git-diff.js";
 import { createMultiFactoryUiApp } from "../multi-server.js";
+import { loadOfsDirectory } from "../ofs-loader.js";
 import {
   createServerAuthenticator,
   isActorAuthorized,
@@ -127,7 +128,7 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
         headers: { "cf-access-authenticated-user-email": "mallory@example.com" },
       })
     );
-    assert.equal(cfDenied.authenticated, true);
+    assert.equal(cfDenied.authenticated, false);
     assert.equal(cfDenied.canMutate, false);
 
     // HMAC-SHA256 webhook signature verification
@@ -694,6 +695,7 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
           loginRes.res
         );
         const cookieHdr = (loginRes.getHeaders()["set-cookie"] ?? "").split(";")[0];
+        const loginCsrf = String(loginRes.getJson().csrfToken);
         const beforeLogout = makeMockRes();
         await app.handleRequest(
           makeMockReq({ url: "/api/snapshot", headers: { cookie: cookieHdr } }),
@@ -703,7 +705,11 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
 
         const logoutRes = makeMockRes();
         await app.handleRequest(
-          makeMockReq({ method: "POST", url: "/api/auth/logout", headers: { cookie: cookieHdr } }),
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/logout",
+            headers: { cookie: cookieHdr, "x-ffimpl-csrf": loginCsrf },
+          }),
           logoutRes.res
         );
         assert.equal(logoutRes.getStatus(), 200);
@@ -774,6 +780,301 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
       } finally {
         await multi.dispose();
       }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Wave 3 security: readonlyActors & multi-factory RBAC, autonomy override guard, OAuth state cookie, approval actor binding, OFS symlink confinement, CSRF/headers, and webhook replay/repo checks (F-10, F-14, F-15, F-34..F-39)", async () => {
+    // F-10: Unauthorized proxy identity fails closed; explicit readonlyActors gets read-only access
+    const rbacAuth = createServerAuthenticator({
+      host: "0.0.0.0",
+      trustProxy: "cloudflare",
+      trustedProxies: ["127.0.0.1"],
+      authorizedActors: ["alice@acme.dev"],
+      readonlyActors: ["viewer@acme.dev"],
+    });
+    const denied = rbacAuth.authenticate(
+      makeMockReq({ url: "/api/snapshot", headers: { "cf-access-authenticated-user-email": "outsider@acme.dev" } })
+    );
+    assert.equal(denied.authenticated, false);
+    assert.equal(denied.canMutate, false);
+
+    const viewer = rbacAuth.authenticate(
+      makeMockReq({ url: "/api/snapshot", headers: { "cf-access-authenticated-user-email": "viewer@acme.dev" } })
+    );
+    assert.equal(viewer.authenticated, true);
+    assert.equal(viewer.canMutate, false);
+
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-wave3-srv-"));
+    try {
+      const repoDir = path.join(tmp, "repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "a.txt"), "hi\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+      await fs.writeFile(
+        path.join(tmp, "factory.yml"),
+        "apiVersion: ffimpl/v1alpha1\nname: w3\nstate:\n  url: postgres://u:topsecret@db/app\n",
+        "utf8"
+      );
+
+      const makeCfg = (name: string, actors: string[], readonlyActors?: string[]) =>
+        defineFactory({
+          name,
+          trust: {
+            authorized_actors: actors,
+            ...(readonlyActors ? { readonly_actors: readonlyActors } : {}),
+          },
+          backlog: { plugin: "local-jsonl", path: "./backlog.jsonl" },
+          repo: { plugin: "local-git", path: "./repo", repo: "acme/widget", default_branch: "main" },
+          workers: { coder: { plugin: "shell", command: "true" } },
+          gates: {},
+          target: { plugin: "local-release", path: "./releases", draft: true, auto_merge: false },
+          pipeline: [{ stage: "code", worker: "coder" }],
+        });
+
+      const store = new MemoryStateStore();
+      const app = createFactoryUiApp({
+        config: makeCfg("w3", ["alice@acme.dev"], ["viewer@acme.dev"]),
+        baseDir: tmp,
+        configPath: path.join(tmp, "factory.yml"),
+        registry: createDefaultPluginRegistry(),
+        stateStore: store,
+        stateBackend: "file",
+        stateLocation: path.join(tmp, "state.json"),
+        host: "0.0.0.0",
+        authToken: "tok-w3",
+        trustProxy: "cloudflare",
+        trustedProxies: ["127.0.0.1"],
+        githubOAuth: { clientId: "cid", clientSecret: "csec", publicUrl: "https://factory.acme.dev" },
+        webhookSecret: "wh-w3",
+      });
+
+      try {
+        // F-38: Security headers present on responses
+        const hz = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/healthz" }), hz.res);
+        assert.equal(hz.getHeaders()["x-frame-options"], "DENY");
+        assert.equal(hz.getHeaders()["x-content-type-options"], "nosniff");
+        assert.match(hz.getHeaders()["content-security-policy"] ?? "", /frame-ancestors 'none'/);
+
+        // F-38: Login rejects HTML form Content-Type & cross-origin Origin
+        const formLogin = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/login",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: JSON.stringify({ token: "tok-w3" }),
+          }),
+          formLogin.res
+        );
+        assert.equal(formLogin.getStatus(), 403);
+
+        // F-38: Two separate logins produce distinct per-session CSRF tokens, and logout requires CSRF
+        const l1 = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ method: "POST", url: "/api/auth/login", body: JSON.stringify({ token: "tok-w3" }) }),
+          l1.res
+        );
+        const l2 = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ method: "POST", url: "/api/auth/login", body: JSON.stringify({ token: "tok-w3" }) }),
+          l2.res
+        );
+        assert.notEqual(l1.getJson().csrfToken, l2.getJson().csrfToken);
+        const c1 = (l1.getHeaders()["set-cookie"] ?? "").split(";")[0];
+        const badLogout = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ method: "POST", url: "/api/auth/logout", headers: { cookie: c1 } }),
+          badLogout.res
+        );
+        assert.equal(badLogout.getStatus(), 403);
+
+        // F-15: Read-only viewer gets redacted /api/doctor with configYaml: null
+        const viewerDoc = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ url: "/api/doctor", headers: { "cf-access-authenticated-user-email": "viewer@acme.dev" } }),
+          viewerDoc.res
+        );
+        assert.equal(viewerDoc.getStatus(), 200);
+        assert.equal(viewerDoc.getJson().configYaml, null);
+
+        // F-14: /api/tick refuses autonomy-weakening overrides (draft: false / autoMerge: true) without allowAutonomyOverride
+        const weakenRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/tick",
+            headers: { authorization: "Bearer tok-w3" },
+            body: JSON.stringify({ draft: false, autoMerge: true }),
+          }),
+          weakenRes.res
+        );
+        assert.equal(weakenRes.getStatus(), 403);
+        assert.match(String(weakenRes.getJson().error), /allow-autonomy-override/i);
+
+        // F-35: /api/approve ignores spoofed client `body.by` and records authenticated session.actor
+        const approveRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/approve",
+            headers: { authorization: "Bearer tok-w3" },
+            body: JSON.stringify({ issueId: "ISS-99", by: "spoofed-admin" }),
+          }),
+          approveRes.res
+        );
+        assert.equal(approveRes.getStatus(), 200);
+        assert.equal((approveRes.getJson().record as { approvedBy: string }).approvedBy, "token-operator");
+
+        // F-34: GitHub OAuth sets ffimpl_oauth_state cookie and rejects callbacks without matching cookie
+        const oauthStart = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/auth/github" }), oauthStart.res);
+        assert.equal(oauthStart.getStatus(), 302);
+        const stateCookie = oauthStart.getHeaders()["set-cookie"] ?? "";
+        assert.match(stateCookie, /ffimpl_oauth_state=/);
+        const locationUrl = new URL(oauthStart.getHeaders()["location"]);
+        const stateVal = locationUrl.searchParams.get("state")!;
+        const badCb = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ url: `/auth/github/callback?code=abc&state=${stateVal}` }),
+          badCb.res
+        );
+        assert.equal(badCb.getStatus(), 400);
+
+        // F-39: Webhooks reject repo mismatch and deduplicate X-GitHub-Delivery replays
+        const wrongRepoBody = JSON.stringify({
+          action: "opened",
+          repository: { full_name: "evil/other-repo" },
+          issue: { number: 1 },
+        });
+        const wrongRepoSig = `sha256=${createHmac("sha256", "wh-w3").update(wrongRepoBody).digest("hex")}`;
+        const wrongRepoRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            headers: {
+              "x-github-event": "issues",
+              "x-github-delivery": "deliv-wrong-repo",
+              "x-hub-signature-256": wrongRepoSig,
+            },
+            body: wrongRepoBody,
+          }),
+          wrongRepoRes.res
+        );
+        assert.equal(wrongRepoRes.getStatus(), 403);
+
+        const okBody = JSON.stringify({
+          action: "opened",
+          repository: { full_name: "acme/widget" },
+          issue: { number: 2 },
+        });
+        const okSig = `sha256=${createHmac("sha256", "wh-w3").update(okBody).digest("hex")}`;
+        const wh1 = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            headers: {
+              "x-github-event": "issues",
+              "x-github-delivery": "deliv-1",
+              "x-hub-signature-256": okSig,
+            },
+            body: okBody,
+          }),
+          wh1.res
+        );
+        assert.equal(wh1.getStatus(), 202);
+        const whDup = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            headers: {
+              "x-github-event": "issues",
+              "x-github-delivery": "deliv-1",
+              "x-hub-signature-256": okSig,
+            },
+            body: okBody,
+          }),
+          whDup.res
+        );
+        assert.equal(whDup.getStatus(), 200);
+        assert.equal(whDup.getJson().duplicate, true);
+      } finally {
+        await app.dispose();
+      }
+
+      // F-10: Multi-factory /api/factories filters results strictly to factories authorized for the caller
+      const multi = createMultiFactoryUiApp({
+        host: "0.0.0.0",
+        factories: [
+          {
+            id: "alpha",
+            options: {
+              config: makeCfg("alpha", ["alice@acme.dev"]),
+              baseDir: tmp,
+              registry: createDefaultPluginRegistry(),
+              stateStore: new MemoryStateStore(),
+              stateBackend: "file",
+              stateLocation: path.join(tmp, "a.json"),
+              trustProxy: "cloudflare",
+              trustedProxies: ["127.0.0.1"],
+            },
+          },
+          {
+            id: "beta",
+            options: {
+              config: makeCfg("beta", ["bob@acme.dev"]),
+              baseDir: tmp,
+              registry: createDefaultPluginRegistry(),
+              stateStore: new MemoryStateStore(),
+              stateBackend: "file",
+              stateLocation: path.join(tmp, "b.json"),
+              trustProxy: "cloudflare",
+              trustedProxies: ["127.0.0.1"],
+            },
+          },
+        ],
+      });
+      try {
+        const bobList = makeMockRes();
+        await multi.handleRequest(
+          makeMockReq({ url: "/api/factories", headers: { "cf-access-authenticated-user-email": "bob@acme.dev" } }),
+          bobList.res
+        );
+        assert.equal(bobList.getStatus(), 200);
+        assert.deepEqual(
+          (bobList.getJson().factories as Array<{ id: string }>).map((f) => f.id),
+          ["beta"]
+        );
+      } finally {
+        await multi.dispose();
+      }
+
+      // F-36: git-diff returns empty result for punctuation-only issue IDs (no worktree leak)
+      const emptySlugDiff = await resolveIssueDiff({
+        config: makeCfg("diff", ["alice@acme.dev"]),
+        baseDir: tmp,
+        dataDir: path.join(tmp, ".factory"),
+        issueId: "!!!",
+      });
+      assert.equal(emptySlugDiff.source, "none");
+
+      // F-37: OFS loader refuses to read symlinked worker.md escaping baseDir
+      const ofsDir = path.join(tmp, "ofs-proj");
+      const secretFile = path.join(tmp, "outside-secret.md");
+      await fs.writeFile(secretFile, "SECRET_OUTSIDE_CONTENT\n", "utf8");
+      await fs.mkdir(path.join(ofsDir, "workers", "coder"), { recursive: true });
+      await fs.symlink(secretFile, path.join(ofsDir, "workers", "coder", "worker.md"));
+      const ofsCompiled = await loadOfsDirectory(ofsDir, "schemaVersion: v1alpha1\nname: ofs-sec\n");
+      assert.doesNotMatch(JSON.stringify(ofsCompiled.config), /SECRET_OUTSIDE_CONTENT/);
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

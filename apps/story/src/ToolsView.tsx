@@ -226,6 +226,15 @@ const SAMPLE_TRACE_JSONL = [
   .map((e) => JSON.stringify(e))
   .join("\n");
 
+function isValidCloudEvent(val: unknown): val is FactoryCloudEvent {
+  return (
+    val !== null &&
+    typeof val === "object" &&
+    !Array.isArray(val) &&
+    typeof (val as Record<string, unknown>).type === "string"
+  );
+}
+
 function parseTraceInput(text: string): { events: FactoryCloudEvent[]; format: string; error?: string } {
   const trimmed = text.trim();
   if (!trimmed) return { events: [], format: "empty" };
@@ -233,9 +242,13 @@ function parseTraceInput(text: string): { events: FactoryCloudEvent[]; format: s
   // Try single JSON document (OTLP traces.otlp.json or JSON array of CloudEvents)
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown> | FactoryCloudEvent[];
+      const parsed = JSON.parse(trimmed) as Record<string, unknown> | unknown[];
       if (Array.isArray(parsed)) {
-        return { events: parsed, format: "CloudEvents JSON array" };
+        const valid = parsed.filter(isValidCloudEvent);
+        if (valid.length === 0 && parsed.length > 0) {
+          return { events: [], format: "json", error: "JSON array contains no valid CloudEvent objects (expected objects with string `type`)." };
+        }
+        return { events: valid, format: "CloudEvents JSON array" };
       }
       if (Array.isArray(parsed.resourceSpans)) {
         const synthesized: FactoryCloudEvent[] = [];
@@ -277,7 +290,15 @@ function parseTraceInput(text: string): { events: FactoryCloudEvent[]; format: s
     const line = lines[i].trim();
     if (!line) continue;
     try {
-      events.push(JSON.parse(line) as FactoryCloudEvent);
+      const parsed = JSON.parse(line) as unknown;
+      if (!isValidCloudEvent(parsed)) {
+        return {
+          events: [],
+          format: "jsonl",
+          error: `Line ${i + 1}: expected a CloudEvent JSON object with a string \`type\` field`,
+        };
+      }
+      events.push(parsed);
     } catch (err) {
       return {
         events: [],
@@ -292,8 +313,10 @@ function parseTraceInput(text: string): { events: FactoryCloudEvent[]; format: s
 function summarizeTraceEvent(ev: FactoryCloudEvent): { badge: string; tone: string; text: string } {
   const d = (ev.data ?? {}) as Record<string, unknown>;
   switch (ev.type) {
-    case "factory.plan.created":
-      return { badge: "PLAN", tone: "info", text: `Pending: ${String(d.pendingCount ?? 0)} · Stages: ${((d.stages as string[]) ?? []).join(" → ")}` };
+    case "factory.plan.created": {
+      const stages = Array.isArray(d.stages) ? d.stages.map(String) : [];
+      return { badge: "PLAN", tone: "info", text: `Pending: ${String(d.pendingCount ?? 0)} · Stages: ${stages.join(" → ")}` };
+    }
     case "factory.issue.claimed":
       return { badge: "CLAIM", tone: "info", text: `${String(d.issueId ?? "")} — ${String(d.title ?? "")}` };
     case "factory.worker.invoked":

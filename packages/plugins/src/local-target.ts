@@ -228,7 +228,7 @@ export class HttpHealthProbePlugin implements ProbePlugin {
       return { healthy: true, summary: `No URL configured; skipped HTTP probe for ${release.releaseId}` };
     }
     try {
-      const res = await fetch(config.url);
+      const res = await fetch(config.url, { signal: AbortSignal.timeout(10_000) });
       if (res.ok) {
         return { healthy: true, summary: `GET ${config.url} returned ${res.status} OK` };
       }

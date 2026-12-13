@@ -38,6 +38,17 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
 
   const host = options.host ?? "127.0.0.1";
   const sharedCsrf = randomBytes(16).toString("hex");
+  const sharedSessionSecret =
+    options.factories.find((f) => f.options.sessionSecret)?.options.sessionSecret ??
+    randomBytes(32).toString("hex");
+  const oauthAllowedActors = Array.from(
+    new Set(
+      options.factories.flatMap((f) => [
+        ...(f.options.config.trust?.authorized_actors ?? []),
+        ...(f.options.config.trust?.readonly_actors ?? []),
+      ])
+    )
+  );
   const apps = new Map<
     string,
     {
@@ -47,12 +58,15 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
     }
   >();
 
-  for (const spec of options.factories) {
+  for (let i = 0; i < options.factories.length; i += 1) {
+    const spec = options.factories[i];
     const id = sanitizeFactoryRouteId(spec.id);
     const app = createFactoryUiApp({
       ...spec.options,
       host,
       csrfToken: sharedCsrf,
+      sessionSecret: spec.options.sessionSecret ?? sharedSessionSecret,
+      ...(i === 0 ? { oauthAllowedActors } : {}),
     });
     apps.set(id, { id, spec, app });
   }
@@ -61,7 +75,13 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
   const defaultEntry = ordered[0];
 
   const json = (res: http.ServerResponse, status: number, payload: unknown) => {
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.writeHead(status, {
+      "x-frame-options": "DENY",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-type": "application/json",
+      "cache-control": "no-store",
+    });
     res.end(JSON.stringify(payload));
   };
 
@@ -84,15 +104,24 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
       return;
     }
 
-    // List all mounted factories for the UI switcher (requires read auth)
+    // List mounted factories authorized for the caller (per-factory RBAC isolation)
     if (method === "GET" && pathname === "/api/factories") {
-      const session = await defaultEntry.app.authenticateRequest(req);
-      if (!session.authenticated) {
-        json(res, 401, { error: session.reason ?? "Authentication required", authRequired: true });
+      const authorizedEntries: typeof ordered = [];
+      let lastReason: string | undefined;
+      for (const e of ordered) {
+        const sess = await e.app.authenticateRequest(req);
+        if (sess.authenticated) {
+          authorizedEntries.push(e);
+        } else if (!lastReason && sess.reason) {
+          lastReason = sess.reason;
+        }
+      }
+      if (authorizedEntries.length === 0) {
+        json(res, 401, { error: lastReason ?? "Authentication required", authRequired: true });
         return;
       }
       const summaries = await Promise.all(
-        ordered.map(async (e) => {
+        authorizedEntries.map(async (e) => {
           const snap = await e.app.buildSnapshot().catch((): Record<string, unknown> => ({}));
           return {
             id: e.id,
@@ -104,7 +133,7 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
           };
         })
       );
-      json(res, 200, { defaultId: defaultEntry.id, factories: summaries });
+      json(res, 200, { defaultId: authorizedEntries[0].id, factories: summaries });
       return;
     }
 

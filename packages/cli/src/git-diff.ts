@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { FactoryConfig } from "@ffimpl/core";
+import { SAFE_GIT_CONFIG_ARGS } from "@ffimpl/plugins";
 
 const execFileAsync = promisify(execFile);
 
@@ -28,7 +29,7 @@ export interface IssueDiffResult {
 
 async function runGit(cwd: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync("git", args, {
+    const { stdout } = await execFileAsync("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
       cwd,
       maxBuffer: 2 * 1024 * 1024,
       timeout: 8000,
@@ -120,8 +121,15 @@ export async function resolveIssueDiff(options: {
     return { issueId, source: "none", files: [], totalAdditions: 0, totalDeletions: 0 };
   }
 
-  const defaultBranch = config.repo.default_branch ?? "main";
+  const rawDefaultBranch = (config.repo.default_branch ?? "main").trim();
+  const defaultBranch =
+    rawDefaultBranch && !rawDefaultBranch.startsWith("-") && !/\s/.test(rawDefaultBranch)
+      ? rawDefaultBranch
+      : "main";
   const slug = sanitizeBranchSlug(issueId);
+  if (!slug) {
+    return { issueId, source: "none", files: [], totalAdditions: 0, totalDeletions: 0 };
+  }
 
   // 1. Check active worktrees / clone sandboxes matching this issue
   const wsRoots = [
@@ -206,7 +214,15 @@ export async function resolveIssueDiff(options: {
   }
 
   // 4. Check git log commit message mentioning the issue ID (e.g. "GH-42" or "ISS-1")
-  const logSha = await runGit(repoDir, ["log", "-n", "1", "--format=%H", "--grep", issueId]);
+  const logSha = await runGit(repoDir, [
+    "log",
+    "-n",
+    "1",
+    "--format=%H",
+    "--fixed-strings",
+    `--grep=${issueId}`,
+    "--",
+  ]);
   const foundSha = logSha?.trim();
   if (foundSha && /^[a-f0-9]{7,40}$/i.test(foundSha)) {
     const showDiff = await runGit(repoDir, ["show", "--format=", "--patch", "-m", "--first-parent", foundSha]);

@@ -232,7 +232,8 @@ export const PLAYGROUND_SNIPPETS: PlaygroundSnippet[] = [
       const pipeIdx = lines.findIndex((l) => l.startsWith("pipeline:"));
       if (pipeIdx < 0) return yaml;
 
-      const stageRe = new RegExp(`^\\s+-\\s+stage:\\s*${gateStage.stage}\\s*$`);
+      const escapedStage = gateStage.stage.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const stageRe = new RegExp(`^\\s+-\\s+stage:\\s*${escapedStage}\\s*$`);
       const stageStart = lines.findIndex((l, idx) => idx > pipeIdx && stageRe.test(l));
       if (stageStart < 0) return yaml;
 
@@ -400,7 +401,8 @@ export function decodeShareHash(hash: string): ShareableState | null {
     }
 
     const specParam = params.get("spec");
-    const decodedYaml = specParam ? decodeBase64Url(specParam) ?? undefined : undefined;
+    const decodedYaml =
+      specParam && specParam.length <= 65_536 ? decodeBase64Url(specParam) ?? undefined : undefined;
     return {
       view: "chapter",
       chapterId: ch,

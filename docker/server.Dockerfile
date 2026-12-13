@@ -26,10 +26,10 @@ RUN npm ci
 COPY packages ./packages
 COPY apps/ui ./apps/ui
 
-RUN npm run build
+RUN npm run build && npm prune --omit=dev
 
 FROM node:22-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -41,13 +41,13 @@ COPY --from=builder /app/package.json /app/package-lock.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/packages ./packages
 
-RUN mkdir -p /data /workspace && chown -R node:node /data /workspace /app
+RUN mkdir -p /data /workspace && chown -R node:node /data /workspace
 USER node
 
 VOLUME ["/data", "/workspace"]
 EXPOSE 4310
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:4310/healthz || exit 1
+  CMD node -e "fetch('http://127.0.0.1:4310/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
 ENTRYPOINT ["node", "/app/packages/cli/dist/cli.js", "serve", "/workspace", "--host", "0.0.0.0", "--port", "4310", "--data-dir", "/data"]

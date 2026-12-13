@@ -31,6 +31,7 @@ interface LinearIssueNode {
   priority: number;
   state: { id: string; name: string; type: string };
   labels: { nodes: Array<{ name: string }> };
+  creator?: { email?: string | null; name?: string | null; displayName?: string | null } | null;
   inverseRelations?: { nodes: LinearIssueRelationNode[] };
 }
 
@@ -40,10 +41,18 @@ interface LinearTeamState {
   type: string;
 }
 
+interface LinearTeamLabel {
+  id: string;
+  name: string;
+}
+
 export class LinearBacklogPlugin implements BacklogPlugin {
   readonly name = "linear";
   private readonly issueUuidByIdentifier = new Map<string, string>();
-  private readonly teamMetaCache = new Map<string, { id: string; states: LinearTeamState[] }>();
+  private readonly teamMetaCache = new Map<
+    string,
+    { id: string; states: LinearTeamState[]; labels: LinearTeamLabel[] }
+  >();
 
   private getConfig(config: BacklogConfig): { apiKey: string; endpoint: string; teamKey: string } {
     const apiKey = process.env.LINEAR_API_KEY;
@@ -69,6 +78,7 @@ export class LinearBacklogPlugin implements BacklogPlugin {
   ): Promise<T> {
     const res = await fetch(endpoint, {
       method: "POST",
+      signal: AbortSignal.timeout(15_000),
       headers: {
         "content-type": "application/json",
         authorization: apiKey,
@@ -106,12 +116,19 @@ export class LinearBacklogPlugin implements BacklogPlugin {
     endpoint: string,
     apiKey: string,
     teamKey: string
-  ): Promise<{ id: string; states: LinearTeamState[] }> {
+  ): Promise<{ id: string; states: LinearTeamState[]; labels: LinearTeamLabel[] }> {
     const cached = this.teamMetaCache.get(teamKey);
     if (cached) return cached;
 
     const data = await this.graphql<{
-      teams: { nodes: Array<{ id: string; key: string; states: { nodes: LinearTeamState[] } }> };
+      teams: {
+        nodes: Array<{
+          id: string;
+          key: string;
+          states: { nodes: LinearTeamState[] };
+          labels?: { nodes: LinearTeamLabel[] };
+        }>;
+      };
     }>(
       endpoint,
       apiKey,
@@ -121,6 +138,7 @@ export class LinearBacklogPlugin implements BacklogPlugin {
             id
             key
             states { nodes { id name type } }
+            labels { nodes { id name } }
           }
         }
       }`,
@@ -131,12 +149,16 @@ export class LinearBacklogPlugin implements BacklogPlugin {
     if (!team) {
       throw new Error(`Linear team with key "${teamKey}" not found`);
     }
-    const meta = { id: team.id, states: team.states.nodes };
+    const meta = {
+      id: team.id,
+      states: team.states.nodes,
+      labels: team.labels?.nodes ?? [],
+    };
     this.teamMetaCache.set(teamKey, meta);
     return meta;
   }
 
-  async list(config: BacklogConfig, _ctx: PluginContext): Promise<Issue[]> {
+  async list(config: BacklogConfig, ctx: PluginContext): Promise<Issue[]> {
     const { apiKey, endpoint, teamKey } = this.getConfig(config);
     const data = await this.graphql<{ issues: { nodes: LinearIssueNode[] } }>(
       endpoint,
@@ -157,6 +179,7 @@ export class LinearBacklogPlugin implements BacklogPlugin {
             priority
             state { id name type }
             labels { nodes { name } }
+            creator { email name displayName }
             inverseRelations {
               nodes {
                 type
@@ -178,10 +201,34 @@ export class LinearBacklogPlugin implements BacklogPlugin {
         .map((n) => n.identifier.toUpperCase())
     );
     const hashPrefix = `${teamKey.toUpperCase()}-`;
+    const authorizedActors = [
+      ...(ctx.trust?.authorized_actors ?? []),
+      ...(Array.isArray(config.authorized_actors) ? config.authorized_actors.map(String) : []),
+    ]
+      .map((a) => a.trim().toLowerCase())
+      .filter(Boolean);
+    const issuePolicy = ctx.trust?.issue_policy ?? "authorized-only";
 
-    const issues = data.issues.nodes.map((node) => {
+    const issues: Issue[] = [];
+    for (const node of data.issues.nodes) {
       this.issueUuidByIdentifier.set(node.identifier, node.id);
       const labels = node.labels.nodes.map((l) => l.name);
+      const creatorHandles = [
+        node.creator?.email,
+        node.creator?.displayName,
+        node.creator?.name,
+      ]
+        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        .map((s) => s.trim().toLowerCase());
+
+      let authorTrusted = true;
+      if (authorizedActors.length > 0) {
+        authorTrusted = creatorHandles.some((h) => authorizedActors.includes(h));
+        if (!authorTrusted && issuePolicy !== "any") {
+          continue;
+        }
+      }
+
       const selfId = node.identifier.toUpperCase();
 
       const dependsOnSet = new Set<string>();
@@ -209,7 +256,7 @@ export class LinearBacklogPlugin implements BacklogPlugin {
       const dependsOn = [...dependsOnSet];
       const unmetDependencies = [...unmetSet];
 
-      return {
+      issues.push({
         id: node.identifier,
         title: node.title,
         description: node.description ?? "",
@@ -218,12 +265,17 @@ export class LinearBacklogPlugin implements BacklogPlugin {
         priority: this.mapPriority(node.priority),
         ...(dependsOn.length > 0 ? { dependsOn } : {}),
         ...(unmetDependencies.length > 0 ? { unmetDependencies } : {}),
-        metadata: { linearId: node.id, linearState: node.state.name },
-      };
-    });
+        metadata: {
+          linearId: node.id,
+          linearState: node.state.name,
+          ...(creatorHandles[0] ? { linearCreator: creatorHandles[0] } : {}),
+          untrustedAuthor: !authorTrusted,
+        },
+      });
+    }
 
     if (config.labels && config.labels.length > 0) {
-      return issues.filter((i) => config.labels!.every((lbl) => i.labels.includes(lbl)));
+      return issues.filter((i) => config.labels!.every((lbl) => (i.labels ?? []).includes(lbl)));
     }
     return issues;
   }
@@ -285,6 +337,10 @@ export class LinearBacklogPlugin implements BacklogPlugin {
     const priorityNum =
       input.priority === "critical" ? 1 : input.priority === "high" ? 2 : input.priority === "medium" ? 3 : 4;
 
+    const labelIds = (input.labels ?? [])
+      .map((lbl) => meta.labels.find((l) => l.name.toLowerCase() === lbl.toLowerCase())?.id)
+      .filter((id): id is string => Boolean(id));
+
     const data = await this.graphql<{
       issueCreate: { success: boolean; issue: { id: string; identifier: string; title: string; description: string | null } };
     }>(
@@ -303,6 +359,7 @@ export class LinearBacklogPlugin implements BacklogPlugin {
           description: input.description,
           priority: priorityNum,
           ...(parentUuid ? { parentId: parentUuid } : {}),
+          ...(labelIds.length > 0 ? { labelIds } : {}),
         },
       }
     );

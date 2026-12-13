@@ -596,6 +596,12 @@
             "type": "string"
           }
         },
+        "readonly_actors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "allowed_associations": {
           "type": "array",
           "items": {

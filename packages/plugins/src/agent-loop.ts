@@ -5,6 +5,7 @@ import {
   PluginContext,
   WorkerInput,
   WorkerResult,
+  wrapUntrustedIssueInput,
 } from "@ffimpl/core";
 import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 import {
@@ -197,9 +198,12 @@ export async function runAgentToolLoop(
       .filter(Boolean)
       .join("\n\n");
 
+    const issueSection = input.issue.metadata?.untrustedAuthor
+      ? `## Issue ${input.issue.id}\n${wrapUntrustedIssueInput(`Title: ${input.issue.title}\n${input.issue.description}`)}`
+      : `## Issue ${input.issue.id}: ${input.issue.title}\n${input.issue.description}`;
+
     const initialUserPrompt = [
-      `## Issue ${input.issue.id}: ${input.issue.title}`,
-      input.issue.description,
+      issueSection,
       input.workspace.agentsMd ? `## Repository AGENTS.md\n${input.workspace.agentsMd}` : "",
       input.workspace.catalogInfo ? `## Service catalog-info.yaml\n${input.workspace.catalogInfo}` : "",
       input.skills.length
