@@ -20,7 +20,19 @@ services:
       FFIMPL_PUBLIC_URL: "${FFIMPL_PUBLIC_URL:-}"
       # Inbound HMAC-verified GitHub / Linear webhooks
       FFIMPL_WEBHOOK_SECRET: "${FFIMPL_WEBHOOK_SECRET:-}"
-      # Provider credentials (optional; omit for local-only mode)
+      # Optional multi-repo factories (comma-separated paths) & Tier 2 cloud backends
+      FFIMPL_FACTORIES: "${FFIMPL_FACTORIES:-}"
+      FFIMPL_DATABASE_URL: "${FFIMPL_DATABASE_URL:-}"
+      FFIMPL_STATE_URL: "${FFIMPL_STATE_URL:-}"
+      FFIMPL_STATE_TOKEN: "${FFIMPL_STATE_TOKEN:-}"
+      CLOUDFLARE_SANDBOX_URL: "${CLOUDFLARE_SANDBOX_URL:-}"
+      CLOUDFLARE_SANDBOX_TOKEN: "${CLOUDFLARE_SANDBOX_TOKEN:-}"
+      E2B_SANDBOX_URL: "${E2B_SANDBOX_URL:-}"
+      E2B_API_KEY: "${E2B_API_KEY:-}"
+      # Provider credentials (GitHub App installation tokens OR personal GITHUB_TOKEN)
+      GITHUB_APP_ID: "${GITHUB_APP_ID:-}"
+      GITHUB_APP_INSTALLATION_ID: "${GITHUB_APP_INSTALLATION_ID:-}"
+      GITHUB_APP_PRIVATE_KEY: "${GITHUB_APP_PRIVATE_KEY:-}"
       GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"

@@ -37,8 +37,8 @@ npx ffimpl scout --dry-run          # read-only discovery: propose next issues f
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
 npx ffimpl ui                       # local Control Plane UI (Kanban board, git diffs, approvals, replay & benchmarks)
-npx ffimpl serve --host 0.0.0.0 --auth-token "$FFIMPL_UI_TOKEN" --webhook-secret "$FFIMPL_WEBHOOK_SECRET" --data-dir /data
-                                    # deployable server (Web UI + Auth + HMAC webhooks + Watch scheduler + /healthz)
+npx ffimpl serve --factories ./repo-a,./repo-b --host 0.0.0.0 --auth-token "$FFIMPL_UI_TOKEN" --webhook-secret "$FFIMPL_WEBHOOK_SECRET" --data-dir /data
+                                    # deployable multi-repo server (Web UI + Auth + HMAC webhooks + Watch + /healthz)
 npx ffimpl bench --compare claude-code,opencode --format markdown   # replay SHA-pinned OFS benchmark suite across harnesses/models
 ```
 
@@ -144,7 +144,7 @@ Additional built-in hardening:
 
 ## Roadmap & Known Shortcomings
 
-See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries and single-host `file`/`sqlite` state) alongside remaining planned work on strict egress firewalls, cloud microVM sandboxes, multi-host Postgres state stores, and deterministic cassette replay (`ffimpl replay`).
+See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries) alongside remaining planned work on strict egress firewalls, deterministic cassette replay (`ffimpl replay`), and CI transpilers.
 
 ## License
 

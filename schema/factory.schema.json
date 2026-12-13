@@ -145,6 +145,19 @@
         "runtime_bin": {
           "type": "string"
         },
+        "endpoint": {
+          "type": "string"
+        },
+        "token_env": {
+          "type": "string"
+        },
+        "template": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
         "image": {
           "type": "string"
         },
@@ -859,17 +872,31 @@
     },
     "state": {
       "type": "object",
-      "description": "Durable state backend configuration (file or sqlite via node:sqlite)",
+      "description": "Durable state backend configuration (file, sqlite, postgres, or remote http)",
       "properties": {
         "backend": {
           "type": "string",
           "enum": [
             "file",
-            "sqlite"
+            "sqlite",
+            "postgres",
+            "http"
           ],
           "default": "file"
         },
         "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "table": {
+          "type": "string",
+          "minLength": 1
+        },
+        "token_env": {
           "type": "string",
           "minLength": 1
         }

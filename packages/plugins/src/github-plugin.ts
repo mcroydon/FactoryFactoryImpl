@@ -28,15 +28,21 @@ import {
   WorkspaceHandle,
 } from "@ffimpl/core";
 import { LocalGitRepoPlugin } from "./local-git.js";
+import { resolveGitHubAppInstallationToken } from "./github-app-auth.js";
 
 const execFileAsync = promisify(execFile);
 
 let cachedGhCliToken: string | null | undefined;
 
 /**
- * Resolves a GitHub token from GITHUB_TOKEN, GH_TOKEN, or `gh auth token` CLI fallback.
+ * Resolves a GitHub token from:
+ *   1. Short-lived GitHub App installation token (GITHUB_APP_ID + GITHUB_APP_INSTALLATION_ID + GITHUB_APP_PRIVATE_KEY[_PATH])
+ *   2. GITHUB_TOKEN / GH_TOKEN environment variables
+ *   3. `gh auth token` CLI fallback
  */
 export async function resolveGitHubToken(): Promise<string | undefined> {
+  const appToken = await resolveGitHubAppInstallationToken();
+  if (appToken) return appToken;
   if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
   if (process.env.GH_TOKEN) return process.env.GH_TOKEN;
   if (cachedGhCliToken !== undefined) return cachedGhCliToken ?? undefined;

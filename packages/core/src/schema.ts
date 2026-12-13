@@ -30,7 +30,9 @@ export const SandboxConfigSchema = z
     plugin: z
       .string()
       .min(1)
-      .describe("Sandbox isolation provider (e.g. git-worktree, docker, podman, apple-container, none, memory)"),
+      .describe(
+        "Sandbox isolation provider (e.g. git-worktree, docker, podman, apple-container, cloudflare-sandbox, e2b, modal, remote-sandbox, none, memory)"
+      ),
     root: z.string().optional().describe("Directory where ephemeral sandboxes are created"),
     workspace_mode: z
       .enum(["worktree", "clone"])
@@ -40,6 +42,24 @@ export const SandboxConfigSchema = z
       .string()
       .optional()
       .describe("Optional container CLI binary override (defaults to docker, podman, or container)"),
+    endpoint: z
+      .string()
+      .optional()
+      .describe("HTTP endpoint URL for remote microVM sandboxes (cloudflare-sandbox, e2b, modal, remote-sandbox)"),
+    token_env: z
+      .string()
+      .optional()
+      .describe("Environment variable name holding the Bearer token / API key for remote sandboxes"),
+    template: z
+      .string()
+      .optional()
+      .describe("Remote sandbox template / image identifier (e.g. E2B template ID or Cloudflare Sandbox image)"),
+    timeout_ms: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("Per-command execution timeout in milliseconds for remote sandboxes"),
     image: z.string().optional().describe("Container image for docker/podman/apple-container sandbox gates/tests (e.g. node:26-alpine)"),
     agent_image: z
       .string()
@@ -358,8 +378,28 @@ export const MergePolicySchema = z
 
 export const StateConfigSchema = z
   .object({
-    backend: z.enum(["file", "sqlite"]).default("file").describe("Durable state backend: JSON file (.factory/state.json) or built-in node:sqlite (.factory/state.db)"),
-    path: z.string().min(1).optional().describe("Optional custom path for state file / SQLite DB"),
+    backend: z
+      .enum(["file", "sqlite", "postgres", "http"])
+      .default("file")
+      .describe(
+        "Durable state backend: local JSON file, built-in node:sqlite, multi-host PostgreSQL (`postgres`), or remote REST/Cloudflare Worker (`http`)"
+      ),
+    path: z.string().min(1).optional().describe("Optional custom path for file / SQLite DB"),
+    url: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Connection URL for `postgres` (or DATABASE_URL / FFIMPL_DATABASE_URL) or base endpoint URL for `http` state server"),
+    table: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Optional PostgreSQL table name prefix (defaults to `ffimpl_state`)"),
+    token_env: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Environment variable holding the Bearer token for `http` remote state backend (default FFIMPL_STATE_TOKEN)"),
   })
   .passthrough();
 
@@ -548,6 +588,10 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
           root: { type: "string" },
           workspace_mode: { type: "string", enum: ["worktree", "clone"] },
           runtime_bin: { type: "string" },
+          endpoint: { type: "string" },
+          token_env: { type: "string" },
+          template: { type: "string" },
+          timeout_ms: { type: "integer", minimum: 1 },
           image: { type: "string" },
           agent_image: { type: "string" },
           containerize_workers: { type: "boolean" },
@@ -834,10 +878,13 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
       },
       state: {
         type: "object",
-        description: "Durable state backend configuration (file or sqlite via node:sqlite)",
+        description: "Durable state backend configuration (file, sqlite, postgres, or remote http)",
         properties: {
-          backend: { type: "string", enum: ["file", "sqlite"], default: "file" },
+          backend: { type: "string", enum: ["file", "sqlite", "postgres", "http"], default: "file" },
           path: { type: "string", minLength: 1 },
+          url: { type: "string", minLength: 1 },
+          table: { type: "string", minLength: 1 },
+          token_env: { type: "string", minLength: 1 },
         },
       },
     },

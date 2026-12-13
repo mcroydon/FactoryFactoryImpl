@@ -43,6 +43,7 @@ import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
 import { createLiveRunRecorder } from "./observability.js";
 import { loadOfsDirectory } from "./ofs-loader.js";
 import { startFactoryUiServer } from "./ui-server.js";
+import { sanitizeFactoryRouteId, startMultiFactoryUiServer } from "./multi-server.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -507,9 +508,9 @@ ${C.bold}Usage:${C.reset}
   ffimpl status     [path]                                   Inspect backlog, active leases, approvals, and USD cost
   ffimpl ui         [path] [--port 4310] [--host 127.0.0.1] [--watch] [--data-dir dir]
                                                              Start local Control Plane web UI (Board, Diffs, Approvals, Replay, Bench)
-  ffimpl serve      [path] [--host 0.0.0.0] [--port 4310] [--data-dir /data] [--auth-token T] [--trust-proxy]
+  ffimpl serve      [path] [--factories dir1,dir2] [--host 0.0.0.0] [--port 4310] [--data-dir /data] [--auth-token T] [--trust-proxy]
                            [--webhook-secret S] [--interval 60] [--probe-interval 300] [--scout-on-idle] [--paused]
-                                                             Run deployable server (Web UI + Auth + Webhooks + Watch scheduler + /healthz)
+                                                             Run deployable server (multi-repo UI + Auth + Webhooks + Watch + /healthz)
   ffimpl schema     [--out file]                             Print or write JSON Schema (Draft 2020-12) for factory.yml
 
 ${C.bold}Runtime Config Overrides${C.reset} ${C.dim}(keep safe defaults in factory.yml; tune locally — never weakens trust.*):${C.reset}
@@ -1397,29 +1398,87 @@ async function main(): Promise<void> {
     const scoutOnIdle = Boolean(flags["scout-on-idle"]);
     const paused = Boolean(flags.paused);
 
-    const ui = await startFactoryUiServer({
-      config,
-      baseDir,
-      configPath: filePath,
-      dataDir,
-      registry,
-      stateStore,
-      stateBackend,
-      stateLocation,
-      host,
-      port,
-      authToken,
-      trustProxy,
-      githubOAuth,
-      webhookSecret,
-      scheduler: {
-        enabled: schedulerEnabled,
-        intervalSec,
-        probeIntervalSec,
-        scoutOnIdle,
-        paused,
-      },
-    });
+    const factoriesRaw =
+      typeof flags.factories === "string"
+        ? flags.factories
+        : process.env.FFIMPL_FACTORIES;
+    const factoryTargets = factoriesRaw
+      ? factoriesRaw.split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    const ui =
+      factoryTargets.length > 1
+        ? await (async () => {
+            const mounted = [];
+            for (const target of factoryTargets) {
+              const loaded = await loadFactoryConfig(target);
+              const routeId = sanitizeFactoryRouteId(loaded.config.name);
+              const fDataDir = dataDir ? path.join(dataDir, routeId) : undefined;
+              const fStateConfig = fDataDir
+                ? {
+                    ...loaded.config,
+                    state: {
+                      ...(loaded.config.state ?? { backend: "file" as const }),
+                      path: path.join(
+                        fDataDir,
+                        loaded.config.state?.backend === "sqlite" ? "state.db" : "state.json"
+                      ),
+                    },
+                  }
+                : loaded.config;
+              const fState = createStateStore(fStateConfig, loaded.baseDir);
+              mounted.push({
+                id: routeId,
+                options: {
+                  config: loaded.config,
+                  baseDir: loaded.baseDir,
+                  configPath: loaded.filePath,
+                  dataDir: fDataDir,
+                  registry,
+                  stateStore: fState.store,
+                  stateBackend: fState.backend,
+                  stateLocation: fState.location,
+                  host,
+                  port,
+                  authToken,
+                  trustProxy,
+                  githubOAuth,
+                  webhookSecret,
+                  scheduler: {
+                    enabled: schedulerEnabled,
+                    intervalSec,
+                    probeIntervalSec,
+                    scoutOnIdle,
+                    paused,
+                  },
+                },
+              });
+            }
+            return startMultiFactoryUiServer({ host, port, factories: mounted });
+          })()
+        : await startFactoryUiServer({
+            config,
+            baseDir,
+            configPath: filePath,
+            dataDir,
+            registry,
+            stateStore,
+            stateBackend,
+            stateLocation,
+            host,
+            port,
+            authToken,
+            trustProxy,
+            githubOAuth,
+            webhookSecret,
+            scheduler: {
+              enabled: schedulerEnabled,
+              intervalSec,
+              probeIntervalSec,
+              scoutOnIdle,
+              paused,
+            },
+          });
     const modeLabel = isServe ? "ffimpl Server" : "ffimpl Control Plane";
     const authLabel = [
       authToken ? "token" : null,

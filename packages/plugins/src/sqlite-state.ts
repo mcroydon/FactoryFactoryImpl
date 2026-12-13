@@ -10,6 +10,7 @@ import {
   StateStore,
 } from "@ffimpl/core";
 import { FileStateStore } from "./file-state.js";
+import { HttpStateStore, PostgresStateStore } from "./remote-state.js";
 
 interface SqliteStatement {
   run(...params: unknown[]): unknown;
@@ -384,14 +385,46 @@ export class SqliteStateStore implements StateStore {
 }
 
 /**
- * Resolves the configured StateStore (`file` JSON default or built-in `sqlite`).
+ * Resolves the configured StateStore (`file`, `sqlite`, `postgres`, or `http`).
  */
 export function createStateStore(config: FactoryConfig, baseDir: string): {
   store: StateStore;
-  backend: "file" | "sqlite";
+  backend: "file" | "sqlite" | "postgres" | "http";
   location: string;
 } {
   const backend = config.state?.backend ?? "file";
+  if (backend === "postgres") {
+    const url =
+      config.state?.url ??
+      process.env.FFIMPL_DATABASE_URL ??
+      process.env.DATABASE_URL;
+    if (!url) {
+      throw new Error(
+        "state.backend is 'postgres' but no connection URL was provided (set state.url, FFIMPL_DATABASE_URL, or DATABASE_URL)."
+      );
+    }
+    const safeLocation = url.replace(/\/\/([^:@/]+):([^@/]+)@/, "//$1:***@");
+    return {
+      store: new PostgresStateStore({ connectionString: url, tableName: config.state?.table }),
+      backend: "postgres",
+      location: safeLocation,
+    };
+  }
+  if (backend === "http") {
+    const url = config.state?.url ?? process.env.FFIMPL_STATE_URL;
+    if (!url) {
+      throw new Error(
+        "state.backend is 'http' but no endpoint URL was provided (set state.url or FFIMPL_STATE_URL)."
+      );
+    }
+    const tokenEnv = config.state?.token_env ?? "FFIMPL_STATE_TOKEN";
+    const token = process.env[tokenEnv];
+    return {
+      store: new HttpStateStore({ baseUrl: url, token }),
+      backend: "http",
+      location: url,
+    };
+  }
   if (backend === "sqlite") {
     const location = path.resolve(baseDir, config.state?.path ?? ".factory/state.db");
     return { store: new SqliteStateStore(location), backend: "sqlite", location };

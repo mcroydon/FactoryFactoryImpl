@@ -11,9 +11,24 @@ import type {
 } from "./types";
 
 let activeCsrfToken: string | null = null;
+let activeFactoryId: string | null = null;
 
 export function setCsrfToken(token: string | null): void {
   activeCsrfToken = token;
+}
+
+export function setActiveFactoryId(factoryId: string | null): void {
+  activeFactoryId = factoryId;
+}
+
+export function getStreamUrl(): string {
+  return activeFactoryId ? `/api/f/${encodeURIComponent(activeFactoryId)}/stream` : "/api/stream";
+}
+
+function scoped(subpath: string): string {
+  return activeFactoryId
+    ? `/api/f/${encodeURIComponent(activeFactoryId)}${subpath}`
+    : `/api${subpath}`;
 }
 
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -46,15 +61,26 @@ export const api = {
       { method: "POST", body: JSON.stringify({ token }) }
     ),
   logout: () => requestJson<{ ok: boolean }>("/api/auth/logout", { method: "POST", body: "{}" }),
-  getSnapshot: () => requestJson<FactorySnapshot>("/api/snapshot"),
-  getBacklog: () => requestJson<{ issues: BacklogIssue[] }>("/api/backlog"),
+  getFactories: () =>
+    requestJson<{
+      defaultId: string;
+      factories: Array<{
+        id: string;
+        name: string;
+        repo: string;
+        stateBackend: string;
+        spend24h: number;
+      }>;
+    }>("/api/factories"),
+  getSnapshot: () => requestJson<FactorySnapshot>(scoped("/snapshot")),
+  getBacklog: () => requestJson<{ issues: BacklogIssue[] }>(scoped("/backlog")),
   getIssueDetail: (issueId: string) =>
-    requestJson<IssueDetail>(`/api/issue/${encodeURIComponent(issueId)}`),
+    requestJson<IssueDetail>(scoped(`/issue/${encodeURIComponent(issueId)}`)),
   getIssueDiff: (issueId: string) =>
-    requestJson<IssueDiffResult>(`/api/issue/${encodeURIComponent(issueId)}/diff`),
+    requestJson<IssueDiffResult>(scoped(`/issue/${encodeURIComponent(issueId)}/diff`)),
   getRunEvents: (runId: string) =>
-    requestJson<{ runId: string; events: FactoryEvent[] }>(`/api/runs/${encodeURIComponent(runId)}`),
-  getDoctor: () => requestJson<DoctorPayload>("/api/doctor"),
+    requestJson<{ runId: string; events: FactoryEvent[] }>(scoped(`/runs/${encodeURIComponent(runId)}`)),
+  getDoctor: () => requestJson<DoctorPayload>(scoped("/doctor")),
 
   createIssue: (payload: {
     title: string;
@@ -62,7 +88,7 @@ export const api = {
     labels?: string[];
     priority?: "low" | "medium" | "high";
     dependsOn?: string[];
-  }) => requestJson<{ issue: BacklogIssue }>("/api/issues", { method: "POST", body: JSON.stringify(payload) }),
+  }) => requestJson<{ issue: BacklogIssue }>(scoped("/issues"), { method: "POST", body: JSON.stringify(payload) }),
 
   runTick: (payload: {
     issueId?: string;
@@ -70,24 +96,26 @@ export const api = {
     draft?: boolean;
     autoMerge?: boolean;
     keepSandbox?: boolean;
+    feedback?: string;
+    reopen?: boolean;
   }) =>
     requestJson<{ outcomes: Array<{ issueId: string; finalStatus: string; reason?: string }>; totalCostUsd: number }>(
-      "/api/tick",
+      scoped("/tick"),
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
   mergeRef: (payload: { ref: string; mergeMethod?: "squash" | "merge" | "rebase"; dryRun?: boolean }) =>
     requestJson<{ merge: { merged: boolean; summary?: string }; postMerge?: { healthy: boolean } }>(
-      "/api/merge",
+      scoped("/merge"),
       { method: "POST", body: JSON.stringify(payload) }
     ),
 
   approveIssue: (payload: { issueId: string; gateId?: string; note?: string }) =>
-    requestJson<{ approved: boolean }>("/api/approve", { method: "POST", body: JSON.stringify(payload) }),
+    requestJson<{ approved: boolean }>(scoped("/approve"), { method: "POST", body: JSON.stringify(payload) }),
 
   runProbe: () =>
     requestJson<{ healthy: boolean; checks: Array<{ probeId: string; healthy: boolean; summary: string }> }>(
-      "/api/probe",
+      scoped("/probe"),
       { method: "POST", body: "{}" }
     ),
 
@@ -97,22 +125,22 @@ export const api = {
       skipReason?: string;
       proposals: Array<{ title: string; rationale?: string }>;
       createdIssues: Array<{ id: string; title: string }>;
-    }>("/api/scout", { method: "POST", body: JSON.stringify(payload) }),
+    }>(scoped("/scout"), { method: "POST", body: JSON.stringify(payload) }),
 
   promoteScout: (issueId: string) =>
-    requestJson<{ promoted: boolean; issue: BacklogIssue }>("/api/scout/promote", {
+    requestJson<{ promoted: boolean; issue: BacklogIssue }>(scoped("/scout/promote"), {
       method: "POST",
       body: JSON.stringify({ issueId }),
     }),
 
   runBench: (payload: { suite?: string; compare?: string; models?: string; task?: string }) =>
-    requestJson<{ report: BenchmarkReport }>("/api/bench", {
+    requestJson<{ report: BenchmarkReport }>(scoped("/bench"), {
       method: "POST",
       body: JSON.stringify(payload),
     }),
 
   controlScheduler: (action: "pause" | "resume" | "trigger", issueId?: string) =>
-    requestJson<{ scheduler: SchedulerStatus }>("/api/scheduler", {
+    requestJson<{ scheduler: SchedulerStatus }>(scoped("/scheduler"), {
       method: "POST",
       body: JSON.stringify({ action, ...(issueId ? { issueId } : {}) }),
     }),

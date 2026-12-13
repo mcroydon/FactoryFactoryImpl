@@ -233,6 +233,8 @@ export interface RunOptions {
   ownerId?: string;
   leaseTtlMs?: number;
   humanApproval?: PluginContext["humanApproval"];
+  /** Optional operator review feedback injected into the worker prompt on re-runs (e.g. from UI Request Changes) */
+  initialFeedback?: FeedbackItem[];
 }
 
 function matchesTargetIssueIds(issueId: string, targets?: readonly string[]): boolean {
@@ -662,7 +664,15 @@ export class FactoryEngine {
         const batchOutcomes = await Promise.all(
           claimable.map(async (issue) => {
             try {
-              const out = await this.processIssue(issue, ctx, bus, state, budgets, releases);
+              const out = await this.processIssue(
+                issue,
+                ctx,
+                bus,
+                state,
+                budgets,
+                releases,
+                options.initialFeedback
+              );
               if (options.stateStore) {
                 await options.stateStore.recordOutcome(this.config.name, {
                   issueId: out.issueId,
@@ -772,7 +782,8 @@ export class FactoryEngine {
       max_wall_time_ms?: number;
       max_files_changed?: number;
     },
-    releases: ReleaseArtifact[]
+    releases: ReleaseArtifact[],
+    initialFeedback?: FeedbackItem[]
   ): Promise<IssueRunOutcome> {
     const backlogPlugin = this.registry.getBacklog(this.config.backlog.plugin);
     const repoPlugin = this.registry.getRepo(this.config.repo.plugin);
@@ -808,7 +819,7 @@ export class FactoryEngine {
     this.config.pipeline.forEach((s, i) => stageIndexByName.set(s.stage, i));
 
     const retryCounts = new Map<string, number>();
-    const feedback: FeedbackItem[] = [];
+    const feedback: FeedbackItem[] = initialFeedback ? [...initialFeedback] : [];
     const priorNotes: string[] = [];
 
     let stageIdx = 0;

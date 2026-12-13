@@ -47,7 +47,7 @@ export interface FactoryUiServerOptions {
   baseDir: string;
   registry: PluginRegistry;
   stateStore: StateStore;
-  stateBackend: "file" | "sqlite";
+  stateBackend: "file" | "sqlite" | "postgres" | "http";
   stateLocation: string;
   host?: string;
   port?: number;
@@ -67,6 +67,8 @@ export interface FactoryUiServerOptions {
   scheduler?: SchedulerOptions;
   /** Optional custom directory for compiled React/Vite UI assets */
   uiAssetsDir?: string;
+  /** Optional shared CSRF token (used by multi-factory server so one session spans all factories) */
+  csrfToken?: string;
 }
 
 export interface FactoryUiServerHandle {
@@ -240,7 +242,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
   dispose: () => Promise<void>;
 } {
   const host = options.host ?? "127.0.0.1";
-  const csrfToken = randomBytes(16).toString("hex");
+  const csrfToken = options.csrfToken ?? randomBytes(16).toString("hex");
   const startedAtMs = Date.now();
   const factoryDir = options.dataDir ? path.resolve(options.dataDir) : path.join(options.baseDir, ".factory");
   const eventsPath = path.join(factoryDir, "events.jsonl");
@@ -425,6 +427,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     draft?: boolean;
     autoMerge?: boolean;
     keepSandbox?: boolean;
+    feedback?: string;
+    reopen?: boolean;
     sourceLabel?: string;
   }) => {
     if (activeOperation) {
@@ -441,15 +445,40 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     const run = (async () => {
       try {
         const effectiveConfig = buildOverriddenConfig(opts);
+        if (opts.reopen && opts.issueId) {
+          const backlogPlugin = options.registry.getBacklog(effectiveConfig.backlog.plugin);
+          await backlogPlugin.updateStatus(
+            effectiveConfig.backlog,
+            {
+              baseDir: options.baseDir,
+              factoryName: effectiveConfig.name,
+              trust: effectiveConfig.trust,
+            },
+            opts.issueId,
+            "todo",
+            opts.feedback ? `Operator requested changes: ${opts.feedback}` : "Reopened via ffimpl Control Plane"
+          );
+        }
         const engine = new FactoryEngine(effectiveConfig, options.registry);
         const recorder = createLiveRunRecorder(options.baseDir, effectiveConfig.name, opts.sourceLabel ?? "ui-tick", {
           dataDir: factoryDir,
         });
+        const initialFeedback =
+          typeof opts.feedback === "string" && opts.feedback.trim()
+            ? [
+                {
+                  gateId: "human-review",
+                  reason: "Operator requested changes",
+                  details: opts.feedback.trim(),
+                },
+              ]
+            : undefined;
         const report = await engine.run({
           baseDir: options.baseDir,
           maxIssues: opts.maxIssues ?? 1,
           issueIds: opts.issueId ? [opts.issueId] : undefined,
           stateStore: options.stateStore,
+          initialFeedback,
           onEvent: (ev) => {
             recorder.onEvent(ev);
             void pushSseSnapshot();
@@ -910,6 +939,25 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     // ─── Authenticated Read API Endpoints ───────────────────────────────────────
+    if (method === "GET" && pathname === "/api/factories") {
+      if (!requireReadAuth(req, res)) return;
+      const snap = await buildSnapshot().catch(() => ({ spend24h: 0 }));
+      json(res, 200, {
+        defaultId: options.config.name,
+        factories: [
+          {
+            id: options.config.name,
+            name: options.config.name,
+            repo: options.config.repo.repo ?? options.config.repo.path ?? "",
+            stateBackend: options.stateBackend,
+            spend24h: typeof snap.spend24h === "number" ? snap.spend24h : 0,
+            activeOperation,
+          },
+        ],
+      });
+      return;
+    }
+
     if (method === "GET" && pathname === "/api/snapshot") {
       if (!requireReadAuth(req, res)) return;
       try {
@@ -1132,7 +1180,9 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           draft: typeof body.draft === "boolean" ? body.draft : undefined,
           autoMerge: typeof body.autoMerge === "boolean" ? body.autoMerge : undefined,
           keepSandbox: typeof body.keepSandbox === "boolean" ? body.keepSandbox : undefined,
-          sourceLabel: "ui-tick",
+          feedback: typeof body.feedback === "string" ? body.feedback : undefined,
+          reopen: Boolean(body.reopen),
+          sourceLabel: typeof body.feedback === "string" && body.feedback.trim() ? "ui-rerun" : "ui-tick",
         });
         json(res, 200, {
           outcomes: report.outcomes,

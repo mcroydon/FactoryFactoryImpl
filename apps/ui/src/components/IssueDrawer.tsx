@@ -28,7 +28,10 @@ export function IssueDrawer({
 
   // Action form state
   const [overrideModel, setOverrideModel] = useState("");
+  const [draftMode, setDraftMode] = useState<"inherit" | "true" | "false">("inherit");
+  const [autoMergeMode, setAutoMergeMode] = useState<"inherit" | "true" | "false">("inherit");
   const [keepSandbox, setKeepSandbox] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState("");
   const [approveNote, setApproveNote] = useState("");
   const [mergeMethod, setMergeMethod] = useState<"squash" | "merge" | "rebase">("squash");
 
@@ -173,6 +176,26 @@ export function IssueDrawer({
                     value={overrideModel}
                     onChange={(e) => setOverrideModel(e.target.value)}
                   />
+                  <select
+                    className="input"
+                    aria-label="Draft PR override"
+                    value={draftMode}
+                    onChange={(e) => setDraftMode(e.target.value as "inherit" | "true" | "false")}
+                  >
+                    <option value="inherit">draft: inherit</option>
+                    <option value="true">draft: true</option>
+                    <option value="false">draft: false</option>
+                  </select>
+                  <select
+                    className="input"
+                    aria-label="Auto-merge override"
+                    value={autoMergeMode}
+                    onChange={(e) => setAutoMergeMode(e.target.value as "inherit" | "true" | "false")}
+                  >
+                    <option value="inherit">auto_merge: inherit</option>
+                    <option value="true">auto_merge: true</option>
+                    <option value="false">auto_merge: false</option>
+                  </select>
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
@@ -191,6 +214,8 @@ export function IssueDrawer({
                       const r = await api.runTick({
                         issueId,
                         model: overrideModel.trim() || undefined,
+                        draft: draftMode === "inherit" ? undefined : draftMode === "true",
+                        autoMerge: autoMergeMode === "inherit" ? undefined : autoMergeMode === "true",
                         keepSandbox,
                       });
                       const o = r.outcomes[0];
@@ -201,6 +226,44 @@ export function IssueDrawer({
                   }
                 >
                   {busy ? "Running…" : `Run ${issueId} now`}
+                </button>
+              </div>
+
+              <div className="action-card">
+                <h3>Request Changes & Re-run with Feedback</h3>
+                <p className="muted">
+                  Send human review instructions directly into the worker's next attempt (reopens paused/blocked issues automatically).
+                </p>
+                <textarea
+                  className="input textarea"
+                  rows={3}
+                  placeholder="Describe requested changes, edge cases to handle, or style adjustments…"
+                  value={reviewFeedback}
+                  onChange={(e) => setReviewFeedback(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!canMutate || busy || !reviewFeedback.trim()}
+                  onClick={() =>
+                    runAction(async () => {
+                      const text = reviewFeedback.trim();
+                      const r = await api.runTick({
+                        issueId,
+                        feedback: text,
+                        reopen: true,
+                        model: overrideModel.trim() || undefined,
+                        keepSandbox,
+                      });
+                      setReviewFeedback("");
+                      const o = r.outcomes[0];
+                      return o
+                        ? `Re-ran ${o.issueId} with feedback → ${o.finalStatus}`
+                        : `Re-run completed for ${issueId}`;
+                    })
+                  }
+                >
+                  {busy ? "Re-running…" : "Request Changes & Re-run"}
                 </button>
               </div>
 

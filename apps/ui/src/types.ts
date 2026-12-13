@@ -120,7 +120,7 @@ export interface SchedulerStatus {
 
 export interface FactorySnapshot {
   factoryName: string;
-  stateBackend: "file" | "sqlite";
+  stateBackend: "file" | "sqlite" | "postgres" | "http";
   stateLocation: string;
   dataDir: string;
   actionsEnabled: boolean;

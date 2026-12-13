@@ -5,6 +5,7 @@
     "dist",
     ".factory",
     "apps/story/index.html",
+    "apps/ui/index.html",
     "linkrot-report.md"
   ],
   "ignorePatterns": [

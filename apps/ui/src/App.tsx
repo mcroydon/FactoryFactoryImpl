@@ -1,8 +1,9 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
-import { api, setCsrfToken } from "./api";
+import { api, getStreamUrl, setActiveFactoryId, setCsrfToken } from "./api";
 import { AuthGate } from "./components/AuthGate";
 import { BlueprintGraph } from "./components/BlueprintGraph";
 import { DiffViewer } from "./components/DiffViewer";
+import { EconomicsCharts } from "./components/EconomicsCharts";
 import { IssueDrawer } from "./components/IssueDrawer";
 import { WaterfallView } from "./components/WaterfallView";
 import type {
@@ -72,6 +73,8 @@ function summarizeEvent(ev: FactoryEvent): { badge: string; tone: string; text: 
 export function App() {
   const [auth, setAuth] = useState<AuthMe | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [factories, setFactories] = useState<Array<{ id: string; name: string; repo: string; stateBackend: string; spend24h: number }>>([]);
+  const [currentFactoryId, setCurrentFactoryId] = useState<string | null>(null);
   const [view, setView] = useState<NavView>("board");
   const [snapshot, setSnapshot] = useState<FactorySnapshot | null>(null);
   const [issues, setIssues] = useState<BacklogIssue[]>([]);
@@ -93,6 +96,7 @@ export function App() {
   const [approvalDetail, setApprovalDetail] = useState<IssueDetail | null>(null);
   const [approvalDiff, setApprovalDiff] = useState<IssueDiffResult | null>(null);
   const [approvalLoadingDiff, setApprovalLoadingDiff] = useState(false);
+  const [approvalFeedback, setApprovalFeedback] = useState("");
 
   // Runs & Replay view
   const [selectedRunId, setSelectedRunId] = useState<string>("live");
@@ -119,6 +123,15 @@ export function App() {
       setAuth(me);
       setCsrfToken(me.csrfToken);
       if (me.authenticated) {
+        const facRes = await api.getFactories().catch(() => null);
+        if (facRes && facRes.factories.length > 0) {
+          setFactories(facRes.factories);
+          const nextId = currentFactoryId && facRes.factories.some((f) => f.id === currentFactoryId)
+            ? currentFactoryId
+            : facRes.defaultId;
+          setCurrentFactoryId(nextId);
+          setActiveFactoryId(facRes.factories.length > 1 ? nextId : null);
+        }
         const [snap, bl] = await Promise.all([
           api.getSnapshot(),
           api.getBacklog().catch(() => ({ issues: [] })),
@@ -146,10 +159,10 @@ export function App() {
     void refreshAuthAndData();
   }, [refreshAuthAndData]);
 
-  // Live SSE subscription once authenticated
+  // Live SSE subscription once authenticated (re-subscribes when switching factories)
   useEffect(() => {
     if (!auth?.authenticated) return;
-    const es = new EventSource("/api/stream");
+    const es = new EventSource(getStreamUrl());
     es.addEventListener("open", () => setSseState("live"));
     es.addEventListener("error", () => setSseState("reconnecting"));
     es.addEventListener("snapshot", (ev) => {
@@ -162,7 +175,27 @@ export function App() {
       }
     });
     return () => es.close();
-  }, [auth?.authenticated, refreshBacklog]);
+  }, [auth?.authenticated, currentFactoryId, refreshBacklog]);
+
+  const handleSwitchFactory = async (nextId: string) => {
+    setCurrentFactoryId(nextId);
+    setActiveFactoryId(factories.length > 1 ? nextId : null);
+    setDrawerIssueId(null);
+    setSelectedApprovalId(null);
+    setSelectedRunId("live");
+    setRunEvents(null);
+    setDoctor(null);
+    try {
+      const [snap, bl] = await Promise.all([
+        api.getSnapshot(),
+        api.getBacklog().catch(() => ({ issues: [] })),
+      ]);
+      setSnapshot(snap);
+      setIssues(bl.issues);
+    } catch (err) {
+      showToast("err", err instanceof Error ? err.message : String(err));
+    }
+  };
 
   // Load doctor payload when opening Config & Doctor view
   useEffect(() => {
@@ -312,11 +345,25 @@ export function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-dot" />
-          <div>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <div className="brand-name">{snapshot?.factoryName ?? auth?.factoryName ?? "ffimpl"}</div>
             <div className="brand-sub mono-sm">
               {snapshot?.stateBackend ?? "state"} · {snapshot?.authMode ?? auth?.method}
             </div>
+            {factories.length > 1 && (
+              <select
+                className="input factory-switcher"
+                aria-label="Switch active factory"
+                value={currentFactoryId ?? ""}
+                onChange={(e) => void handleSwitchFactory(e.target.value)}
+              >
+                {factories.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name} ({f.stateBackend})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
         </div>
 
@@ -666,6 +713,40 @@ export function App() {
 
                         {entry.issue.description && <p className="muted">{entry.issue.description}</p>}
 
+                        {entry.kind === "review" && canMutate && (
+                          <div className="feedback-box">
+                            <textarea
+                              className="input textarea"
+                              rows={2}
+                              placeholder="Request changes… (reopens issue and injects feedback into the worker's next run)"
+                              value={approvalFeedback}
+                              onChange={(e) => setApprovalFeedback(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busyAction !== null || !approvalFeedback.trim()}
+                              onClick={() =>
+                                executeOp(`rerun-${entry.issue.id}`, async () => {
+                                  const text = approvalFeedback.trim();
+                                  const r = await api.runTick({
+                                    issueId: entry.issue.id,
+                                    feedback: text,
+                                    reopen: true,
+                                  });
+                                  setApprovalFeedback("");
+                                  const o = r.outcomes[0];
+                                  return o
+                                    ? `Re-ran ${o.issueId} with feedback → ${o.finalStatus}`
+                                    : `Re-run finished for ${entry.issue.id}`;
+                                })
+                              }
+                            >
+                              {busyAction === `rerun-${entry.issue.id}` ? "Re-running…" : "Request Changes & Re-run"}
+                            </button>
+                          </div>
+                        )}
+
                         <div className="sub-section">
                           <h3>Code Diff</h3>
                           <DiffViewer diff={approvalDiff} loading={approvalLoadingDiff} />
@@ -686,6 +767,12 @@ export function App() {
           {/* ─── RUNS & REPLAY VIEW ──────────────────────────────────────────── */}
           {view === "runs" && (
             <div className="stack">
+              <EconomicsCharts
+                history={snapshot?.state.history ?? []}
+                spend24h={snapshot?.spend24h ?? 0}
+                dailyCap={snapshot?.budgets?.max_cost_usd_per_day}
+              />
+
               <div className="toolbar">
                 <div className="toolbar-group">
                   <label className="field-label" htmlFor="run-select">Run Archive:</label>

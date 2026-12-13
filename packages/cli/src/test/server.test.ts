@@ -5,9 +5,10 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { defineFactory, MemoryStateStore } from "@ffimpl/core";
+import { defineFactory, MemoryStateStore, type WorkerPlugin } from "@ffimpl/core";
 import { createDefaultPluginRegistry } from "@ffimpl/plugins";
 import { parseUnifiedDiff, resolveIssueDiff } from "../git-diff.js";
+import { createMultiFactoryUiApp } from "../multi-server.js";
 import {
   createServerAuthenticator,
   parseGitHubWebhookEvent,
@@ -400,6 +401,138 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
         assert.equal(goodWh.getJson().trigger, "tick");
       } finally {
         await app.dispose();
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("supports Request Changes re-run with injected feedback and multi-repo factory switching", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-multi-e2e-"));
+    try {
+      const setupFactory = async (name: string) => {
+        const dir = path.join(tmp, name);
+        const repoDir = path.join(dir, "repo");
+        await fs.mkdir(repoDir, { recursive: true });
+        execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+        execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+        await fs.writeFile(path.join(repoDir, "README.md"), `# ${name}\n`, "utf8");
+        execFileSync("git", ["add", "."], { cwd: repoDir });
+        execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+        await fs.writeFile(
+          path.join(dir, "backlog.jsonl"),
+          JSON.stringify({ id: "ISS-1", title: `Task for ${name}`, description: "Work", status: "in_review" }) + "\n",
+          "utf8"
+        );
+        return dir;
+      };
+
+      const alphaDir = await setupFactory("alpha");
+      const betaDir = await setupFactory("beta");
+
+      let seenFeedback: string | undefined;
+      const registry = createDefaultPluginRegistry();
+      const feedbackWorker: WorkerPlugin = {
+        name: "feedback-capture",
+        async execute(input) {
+          seenFeedback = input.feedback.map((f) => `${f.gateId}: ${f.details}`).join(" | ");
+          return {
+            summary: "Applied review feedback",
+            changes: [{ path: "notes.txt", action: "create", content: seenFeedback + "\n", linesAdded: 1, linesRemoved: 0 }],
+            tokensUsed: { input: 50, output: 20 },
+          };
+        },
+      };
+      registry.registerWorker(feedbackWorker);
+
+      const makeCfg = (name: string) =>
+        defineFactory({
+          name,
+          backlog: { plugin: "local-jsonl", path: "./backlog.jsonl" },
+          repo: { plugin: "local-git", path: "./repo", default_branch: "main" },
+          sandbox: { plugin: "git-worktree", cleanup: true },
+          workers: { coder: { plugin: "feedback-capture" } },
+          gates: {},
+          target: { plugin: "local-release", path: "./releases" },
+          pipeline: [
+            { stage: "code", worker: "coder" },
+            { stage: "release", target: "default" },
+          ],
+        });
+
+      const multi = createMultiFactoryUiApp({
+        host: "127.0.0.1",
+        factories: [
+          {
+            id: "alpha",
+            options: {
+              config: makeCfg("alpha"),
+              baseDir: alphaDir,
+              registry,
+              stateStore: new MemoryStateStore(),
+              stateBackend: "file",
+              stateLocation: path.join(alphaDir, ".factory/state.json"),
+            },
+          },
+          {
+            id: "beta",
+            options: {
+              config: makeCfg("beta"),
+              baseDir: betaDir,
+              registry,
+              stateStore: new MemoryStateStore(),
+              stateBackend: "file",
+              stateLocation: path.join(betaDir, ".factory/state.json"),
+            },
+          },
+        ],
+      });
+
+      try {
+        // 1. Aggregated healthz + /api/factories list
+        const hz = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/healthz" }), hz.res);
+        assert.equal(hz.getJson().multiFactory, true);
+
+        const listRes = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/api/factories" }), listRes.res);
+        const list = listRes.getJson().factories as Array<{ id: string }>;
+        assert.deepEqual(list.map((f) => f.id), ["alpha", "beta"]);
+
+        // 2. Scoped snapshot routing
+        const betaSnap = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/api/f/beta/snapshot" }), betaSnap.res);
+        assert.equal(betaSnap.getStatus(), 200);
+        assert.equal(betaSnap.getJson().factoryName, "beta");
+
+        const missingSnap = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/api/f/does-not-exist/snapshot" }), missingSnap.res);
+        assert.equal(missingSnap.getStatus(), 404);
+
+        // 3. Request Changes & Re-run on `alpha` with feedback injected into worker
+        const meRes = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/api/auth/me" }), meRes.res);
+        const csrf = String(meRes.getJson().csrfToken);
+
+        const rerunRes = makeMockRes();
+        await multi.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/f/alpha/tick",
+            headers: { "x-ffimpl-csrf": csrf },
+            body: JSON.stringify({
+              issueId: "ISS-1",
+              reopen: true,
+              feedback: "Please handle null inputs in parser",
+            }),
+          }),
+          rerunRes.res
+        );
+        assert.equal(rerunRes.getStatus(), 200);
+        assert.match(seenFeedback ?? "", /human-review: Please handle null inputs in parser/);
+      } finally {
+        await multi.dispose();
       }
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });

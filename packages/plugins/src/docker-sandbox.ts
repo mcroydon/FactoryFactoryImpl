@@ -1,6 +1,7 @@
 import { exec, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { SandboxConfig, scrubHostEnv, WorkspaceHandle } from "@ffimpl/core";
+import { isRemoteSandbox, runInRemoteSandbox } from "./remote-sandbox.js";
 
 const execAsync = promisify(exec);
 
@@ -231,6 +232,16 @@ export async function runInWorkspaceSandbox(
   scrubEnv = true,
   dockerOptions: DockerRunOptions = {}
 ): Promise<SandboxExecResult> {
+  if (workspace.sandbox && isRemoteSandbox(workspace.sandbox)) {
+    return runInRemoteSandbox(
+      workspace,
+      command,
+      extraEnv,
+      timeoutMs,
+      Boolean(dockerOptions.workspaceReadOnly)
+    );
+  }
+
   if (workspace.sandbox && isContainerSandbox(workspace.sandbox)) {
     const bin = resolveContainerBin(workspace.sandbox);
     const args = buildDockerRunArgs(workspace.path, command, workspace.sandbox, extraEnv, {
