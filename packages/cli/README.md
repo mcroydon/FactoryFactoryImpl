@@ -27,7 +27,9 @@ npx ffimpl post-merge                    # Run post_merge gates/probes on main &
 npx ffimpl approve <issue-id>
 npx ffimpl graph --format mermaid
 npx ffimpl status
-npx ffimpl ui                            # Local Live Inspector (SSE tail of events, topology, runs & benchmarks)
+npx ffimpl ui                            # Local Control Plane UI (Kanban board, git diffs, approvals, replay & benchmarks)
+npx ffimpl serve --host 0.0.0.0 --data-dir /data --auth-token "$FFIMPL_UI_TOKEN" --webhook-secret "$FFIMPL_WEBHOOK_SECRET"
+                                         # Deployable server (UI + Auth + HMAC webhooks + Watch scheduler + /healthz)
 npx ffimpl bench --compare claude-code,opencode --format markdown   # Compare harnesses/models on SHA-pinned OFS benchmark suites
 npx ffimpl schema --out factory.schema.json
 ```

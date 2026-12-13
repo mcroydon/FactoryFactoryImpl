@@ -601,7 +601,7 @@ export class AcpWorkerPlugin implements WorkerPlugin {
         clientInfo: {
           name: "ffimpl",
           title: "FactoryFactoryImpl",
-          version: "0.2.8",
+          version: "0.3.0",
         },
       });
 

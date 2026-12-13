@@ -57,10 +57,10 @@ export function createLiveRunRecorder(
   baseDir: string,
   factoryName: string,
   command: string,
-  options: { persistLive?: boolean } = {}
+  options: { persistLive?: boolean; dataDir?: string } = {}
 ): LiveRunRecorder {
   const persistLive = options.persistLive !== false;
-  const factoryDir = path.join(baseDir, ".factory");
+  const factoryDir = options.dataDir ? path.resolve(options.dataDir) : path.join(baseDir, ".factory");
   const runsDir = path.join(factoryDir, "runs");
   const artifactsDir = path.join(factoryDir, "artifacts");
   const eventsPath = path.join(factoryDir, "events.jsonl");

@@ -36,7 +36,9 @@ npx ffimpl probe                    # run outer-loop probes on main & auto-file 
 npx ffimpl scout --dry-run          # read-only discovery: propose next issues from ROADMAP/code/traces
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
-npx ffimpl ui                       # local Live Inspector UI (SSE tail of CloudEvents, topology, runs & benchmarks)
+npx ffimpl ui                       # local Control Plane UI (Kanban board, git diffs, approvals, replay & benchmarks)
+npx ffimpl serve --host 0.0.0.0 --auth-token "$FFIMPL_UI_TOKEN" --webhook-secret "$FFIMPL_WEBHOOK_SECRET" --data-dir /data
+                                    # deployable server (Web UI + Auth + HMAC webhooks + Watch scheduler + /healthz)
 npx ffimpl bench --compare claude-code,opencode --format markdown   # replay SHA-pinned OFS benchmark suite across harnesses/models
 ```
 
@@ -95,8 +97,10 @@ npm run ffimpl -- plan examples/cdk-example
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree` / container-native shallow `clone`, hardened `docker` / rootless `podman` / macOS `apple-container` sandboxes, `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `serve`, `schema`).
+- `apps/ui` — React/Vite Control Plane UI (Kanban board, Approval Inbox, Git Diff Viewer, Stage Waterfall Replay, Blueprint, Benchmarks, Doctor & Config) compiled directly into `@ffimpl/cli`.
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
+- `docker/` — Hardened `agent.Dockerfile` (containerized CLI workers) and `server.Dockerfile` + `compose.server.yml` (non-root deployable `ffimpl serve` server with `/data` volume and `/healthz`).
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
 ## Security & Public GitHub Repositories
@@ -140,7 +144,7 @@ Additional built-in hardening:
 
 ## Roadmap & Known Shortcomings
 
-See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries, single-host `file`/`sqlite` state, and local-only `ffimpl ui`) alongside remaining planned work on strict egress firewalls, cloud microVM sandboxes, multi-host state stores, and deterministic cassette replay (`ffimpl replay`).
+See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries and single-host `file`/`sqlite` state) alongside remaining planned work on strict egress firewalls, cloud microVM sandboxes, multi-host Postgres state stores, and deterministic cassette replay (`ffimpl replay`).
 
 ## License
 

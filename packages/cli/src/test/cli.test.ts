@@ -237,7 +237,7 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
         const htmlRes = await invoke("/");
         assert.equal(htmlRes.status, 200);
         assert.match(htmlRes.body, /ffimpl Live Inspector/);
-        assert.match(htmlRes.body, /Blueprint Topology \(Live SVG\)/);
+        assert.match(htmlRes.body, /<div id="root"><\/div>/);
 
         const snapRes = await invoke("/api/snapshot");
         assert.equal(snapRes.status, 200);

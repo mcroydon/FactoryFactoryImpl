@@ -4,8 +4,11 @@ interface FoundationsViewProps {
   onSelectChapter: (chapterIndex: number) => void;
 }
 
+type AccessKind = "open" | "spec" | "hosted" | "internal";
+
 interface SotaSystem {
   name: string;
+  access: { kind: AccessKind; label: string };
   links: Array<{ label: string; href: string }>;
   model: string;
   mechanisms: string;
@@ -15,6 +18,7 @@ interface SotaSystem {
 const SOTA_SYSTEMS: SotaSystem[] = [
   {
     name: "StrongDM Dark Factory & Attractor",
+    access: { kind: "spec", label: "Open Spec · Internal Factory" },
     links: [
       { label: "factory.strongdm.ai", href: "https://factory.strongdm.ai" },
       { label: "strongdm/attractor", href: "https://github.com/strongdm/attractor" },
@@ -27,6 +31,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "Stripe Minions",
+    access: { kind: "internal", label: "Internal only" },
     links: [
       {
         label: "Blog Part 1",
@@ -45,6 +50,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "OpenAI Symphony, Harness Engineering & Performance Factory",
+    access: { kind: "open", label: "Open Source (Symphony)" },
     links: [
       { label: "openai/symphony", href: "https://github.com/openai/symphony" },
       { label: "Harness Engineering", href: "https://openai.com/index/harness-engineering/" },
@@ -61,6 +67,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "Anthropic Claude Ship",
+    access: { kind: "hosted", label: "Commercial" },
     links: [
       { label: "Introducing Claude Ship", href: "https://claude.com/blog/introducing-claude-ship" },
     ],
@@ -71,7 +78,69 @@ const SOTA_SYSTEMS: SotaSystem[] = [
       "When code generation gets cheap, review and PR maintenance become the bottleneck—separate fixing rights from approval rights using declarative risk policies.",
   },
   {
+    name: "Cloudflare + Astro Software Factory (Flue)",
+    access: { kind: "open", label: "Open Source" },
+    links: [
+      {
+        label: "Cloudflare Blog",
+        href: "https://blog.cloudflare.com/how-we-built-a-software-factory-to-drive-astros-github-issue-count-to-zero/",
+      },
+      { label: "withastro/flue", href: "https://github.com/withastro/flue" },
+      { label: "withastro/factory", href: "https://github.com/withastro/factory" },
+    ],
+    model: "Live open-source maintenance factory on withastro/astro that cut open GitHub issues by >85% without issue bankruptcy (Cloudflare ADLC).",
+    mechanisms:
+      "GitHub label-driven state machine dispatched via Cloudflare Workers & Durable Objects, passing structured artifacts across isolated Flue subagents (reproduce → diagnose → verify → fix) and publishing preview releases onto issues.",
+    takeaway:
+      "Splitting triage, sandbox reproduction, diagnosis, and patching into artifact-passing subagents scales real open-source maintenance—and exposes codebase blind spots when agents fail.",
+  },
+  {
+    name: "Vercel eve Software Factory",
+    access: { kind: "open", label: "Open Source · Template" },
+    links: [
+      { label: "Introducing eve", href: "https://vercel.com/blog/introducing-eve" },
+      {
+        label: "eve-software-factory-template",
+        href: "https://github.com/vercel-labs/eve-software-factory-template",
+      },
+      { label: "eve.dev", href: "https://eve.dev" },
+    ],
+    model: "Filesystem-first durable agent framework used internally at Vercel (e.g. AI SDK factory) with an official deployable Foreman software factory template.",
+    mechanisms:
+      "Directory-structured agents (agent.ts, instructions.md, tools/, skills/), checkpointed durable execution, Vercel/Docker sandboxes, and a 4-station pipeline (Classifier → Analyst → Implementer → blind cross-vendor Reviewer) that opens Draft PRs with no merge permission.",
+    takeaway:
+      "A blind reviewer from a different model vendor—combined with intentionally omitting merge rights—delivers high-signal automated Draft PRs while keeping humans at the final gate.",
+  },
+  {
+    name: "Uber Software Factory",
+    access: { kind: "internal", label: "Internal only" },
+    links: [
+      {
+        label: "Uber Engineering Blog",
+        href: "https://www.uber.com/blog/efficient-software-factory/",
+      },
+    ],
+    model: "Enterprise-scale managed software factory where >70% of PRs are agent-attributed across 3,600+ managed skills (30,000+ daily invocations).",
+    mechanisms:
+      "Six platform pillars—Model Gateway, on-demand CLI/MCP Gateway (cutting 50K+ token MCP startup tax), Agentified Dev Pods, Managed Skills Marketplace, a 24M+ entity Context Graph, and dynamic cost-equation model routing.",
+    takeaway:
+      "At scale, unit economics make or break the factory: lazy tool loading, context graphs, caching, and dynamic model routing kept spend flat through 9.4× volume growth.",
+  },
+  {
+    name: "Shopify River",
+    access: { kind: "internal", label: "Internal only" },
+    links: [
+      { label: "Under the River", href: "https://shopify.engineering/under-the-river" },
+    ],
+    model: "Slack-native internal coding agent co-authoring ~1 in 8 merged PRs across Shopify's World monorepo—explicitly barred from private DMs.",
+    mechanisms:
+      "Public Slack channel invocation (@river) backed by the World monorepo, Nix reproducible sandboxes (Aquifer / Remote Dev), shared organizational memory, and closed-loop verification.",
+    takeaway:
+      "Forcing background agents to work only in public channels turns every automated run into shared team memory and peer-auditable engineering craft.",
+  },
+  {
     name: "Ramp Inspect",
+    access: { kind: "internal", label: "Internal only" },
     links: [
       {
         label: "Why We Built Inspect",
@@ -86,6 +155,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "GitHub Agentic Workflows (gh-aw)",
+    access: { kind: "open", label: "Open Source" },
     links: [{ label: "github/gh-aw", href: "https://github.com/github/gh-aw" }],
     model: "CI-native continuous AI workflows authored in Markdown + YAML and compiled into locked-down GitHub Actions.",
     mechanisms:
@@ -95,6 +165,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "Gas Town → Gas City (Steve Yegge)",
+    access: { kind: "open", label: "Open Source" },
     links: [
       { label: "gastownhall/gastown", href: "https://github.com/gastownhall/gastown" },
       { label: "github.com/steveyegge", href: "https://github.com/steveyegge" },
@@ -107,6 +178,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "Spotify Honk + Fleetshift",
+    access: { kind: "internal", label: "Internal only" },
     links: [
       {
         label: "1,500+ PRs Later (Honk)",
@@ -121,6 +193,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "Warp Factories & Open Factory Spec (OFS)",
+    access: { kind: "spec", label: "Open Spec · Hosted" },
     links: [
       { label: "warpdotdev/open-factory-spec", href: "https://github.com/warpdotdev/open-factory-spec" },
       { label: "warp-factory-examples", href: "https://github.com/warpdotdev/warp-factory-examples" },
@@ -133,6 +206,7 @@ const SOTA_SYSTEMS: SotaSystem[] = [
   },
   {
     name: "Ralph Wiggum Loop (Geoffrey Huntley)",
+    access: { kind: "open", label: "Open Source" },
     links: [
       { label: "how-to-ralph-wiggum", href: "https://github.com/ghuntley/how-to-ralph-wiggum" },
     ],
@@ -311,8 +385,9 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         <section className="doc-section">
           <h3>1. State of the art</h3>
           <p className="doc-sub">
-            Nine production and open-source systems that define how autonomous software factories work
-            today.
+            Fourteen real-world software factories shaping the field today—labeled by whether you can
+            run them yourself (open source, open spec, or commercial) versus internal-only company
+            systems documented via engineering blogs.
           </p>
 
           <div className="doc-table-wrap">
@@ -330,6 +405,11 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
                   <tr key={sys.name}>
                     <td className="col-name">
                       <div className="sys-title">{sys.name}</div>
+                      <div className="sys-badges">
+                        <span className={`access-badge access-${sys.access.kind}`}>
+                          {sys.access.label}
+                        </span>
+                      </div>
                       <div className="doc-links">
                         {sys.links.map((lnk, i) => (
                           <span key={lnk.href}>
@@ -354,9 +434,10 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         <section className="doc-section">
           <h3>2. Interactive architecture comparator</h3>
           <p className="doc-sub">
-            Map the nine production systems—plus <code>ffimpl</code>—onto the eight factory primitives.
-            Filter by scope or required native primitives, inspect individual cells, or compare
-            architectures side-by-side to see where they converge and where they intentionally diverge.
+            Map all fourteen systems—plus <code>ffimpl</code>—onto the eight factory primitives.
+            Filter by scope, availability (usable today vs. internal-only), or required native
+            primitives, inspect individual cells, or compare architectures side-by-side to see where
+            they converge and where they intentionally diverge.
           </p>
 
           <ArchitectureComparator onSelectChapter={onSelectChapter} />

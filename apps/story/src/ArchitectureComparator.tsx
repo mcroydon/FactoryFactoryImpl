@@ -31,12 +31,14 @@ const PRIMITIVE_COLUMNS: PrimitiveColumn[] = [
 ];
 
 type SystemCategory = "autonomous" | "ci-pr" | "fleet" | "minimal";
+type AccessKind = "open" | "spec" | "hosted" | "internal";
 
 interface ArchitectureProfile {
   id: string;
   name: string;
   shortName: string;
   autonomy: string;
+  access: { kind: AccessKind; label: string };
   category: SystemCategory;
   isReference?: boolean;
   summary: string;
@@ -49,6 +51,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "StrongDM Dark Factory & Attractor",
     shortName: "StrongDM",
     autonomy: "Level 5",
+    access: { kind: "spec", label: "Open Spec" },
     category: "autonomous",
     summary: "No human code or diff review; replaces review with hidden holdouts, Digital Twins, and DOT graphs.",
     primitives: {
@@ -67,6 +70,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "Stripe Minions",
     shortName: "Stripe Minions",
     autonomy: "Level 4",
+    access: { kind: "internal", label: "Internal only" },
     category: "autonomous",
     summary: "1,000+ PRs/week via deterministic Blueprints alternating fixed CI/git steps with bounded agent turns.",
     primitives: {
@@ -85,6 +89,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "OpenAI Symphony & Performance Factory",
     shortName: "OpenAI Symphony",
     autonomy: "Level 4–5",
+    access: { kind: "open", label: "Open Source" },
     category: "autonomous",
     summary: "Poll/dispatch/reconcile daemon driven by WORKFLOW.md, Linear/issue queues, and closed-loop telemetry alerts.",
     primitives: {
@@ -103,6 +108,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "Anthropic Claude Ship",
     shortName: "Claude Ship",
     autonomy: "Level 4",
+    access: { kind: "hosted", label: "Commercial" },
     category: "ci-pr",
     summary: "Post-PR shipping layer: adversarially verified Code Review, PR Steward (no merge rights), and policy Approvals.",
     primitives: {
@@ -117,10 +123,87 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     },
   },
   {
+    id: "cloudflare-astro",
+    name: "Cloudflare + Astro Software Factory (Flue)",
+    shortName: "Cloudflare / Flue",
+    autonomy: "Level 4",
+    access: { kind: "open", label: "Open Source" },
+    category: "ci-pr",
+    summary: "Live OSS maintenance factory on withastro/astro using Flue, Cloudflare Workers, Durable Objects, and GitHub Actions.",
+    primitives: {
+      backlog: { level: "native", note: "GitHub Issues + label-driven state machine triaging incoming bug reports." },
+      repo: { level: "native", note: "Reads repo source, docs, and tests; passes structured artifacts (`report.md`) across stages." },
+      sandbox: { level: "native", note: "Isolated GitHub Actions / Cloudflare Sandbox environments for bug reproduction." },
+      workers: { level: "native", note: "Specialized Flue subagents: Reproduction, Diagnosis, Verification, Fix, Blue/PurpleTeam." },
+      pipeline: { level: "native", note: "Deterministic Cloudflare Worker dispatcher driving durable multi-stage workflows (ADLC)." },
+      gates: { level: "native", note: "Failing-test reproduction gate, adversarial review, and preview-release validation." },
+      target: { level: "native", note: "Builds preview packages posted directly onto issues plus reviewable PRs." },
+      probes: { level: "partial", note: "Durable session recording and OpenTelemetry tracing; prod probes are external." },
+    },
+  },
+  {
+    id: "vercel-eve",
+    name: "Vercel eve Software Factory",
+    shortName: "Vercel eve",
+    autonomy: "Level 3–4",
+    access: { kind: "open", label: "Open Source" },
+    category: "ci-pr",
+    summary: "Filesystem-first durable agent framework (used internally at Vercel) + Foreman 4-station Draft PR factory template.",
+    primitives: {
+      backlog: { level: "native", note: "Ingests GitHub, Linear, and Slack work via `channels/` and `schedules/`." },
+      repo: { level: "native", note: "Filesystem-first agent definitions (`agent.ts`, `instructions.md`, `tools/`, `skills/`) in Git." },
+      sandbox: { level: "native", note: "Isolated Docker containers locally or Vercel Sandbox in production." },
+      workers: { level: "native", note: "Foreman orchestrating Classifier, Analyst, Implementer, and blind cross-vendor Reviewer." },
+      pipeline: { level: "native", note: "Durable checkpointed multi-station pipeline with bounded CI self-repair." },
+      gates: { level: "native", note: "Repo test/lint checks + independent cross-vendor diff reviewer + human approval blocks." },
+      target: { level: "native", note: "Opens Draft PRs only—merge permission is intentionally omitted so humans always merge." },
+      probes: { level: "partial", note: "Built-in OpenTelemetry tracing and evals; post-deploy incident probes are external." },
+    },
+  },
+  {
+    id: "uber-factory",
+    name: "Uber Software Factory",
+    shortName: "Uber Factory",
+    autonomy: "Level 4",
+    access: { kind: "internal", label: "Internal only" },
+    category: "fleet",
+    summary: "Enterprise software factory driving >70% agent-attributed PRs via 3,600+ skills, Context Graph, and dynamic cost routing.",
+    primitives: {
+      backlog: { level: "native", note: "Managed agent workflows triggered from tickets, CI failures, PRs, and on-call alerts." },
+      repo: { level: "native", note: "24M–40M-entity Context Graph + Managed Skills Marketplace (3,600+ peer-reviewed skills)." },
+      sandbox: { level: "native", note: "Pre-provisioned cloud Agentified Dev Pods." },
+      workers: { level: "native", note: "Cortana / Minion + dynamic subagent model routing through PII-safe Model & MCP Gateways." },
+      pipeline: { level: "native", note: "Supervised SDLC pipelines spanning coding, self-healing CI, visual E2E validation, and review." },
+      gates: { level: "native", note: "Automated code review, visual E2E PR verification, policy gateways, and human escalation." },
+      target: { level: "native", note: "Lands >70% of Uber's pull requests with human oversight on escalations." },
+      probes: { level: "native", note: "On-call alert triage agents and continuous unit-economics telemetry across sessions." },
+    },
+  },
+  {
+    id: "shopify-river",
+    name: "Shopify River",
+    shortName: "Shopify River",
+    autonomy: "Level 3–4",
+    access: { kind: "internal", label: "Internal only" },
+    category: "ci-pr",
+    summary: "Slack-native internal coding agent co-authoring ~1 in 8 PRs in public channels over the World monorepo & Nix sandboxes.",
+    primitives: {
+      backlog: { level: "partial", note: "Triggered via `@river` in public Slack channels (private DMs intentionally disabled)." },
+      repo: { level: "native", note: "Unified `World` monorepo + Aquifer shared organizational memory and data/trace access." },
+      sandbox: { level: "native", note: "Reproducible Nix development environments (`Aquifer` / `Remote Dev`), including mobile simulators." },
+      workers: { level: "native", note: "Conversational & background coding/knowledge agent running code, tests, and warehouse queries." },
+      pipeline: { level: "partial", note: "Durable thread-driven execution sessions + micro-spec verification loops for major rewrites." },
+      gates: { level: "native", note: "Reproducible test suites, behavioral parity checks, and mandatory human PR review." },
+      target: { level: "native", note: "Co-authors ~1 in 8 merged Shopify PRs directly from public Slack threads." },
+      probes: { level: "partial", note: "Queries production traces & data warehouses on demand; automated alert-to-PR is external." },
+    },
+  },
+  {
     id: "ramp-inspect",
     name: "Ramp Inspect",
     shortName: "Ramp Inspect",
     autonomy: "Level 3–4",
+    access: { kind: "internal", label: "Internal only" },
     category: "ci-pr",
     summary: "Multiplayer background agent running in snapshot-cached Modal sandboxes with live human join-in.",
     primitives: {
@@ -139,6 +222,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "GitHub Agentic Workflows (gh-aw)",
     shortName: "GitHub gh-aw",
     autonomy: "Level 3–4",
+    access: { kind: "open", label: "Open Source" },
     category: "ci-pr",
     summary: "Markdown + YAML intent compiled into least-privilege GitHub Actions with explicit safe outputs.",
     primitives: {
@@ -157,6 +241,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "Gas Town → Gas City (Steve Yegge)",
     shortName: "Gas Town",
     autonomy: "Level 4",
+    access: { kind: "open", label: "Open Source" },
     category: "fleet",
     summary: "Multi-agent fleet orchestration over Beads (Git/Dolt issue graph), Rigs, Formulas, and event streams.",
     primitives: {
@@ -175,6 +260,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "Spotify Honk + Fleetshift",
     shortName: "Spotify Honk",
     autonomy: "Level 4",
+    access: { kind: "internal", label: "Internal only" },
     category: "fleet",
     summary: "Fleet-wide automated migrations across hundreds of services grounded in Backstage catalog metadata.",
     primitives: {
@@ -193,6 +279,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "Ralph Wiggum Loop (Geoffrey Huntley)",
     shortName: "Ralph Loop",
     autonomy: "Level 3",
+    access: { kind: "open", label: "Open Source" },
     category: "minimal",
     summary: "Minimalist loop engineering: a shell loop feeding one task per fresh context window until specs pass.",
     primitives: {
@@ -211,6 +298,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "Warp Factories & Open Factory Spec (OFS)",
     shortName: "Warp / OFS",
     autonomy: "Level 4",
+    access: { kind: "spec", label: "Open Spec · Hosted" },
     category: "autonomous",
     summary: "MIT-licensed multi-file factory spec (`factory.yaml` + `worker.md` + `scorer.md`) executed on Warp's Oz cloud runtime.",
     primitives: {
@@ -229,6 +317,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     name: "FactoryFactoryImpl (ffimpl)",
     shortName: "ffimpl (this repo)",
     autonomy: "Level 0 → 5",
+    access: { kind: "open", label: "Open Source" },
     category: "autonomous",
     isReference: true,
     summary: "Unified declarative IR (`factory.yml`, `factory.ts`, or Open Factory Spec import) spanning all 8 primitives locally or in CI.",
@@ -247,18 +336,26 @@ const ARCHITECTURES: ArchitectureProfile[] = [
 
 const COMPARE_PRESETS: Array<{ label: string; ids: string[] }> = [
   { label: "StrongDM vs. Stripe", ids: ["strongdm", "stripe"] },
-  { label: "Claude Ship vs. Symphony", ids: ["claude-ship", "openai-symphony"] },
+  { label: "Cloudflare Flue vs. Vercel eve", ids: ["cloudflare-astro", "vercel-eve"] },
+  { label: "Uber vs. Shopify River", ids: ["uber-factory", "shopify-river"] },
   { label: "Warp OFS vs. ffimpl", ids: ["warp-ofs", "ffimpl"] },
-  { label: "Ralph Loop vs. Gas Town", ids: ["ralph-loop", "gas-town"] },
-  { label: "StrongDM vs. ffimpl", ids: ["strongdm", "ffimpl"] },
+  { label: "Claude Ship vs. Symphony", ids: ["claude-ship", "openai-symphony"] },
 ];
 
 const CATEGORY_FILTERS: Array<{ id: "all" | SystemCategory; label: string }> = [
-  { id: "all", label: "All systems (11)" },
+  { id: "all", label: "All systems (15)" },
   { id: "autonomous", label: "Autonomous L4–L5" },
   { id: "ci-pr", label: "CI & PR Native" },
   { id: "fleet", label: "Multi-Repo / Fleet" },
   { id: "minimal", label: "Minimalist Loop" },
+];
+
+type AccessFilter = "all" | "usable" | "internal";
+
+const ACCESS_FILTERS: Array<{ id: AccessFilter; label: string }> = [
+  { id: "all", label: "All access" },
+  { id: "usable", label: "Usable today (OSS / Spec / Hosted)" },
+  { id: "internal", label: "Internal-only case studies" },
 ];
 
 function coverageSymbol(level: CoverageLevel): string {
@@ -279,6 +376,7 @@ interface ArchitectureComparatorProps {
 
 export function ArchitectureComparator({ onSelectChapter }: ArchitectureComparatorProps) {
   const [category, setCategory] = useState<"all" | SystemCategory>("all");
+  const [accessFilter, setAccessFilter] = useState<AccessFilter>("all");
   const [requiredPrimitives, setRequiredPrimitives] = useState<PrimitiveKey[]>([]);
   const [compareIds, setCompareIds] = useState<string[]>(["strongdm", "stripe"]);
   const [inspected, setInspected] = useState<{ systemId: string; primitive: PrimitiveKey } | null>({
@@ -303,12 +401,14 @@ export function ArchitectureComparator({ onSelectChapter }: ArchitectureComparat
   const filtered = useMemo(() => {
     return ARCHITECTURES.filter((arch) => {
       if (category !== "all" && arch.category !== category) return false;
+      if (accessFilter === "usable" && arch.access.kind === "internal") return false;
+      if (accessFilter === "internal" && arch.access.kind !== "internal") return false;
       for (const req of requiredPrimitives) {
         if (arch.primitives[req].level !== "native") return false;
       }
       return true;
     });
-  }, [category, requiredPrimitives]);
+  }, [category, accessFilter, requiredPrimitives]);
 
   const comparedSystems = useMemo(
     () =>
@@ -339,6 +439,22 @@ export function ArchitectureComparator({ onSelectChapter }: ArchitectureComparat
                 onClick={() => setCategory(cat.id)}
               >
                 {cat.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="comp-filter-row">
+          <span className="comp-label">Access:</span>
+          <div className="comp-chips">
+            {ACCESS_FILTERS.map((af) => (
+              <button
+                key={af.id}
+                type="button"
+                className={`comp-chip ${accessFilter === af.id ? "active" : ""}`}
+                onClick={() => setAccessFilter(af.id)}
+              >
+                {af.label}
               </button>
             ))}
           </div>
@@ -417,6 +533,7 @@ export function ArchitectureComparator({ onSelectChapter }: ArchitectureComparat
                     className="doc-inline-link"
                     onClick={() => {
                       setCategory("all");
+                      setAccessFilter("all");
                       setRequiredPrimitives([]);
                     }}
                   >
@@ -442,6 +559,9 @@ export function ArchitectureComparator({ onSelectChapter }: ArchitectureComparat
                     </td>
                     <td className="col-nowrap">
                       <div className="sys-title">{arch.shortName}</div>
+                      <span className={`access-badge access-${arch.access.kind} compact`}>
+                        {arch.access.label}
+                      </span>
                     </td>
                     <td className="col-nowrap col-muted">{arch.autonomy}</td>
                     {PRIMITIVE_COLUMNS.map((col) => {
@@ -474,6 +594,9 @@ export function ArchitectureComparator({ onSelectChapter }: ArchitectureComparat
           <div className="comp-inspector-head">
             <div>
               <strong>{inspectedSystem.name}</strong>
+              <span className={`access-badge access-${inspectedSystem.access.kind} inline`}>
+                {inspectedSystem.access.label}
+              </span>
               <span className="comp-sep">·</span>
               <code>{inspectedCol.label}</code>
               <span className={`comp-pill cov-${inspectedSystem.primitives[inspectedCol.key].level}`}>

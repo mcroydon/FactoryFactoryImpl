@@ -232,7 +232,8 @@ npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervis
 npx ffimpl tick  --issue 42 --model claude-sonnet-4-5 --keep-sandbox  # target one issue & keep worktree for debugging
 npx ffimpl import <ofs-dir> --out factory.yml                         # compile an Open Factory Spec repo to factory.yml
 npx ffimpl bench --compare claude-code,opencode --format markdown     # benchmark harnesses/models on SHA-pinned OFS suites
-npx ffimpl ui                       # open local Live Inspector (live graph, runs, ACP progress & benchmarks) at 127.0.0.1:4310
+npx ffimpl ui                       # open Control Plane UI (Kanban, Diffs, Approvals, Replay, Bench) at 127.0.0.1:4310
+npx ffimpl serve --host 0.0.0.0 --data-dir /data --auth-token "$FFIMPL_UI_TOKEN"   # deployable server + webhooks + /healthz
 
 # Or explore the bundled chapter examples in this repo:
 npm run ffimpl -- plan  examples/03-verification-loop

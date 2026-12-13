@@ -1,0 +1,40 @@
+# Self-hosted ffimpl Control Plane + Webhook/Watch Server
+# Start with:
+#   FFIMPL_UI_TOKEN=your-secret docker compose -f docker/compose.server.yml up -d --build
+
+services:
+  ffimpl:
+    build:
+      context: ..
+      dockerfile: docker/server.Dockerfile
+    ports:
+      - "${FFIMPL_PORT:-4310}:4310"
+    environment:
+      PORT: "4310"
+      FFIMPL_DATA_DIR: /data
+      # Authentication (choose one or combine: token, reverse-proxy Zero Trust, or GitHub OAuth)
+      FFIMPL_UI_TOKEN: "${FFIMPL_UI_TOKEN:-}"
+      FFIMPL_TRUST_PROXY: "${FFIMPL_TRUST_PROXY:-false}"
+      GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
+      GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
+      FFIMPL_PUBLIC_URL: "${FFIMPL_PUBLIC_URL:-}"
+      # Inbound HMAC-verified GitHub / Linear webhooks
+      FFIMPL_WEBHOOK_SECRET: "${FFIMPL_WEBHOOK_SECRET:-}"
+      # Provider credentials (optional; omit for local-only mode)
+      GITHUB_TOKEN: "${GITHUB_TOKEN:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      # Mount your target factory repository (containing factory.yml) at /workspace
+      - "${FFIMPL_WORKSPACE:-../examples/03-verification-loop}:/workspace"
+      - ffimpl_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4310/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  ffimpl_data:

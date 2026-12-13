@@ -505,7 +505,11 @@ ${C.bold}Usage:${C.reset}
   ffimpl approve    <issueId> [path] [--gate id] [--by me]   Record async human approval to resume an in_review issue
   ffimpl graph      [path] [--format mermaid|dot|json]       Export implicit topology graph
   ffimpl status     [path]                                   Inspect backlog, active leases, approvals, and USD cost
-  ffimpl ui         [path] [--port 4310] [--host 127.0.0.1]  Start local Live Inspector web UI (SSE tail of events & state)
+  ffimpl ui         [path] [--port 4310] [--host 127.0.0.1] [--watch] [--data-dir dir]
+                                                             Start local Control Plane web UI (Board, Diffs, Approvals, Replay, Bench)
+  ffimpl serve      [path] [--host 0.0.0.0] [--port 4310] [--data-dir /data] [--auth-token T] [--trust-proxy]
+                           [--webhook-secret S] [--interval 60] [--probe-interval 300] [--scout-on-idle] [--paused]
+                                                             Run deployable server (Web UI + Auth + Webhooks + Watch scheduler + /healthz)
   ffimpl schema     [--out file]                             Print or write JSON Schema (Draft 2020-12) for factory.yml
 
 ${C.bold}Runtime Config Overrides${C.reset} ${C.dim}(keep safe defaults in factory.yml; tune locally — never weakens trust.*):${C.reset}
@@ -1332,25 +1336,104 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "ui") {
-    const host = typeof flags.host === "string" ? flags.host : "127.0.0.1";
-    const port = flags.port !== undefined ? Number(flags.port) : 4310;
-    const { store: stateStore, backend: stateBackend, location: stateLocation } = createStateStore(config, baseDir);
+  if (cmd === "ui" || cmd === "serve") {
+    const isServe = cmd === "serve";
+    const host =
+      typeof flags.host === "string" ? flags.host : isServe ? "0.0.0.0" : "127.0.0.1";
+    const port =
+      flags.port !== undefined
+        ? Number(flags.port)
+        : process.env.PORT
+          ? Number(process.env.PORT)
+          : 4310;
+    const dataDir =
+      typeof flags["data-dir"] === "string"
+        ? path.resolve(flags["data-dir"])
+        : process.env.FFIMPL_DATA_DIR
+          ? path.resolve(process.env.FFIMPL_DATA_DIR)
+          : undefined;
+    const stateConfig =
+      dataDir
+        ? {
+            ...config,
+            state: {
+              ...(config.state ?? { backend: "file" as const }),
+              path: path.join(
+                dataDir,
+                config.state?.backend === "sqlite" ? "state.db" : "state.json"
+              ),
+            },
+          }
+        : config;
+    const { store: stateStore, backend: stateBackend, location: stateLocation } = createStateStore(
+      stateConfig,
+      baseDir
+    );
+
+    const authToken =
+      typeof flags["auth-token"] === "string"
+        ? flags["auth-token"]
+        : process.env.FFIMPL_UI_TOKEN;
+    const trustProxy = Boolean(flags["trust-proxy"]) || process.env.FFIMPL_TRUST_PROXY === "true";
+    const webhookSecret =
+      typeof flags["webhook-secret"] === "string"
+        ? flags["webhook-secret"]
+        : process.env.FFIMPL_WEBHOOK_SECRET;
+    const githubClientId = process.env.GITHUB_CLIENT_ID;
+    const githubClientSecret = process.env.GITHUB_CLIENT_SECRET;
+    const githubOAuth =
+      githubClientId && githubClientSecret
+        ? {
+            clientId: githubClientId,
+            clientSecret: githubClientSecret,
+            publicUrl: process.env.FFIMPL_PUBLIC_URL,
+          }
+        : undefined;
+
+    const schedulerEnabled = isServe ? !Boolean(flags["no-watch"]) : Boolean(flags.watch);
+    const intervalSec = flags.interval !== undefined ? Number(flags.interval) : 60;
+    const probeIntervalSec =
+      flags["probe-interval"] !== undefined ? Number(flags["probe-interval"]) : 0;
+    const scoutOnIdle = Boolean(flags["scout-on-idle"]);
+    const paused = Boolean(flags.paused);
+
     const ui = await startFactoryUiServer({
       config,
       baseDir,
+      configPath: filePath,
+      dataDir,
       registry,
       stateStore,
       stateBackend,
       stateLocation,
       host,
       port,
+      authToken,
+      trustProxy,
+      githubOAuth,
+      webhookSecret,
+      scheduler: {
+        enabled: schedulerEnabled,
+        intervalSec,
+        probeIntervalSec,
+        scoutOnIdle,
+        paused,
+      },
     });
+    const modeLabel = isServe ? "ffimpl Server" : "ffimpl Control Plane";
+    const authLabel = [
+      authToken ? "token" : null,
+      trustProxy ? "proxy" : null,
+      githubOAuth ? "github-oauth" : null,
+    ]
+      .filter(Boolean)
+      .join("+") || (host === "127.0.0.1" || host === "localhost" || host === "::1" ? "loopback" : "readonly");
     console.log(
-      `\n${C.bold}ffimpl Live Inspector:${C.reset} ${C.cyan}${ui.url}${C.reset} ${C.dim}(factory=${config.name}, state=${stateBackend}, Ctrl+C to stop)${C.reset}\n`
+      `\n${C.bold}${modeLabel}:${C.reset} ${C.cyan}${ui.url}${C.reset} ${C.dim}(factory=${config.name}, state=${stateBackend}, auth=${authLabel}, scheduler=${schedulerEnabled ? (paused ? "paused" : `${intervalSec}s`) : "manual"}, webhooks=${webhookSecret ? "enabled" : "off"})${C.reset}\n`
     );
     await new Promise<void>((resolve) => {
       const stop = () => {
+        console.log(`\n${C.dim}Draining active runs and shutting down ${modeLabel}...${C.reset}`);
         void ui.close().then(resolve);
       };
       process.once("SIGINT", stop);
