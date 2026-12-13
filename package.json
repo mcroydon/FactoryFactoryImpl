@@ -23,7 +23,7 @@
     "publish:packages": "npm run build && npm test && npm publish --workspace=@ffimpl/core --access public && npm publish --workspace=@ffimpl/plugins --access public && npm publish --workspace=@ffimpl/cli --access public"
   },
   "devDependencies": {
-    "typescript": "^5.8.2",
-    "@types/node": "^22.13.10"
+    "typescript": "^7.0.2",
+    "@types/node": "^26.6.12"
   }
 }
