@@ -108,6 +108,20 @@ export class SqliteStateStore implements StateStore {
             last_scout_at       TEXT,
             scouted_titles_json TEXT NOT NULL DEFAULT '[]'
           );
+
+          CREATE TABLE IF NOT EXISTS revoked_sessions (
+            factory_name TEXT NOT NULL,
+            jti          TEXT NOT NULL,
+            expires_at   INTEGER NOT NULL,
+            PRIMARY KEY (factory_name, jti)
+          );
+
+          CREATE TABLE IF NOT EXISTS webhook_deliveries (
+            factory_name TEXT NOT NULL,
+            delivery_id  TEXT NOT NULL,
+            expires_at   INTEGER NOT NULL,
+            PRIMARY KEY (factory_name, delivery_id)
+          );
         `);
         this.db = db;
         return db;
@@ -372,6 +386,52 @@ export class SqliteStateStore implements StateStore {
       db.prepare(
         `UPDATE factory_meta SET last_scout_at = ?, scouted_titles_json = ?, updated_at = ? WHERE factory_name = ?`
       ).run(ranAt, JSON.stringify(next), ranAt, factoryName);
+    });
+  }
+
+  async revokeSession(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void> {
+    const db = await this.getDb();
+    const nowSec = Math.floor(Date.now() / 1000);
+    this.runTransaction(db, () => {
+      db.prepare(`DELETE FROM revoked_sessions WHERE factory_name = ? AND expires_at <= ?`).run(
+        factoryName,
+        nowSec
+      );
+      db.prepare(
+        `INSERT INTO revoked_sessions (factory_name, jti, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT (factory_name, jti) DO UPDATE SET expires_at = excluded.expires_at`
+      ).run(factoryName, jti, expiresAtEpochSec);
+    });
+  }
+
+  async isSessionRevoked(factoryName: string, jti: string): Promise<boolean> {
+    const db = await this.getDb();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const row = db
+      .prepare(
+        `SELECT 1 AS ok FROM revoked_sessions WHERE factory_name = ? AND jti = ? AND expires_at > ? LIMIT 1`
+      )
+      .get(factoryName, jti, nowSec);
+    return Boolean(row);
+  }
+
+  async recordWebhookDelivery(factoryName: string, deliveryId: string, ttlMs: number): Promise<boolean> {
+    const db = await this.getDb();
+    const nowMs = Date.now();
+    return this.runTransaction(db, () => {
+      db.prepare(`DELETE FROM webhook_deliveries WHERE factory_name = ? AND expires_at <= ?`).run(
+        factoryName,
+        nowMs
+      );
+      const existing = db
+        .prepare(`SELECT 1 AS ok FROM webhook_deliveries WHERE factory_name = ? AND delivery_id = ? LIMIT 1`)
+        .get(factoryName, deliveryId);
+      if (existing) return false;
+      db.prepare(
+        `INSERT INTO webhook_deliveries (factory_name, delivery_id, expires_at) VALUES (?, ?, ?)`
+      ).run(factoryName, deliveryId, nowMs + ttlMs);
+      return true;
     });
   }
 

@@ -172,14 +172,21 @@ export class LocalGitRepoPlugin implements RepoPlugin {
       const branch = `factory/${slug}-${uniqueSuffix}`;
       const worktreeDir = path.join(sandboxRoot, `${slug}-${uniqueSuffix}`);
 
+      let separateGitDir: string | undefined;
       if (workspaceMode === "clone") {
-        // Container-native self-contained shallow clone (real `.git/` directory inside `/workspace`,
-        // zero dependency on host `.git/worktrees/*` pointers)
+        // Isolated shallow clone with `--separate-git-dir` stored OUTSIDE the container workspace mount:
+        // the workspace receives only a `.git` pointer file (which container sandboxes mask read-only),
+        // so containerized workers cannot tamper with `.git/config`, hooks, or object history.
+        const gitDirsRoot = path.join(sandboxRoot, ".git-dirs");
+        await fs.mkdir(gitDirsRoot, { recursive: true });
+        separateGitDir = path.join(gitDirsRoot, `${slug}-${uniqueSuffix}.git`);
         await runGit(sandboxRoot, [
           "clone",
           "--no-hardlinks",
           "--depth",
           "1",
+          "--separate-git-dir",
+          separateGitDir,
           "--branch",
           defaultBranch,
           `file://${repoDir}`,
@@ -198,6 +205,7 @@ export class LocalGitRepoPlugin implements RepoPlugin {
         path: worktreeDir,
         isolated: true,
         workspaceMode,
+        ...(separateGitDir ? { gitDir: separateGitDir } : {}),
         changes: [],
         agentsMd,
         catalogInfo,
@@ -281,9 +289,13 @@ export class LocalGitRepoPlugin implements RepoPlugin {
       }
 
       if (workspace.isolated) {
-        // For container-native clones, fetch the isolated branch back into the parent repo first
+        // For isolated clones, fetch the isolated branch back into the parent repo first
         if (workspace.workspaceMode === "clone") {
-          await runGit(repoDir, ["fetch", workspace.path, `${workspace.branch}:${workspace.branch}`]);
+          await runGit(repoDir, [
+            "fetch",
+            workspace.gitDir ?? workspace.path,
+            `${workspace.branch}:${workspace.branch}`,
+          ]);
         }
         // Ensure main repo is on defaultBranch, then merge the isolated branch
         await runGit(repoDir, ["checkout", defaultBranch]);
@@ -308,6 +320,9 @@ export class LocalGitRepoPlugin implements RepoPlugin {
     await this.withRepoLock(repoDir, async () => {
       if (workspace.workspaceMode === "clone") {
         await fs.rm(workspace.path, { recursive: true, force: true });
+        if (workspace.gitDir) {
+          await fs.rm(workspace.gitDir, { recursive: true, force: true });
+        }
       } else {
         try {
           await runGit(repoDir, ["worktree", "remove", "--force", workspace.path]);

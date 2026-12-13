@@ -246,7 +246,7 @@ npm run ffimpl -- status  examples/10-dark-factory-twins
 
 # Bonus real-world provider chapters & CDK / DOT export:
 npm run ffimpl -- doctor examples/08-github-and-llms
-npm run ffimpl -- plan   examples/cdk-example
+npm run ffimpl -- plan   examples/cdk-example --trust-config
 npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
         </section>
 
@@ -259,12 +259,13 @@ npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
           </p>
 
           <pre className="doc-code-block">{`trust:
-  authorized_actors: [your-github-handle]       # Explicit allowlist for triggers & /approve
+  authorized_actors: [your-github-handle]       # Explicit allowlist for triggers, /approve & Control Plane
+  readonly_actors: [teammate-handle]            # Optional read-only Control Plane viewers (no mutations)
   allowed_associations: [OWNER, MEMBER, COLLABORATOR]
   issue_policy: authorized-only                 # authorized-only | locked-only | labeled-by-authorized
   require_approver_match: true                  # Reject /approve comments from untrusted users
   deny_paths: [.github/workflows/**, factory.yml, AGENTS.md, .git/**]
-  scrub_host_env: true                          # Strip GITHUB_TOKEN & *_SECRET from gates/workers
+  scrub_host_env: true                          # Allowlist-scrub host secrets from gates/workers/MCP/ACP/twins
 
 budgets:
   max_cost_usd_per_run: 5.00                    # Hard per-run USD cap (uses exact CLI cost when reported)
@@ -287,10 +288,11 @@ scout:
   cooldown_minutes: 60`}</pre>
 
           <p className="doc-sub">
-            Pair <code>trust:</code> with ephemeral git auth (<code>ffimpl</code> never persists tokens
-            in <code>.git/config</code>), hardened container sandboxes (<code>docker</code>, rootless <code>podman</code>,
-            or macOS <code>apple-container</code> with <code>workspace_mode: clone</code> and{" "}
-            <code>--network none --cap-drop=ALL</code>), Draft PR targets (<code>draft: true</code>,{" "}
+            Pair <code>trust:</code> with ephemeral env-based git auth (<code>ffimpl</code> never puts tokens
+            in CLI args or <code>.git/config</code>), non-root hardened container sandboxes (<code>docker</code>,
+            rootless <code>podman</code>, or macOS <code>apple-container</code> with <code>--separate-git-dir</code>{" "}
+            read-only <code>.git</code> masking and <code>--network none --cap-drop=ALL</code>), explicit opt-in flags
+            (<code>--trust-config</code>, pinned <code>--trust-proxy</code>), Draft PR targets (<code>draft: true</code>,{" "}
             <code>auto_merge: false</code>, <code>scout.mode: propose</code>),
             and GitHub branch protection on <code>main</code> so an untrusted prompt can never merge code or
             exfiltrate secrets. When supervising locally, you can dial autonomy, budgets, targeting, or models via

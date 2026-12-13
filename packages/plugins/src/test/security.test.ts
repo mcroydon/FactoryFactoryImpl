@@ -20,6 +20,7 @@ import {
   buildDockerRunArgs,
   isContainerSandbox,
   resolveContainerBin,
+  resolveDefaultContainerUser,
   runInWorkspaceSandbox,
 } from "../docker-sandbox.js";
 import {
@@ -1001,8 +1002,14 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       const issue = { id: "ISS-9", title: "Clone test", description: "Add file", status: "in_progress" as const };
       let ws = await repoPlugin.createWorkspace(repoCfg, sandboxCfg, ctx, issue);
       assert.equal(ws.workspaceMode, "clone");
+      assert.ok(ws.gitDir, "clone workspace must store gitDir outside the container mount via --separate-git-dir");
       const gitStat = await fs.lstat(path.join(ws.path, ".git"));
-      assert.equal(gitStat.isDirectory(), true, "clone workspace must contain a self-contained .git directory");
+      assert.equal(gitStat.isFile(), true, "clone workspace .git must be a pointer file so containers can mount it read-only");
+      const cloneDockerArgs = buildDockerRunArgs(ws.path, "true", sandboxCfg);
+      assert.ok(
+        cloneDockerArgs.includes(`${path.join(ws.path, ".git")}:/workspace/.git:ro`),
+        "clone workspace .git pointer file must be mounted read-only inside container"
+      );
 
       ws = await repoPlugin.applyChanges(repoCfg, ctx, ws, [
         { path: "hello.txt", content: "from clone\n", linesAdded: 1, linesRemoved: 0 },
@@ -1013,7 +1020,9 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       assert.equal(onMain, "from clone\n");
       await repoPlugin.cleanupWorkspace(repoCfg, sandboxCfg, ctx, ws);
       const wsExists = await fs.access(ws.path).then(() => true).catch(() => false);
+      const gitDirExists = await fs.access(ws.gitDir!).then(() => true).catch(() => false);
       assert.equal(wsExists, false);
+      assert.equal(gitDirExists, false, "cleanupWorkspace must also remove separate gitDir");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
@@ -1550,7 +1559,7 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       { containerName: "ffimpl-test-1" }
     );
     assert.ok(dockerArgs.includes("--user"));
-    assert.ok(dockerArgs.includes("1000:1000"));
+    assert.ok(dockerArgs.includes(resolveDefaultContainerUser()));
     assert.ok(dockerArgs.includes("--name"));
     assert.ok(dockerArgs.includes("ffimpl-test-1"));
     assert.ok(dockerArgs.includes("ANTHROPIC_API_KEY"));
@@ -1786,5 +1795,61 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       attempt: 1,
     });
     assert.match(promptText, /<untrusted_issue_[0-9a-f]+>/);
+
+    // 5) SqliteStateStore persistent revocation & webhook delivery dedup
+    const sqlStore = new SqliteStateStore(":memory:");
+    try {
+      assert.equal(await sqlStore.isSessionRevoked("sec", "jti-abc"), false);
+      await sqlStore.revokeSession("sec", "jti-abc", Math.floor(Date.now() / 1000) + 600);
+      assert.equal(await sqlStore.isSessionRevoked("sec", "jti-abc"), true);
+      assert.equal(await sqlStore.recordWebhookDelivery("sec", "deliv-sql-1", 60_000), true);
+      assert.equal(await sqlStore.recordWebhookDelivery("sec", "deliv-sql-1", 60_000), false);
+    } finally {
+      sqlStore.close();
+    }
+  });
+
+  it("live Docker sandbox integration: non-root UID, writable workspace, read-only .git, --network none, secret-free env", async (t) => {
+    if (process.env.FFIMPL_RUN_DOCKER_TESTS !== "1") {
+      t.skip("Set FFIMPL_RUN_DOCKER_TESTS=1 to run live Docker integration checks");
+      return;
+    }
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-live-docker-"));
+    try {
+      const repoPlugin = new LocalGitRepoPlugin();
+      const repoCfg = { plugin: "local-git", path: "./repo", default_branch: "main" };
+      const sandboxCfg = {
+        plugin: "docker",
+        workspace_mode: "clone" as const,
+        image: "node:26-alpine",
+        network: "none" as const,
+        workdir: "/workspace",
+        read_only: true,
+        cleanup: true,
+      };
+      const ctx = { baseDir: tmpDir, factoryName: "live-docker" };
+      const issue = { id: "DOCKER-1", title: "Live Docker check", description: "Verify isolation", status: "in_progress" as const };
+      const ws = await repoPlugin.createWorkspace(repoCfg, sandboxCfg, ctx, issue);
+      try {
+        // Verify non-root UID, writable bind mount, env propagation, and read-only .git pointer
+        const res = await runInWorkspaceSandbox(
+          ws,
+          `node -e "const fs=require('fs'); const uid=process.getuid(); fs.writeFileSync('probe.txt','ok:'+process.env.TEST_SECRET); let gitRo=false; try{fs.writeFileSync('.git','tampered');}catch{gitRo=true;} console.log(JSON.stringify({uid,gitRo}));"`,
+          { TEST_SECRET: "secret-via-env-not-argv" },
+          60_000
+        );
+        assert.equal(res.exitCode, 0, `container command failed: ${res.stderr}`);
+        assert.equal(res.containerized, true);
+        const out = JSON.parse(res.stdout.trim()) as { uid: number; gitRo: boolean };
+        assert.notEqual(out.uid, 0, "container must not run as root UID 0");
+        assert.equal(out.gitRo, true, "/workspace/.git must be mounted read-only inside container");
+        const written = await fs.readFile(path.join(ws.path, "probe.txt"), "utf8");
+        assert.equal(written, "ok:secret-via-env-not-argv");
+      } finally {
+        await repoPlugin.cleanupWorkspace(repoCfg, sandboxCfg, ctx, ws);
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

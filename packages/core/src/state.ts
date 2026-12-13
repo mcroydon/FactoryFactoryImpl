@@ -67,6 +67,10 @@ export interface FactoryState {
   scoutedTitles?: string[];
   /** Preserved workspaces paused at a pre-deploy `human` gate so post-approval runs land exact reviewed code */
   pendingReviews?: Record<string, PendingReviewRecord>;
+  /** Persisted revoked session cookie JTIs -> Unix epoch expiry seconds */
+  revokedSessions?: Record<string, number>;
+  /** Persisted webhook delivery IDs -> Unix epoch expiry ms for replay deduplication */
+  webhookDeliveries?: Record<string, number>;
 }
 
 export interface StateStore {
@@ -80,6 +84,10 @@ export interface StateStore {
   savePendingReview?(factoryName: string, record: PendingReviewRecord): Promise<void>;
   getPendingReview?(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined>;
   clearPendingReview?(factoryName: string, issueId: string): Promise<void>;
+  revokeSession?(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void>;
+  isSessionRevoked?(factoryName: string, jti: string): Promise<boolean>;
+  /** Records a webhook delivery ID for `ttlMs`. Returns `true` if newly recorded, `false` if duplicate. */
+  recordWebhookDelivery?(factoryName: string, deliveryId: string, ttlMs: number): Promise<boolean>;
 }
 
 export function createEmptyState(factoryName: string): FactoryState {
@@ -227,5 +235,40 @@ export class MemoryStateStore implements StateStore {
       delete st.pendingReviews[issueId];
       st.updatedAt = new Date().toISOString();
     }
+  }
+
+  async revokeSession(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void> {
+    const st = await this.load(factoryName);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const next: Record<string, number> = {};
+    for (const [k, exp] of Object.entries(st.revokedSessions ?? {})) {
+      if (exp > nowSec) next[k] = exp;
+    }
+    next[jti] = expiresAtEpochSec;
+    st.revokedSessions = next;
+    st.updatedAt = new Date().toISOString();
+  }
+
+  async isSessionRevoked(factoryName: string, jti: string): Promise<boolean> {
+    const st = await this.load(factoryName);
+    const exp = st.revokedSessions?.[jti];
+    return typeof exp === "number" && exp > Math.floor(Date.now() / 1000);
+  }
+
+  async recordWebhookDelivery(factoryName: string, deliveryId: string, ttlMs: number): Promise<boolean> {
+    const st = await this.load(factoryName);
+    const nowMs = Date.now();
+    const next: Record<string, number> = {};
+    for (const [k, exp] of Object.entries(st.webhookDeliveries ?? {})) {
+      if (exp > nowMs) next[k] = exp;
+    }
+    if (deliveryId in next) {
+      st.webhookDeliveries = next;
+      return false;
+    }
+    next[deliveryId] = nowMs + ttlMs;
+    st.webhookDeliveries = next;
+    st.updatedAt = new Date().toISOString();
+    return true;
   }
 }

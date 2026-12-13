@@ -546,6 +546,14 @@ ${C.bold}Runtime Config Overrides${C.reset} ${C.dim}(keep safe defaults in facto
   --model <model>                          Override model for all non-shell workers
   --worker-model <id=model[,id2=model2]>   Override model for specific worker ID(s)
   --keep-sandbox                           Keep worktree sandbox after completion/failure (sandbox.cleanup=false)
+
+${C.bold}Security & Server Flags${C.reset} ${C.dim}(fail-closed by default):${C.reset}
+  --trust-config                           Allow executing JS/TS factory configs & external plugins (or FFIMPL_TRUST_CONFIG=true)
+  --trust-proxy <provider>                 Pin reverse-proxy auth: cloudflare | tailscale | oauth2-proxy | header:<name>
+  --trusted-proxies <cidrs>                Comma-separated proxy peer IPs/CIDRs (default: 127.0.0.1,::1)
+  --allow-anonymous-read                   Explicitly allow unauthenticated read-only UI on non-loopback hosts
+  --allow-host-bench                       Allow HTTP /api/bench verifyCommand execution without container/remote sandbox
+  --allow-autonomy-override                Allow HTTP /api/tick to weaken draft/auto_merge settings
 `);
 }
 

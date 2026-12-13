@@ -174,4 +174,45 @@ export class FileStateStore implements StateStore {
       }
     });
   }
+
+  async revokeSession(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void> {
+    return this.withLock(async () => {
+      const st = await this.readDisk(factoryName);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const next: Record<string, number> = {};
+      for (const [k, exp] of Object.entries(st.revokedSessions ?? {})) {
+        if (exp > nowSec) next[k] = exp;
+      }
+      next[jti] = expiresAtEpochSec;
+      st.revokedSessions = next;
+      st.updatedAt = new Date().toISOString();
+      await this.writeDisk(st);
+    });
+  }
+
+  async isSessionRevoked(factoryName: string, jti: string): Promise<boolean> {
+    const st = await this.load(factoryName);
+    const exp = st.revokedSessions?.[jti];
+    return typeof exp === "number" && exp > Math.floor(Date.now() / 1000);
+  }
+
+  async recordWebhookDelivery(factoryName: string, deliveryId: string, ttlMs: number): Promise<boolean> {
+    return this.withLock(async () => {
+      const st = await this.readDisk(factoryName);
+      const nowMs = Date.now();
+      const next: Record<string, number> = {};
+      for (const [k, exp] of Object.entries(st.webhookDeliveries ?? {})) {
+        if (exp > nowMs) next[k] = exp;
+      }
+      if (deliveryId in next) {
+        return false;
+      }
+      next[deliveryId] = nowMs + ttlMs;
+      const entries = Object.entries(next);
+      st.webhookDeliveries = entries.length > 1000 ? Object.fromEntries(entries.slice(-1000)) : next;
+      st.updatedAt = new Date().toISOString();
+      await this.writeDisk(st);
+      return true;
+    });
+  }
 }

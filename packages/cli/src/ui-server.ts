@@ -25,10 +25,12 @@ import { createLiveRunRecorder, sanitizeArtifactId, SavedIssueArtifact } from ".
 import {
   CloudflareAccessConfig,
   createServerAuthenticator,
+  createSlidingWindowRateLimiter,
   GitHubOAuthConfig,
   isActorAuthorized,
   parseGitHubWebhookEvent,
   parseLinearWebhookEvent,
+  RateLimitConfig,
   safeDecodeUriComponent,
   safeEqualString,
   safeParseRequestUrl,
@@ -90,6 +92,10 @@ export interface FactoryUiServerOptions {
   sessionSecret?: string;
   /** Optional union of OAuth-eligible actors across mounted factories (used by multi-factory callback) */
   oauthAllowedActors?: string[];
+  /** Optional per-IP sliding-window rate limit for `POST /api/auth/login` (default: 15 req / 60s) */
+  loginRateLimit?: RateLimitConfig;
+  /** Optional per-IP sliding-window rate limit for `POST /webhooks/*` (default: 60 req / 60s) */
+  webhookRateLimit?: RateLimitConfig;
 }
 
 export interface FactoryUiServerHandle {
@@ -308,7 +314,21 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     allowAnonymousRead: options.allowAnonymousRead,
     webhookSecret: options.webhookSecret,
     sessionSecret: options.sessionSecret,
+    revocationStore:
+      options.stateStore.revokeSession && options.stateStore.isSessionRevoked
+        ? {
+            revoke: (jti, expSec) => options.stateStore.revokeSession!(options.config.name, jti, expSec),
+            isRevoked: (jti) => options.stateStore.isSessionRevoked!(options.config.name, jti),
+          }
+        : undefined,
   });
+
+  const loginLimiter = createSlidingWindowRateLimiter(
+    options.loginRateLimit ?? { maxRequests: 15, windowMs: 60_000 }
+  );
+  const webhookLimiter = createSlidingWindowRateLimiter(
+    options.webhookRateLimit ?? { maxRequests: 60, windowMs: 60_000 }
+  );
 
   const getCsrfTokenForSession = (session: import("./server-auth.js").AuthSession): string => {
     if (session.method === "cookie" && session.jti) {
@@ -879,6 +899,16 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
     if (method === "POST" && pathname === "/api/auth/login") {
       try {
+        const limit = loginLimiter.allow(auth.getClientIpKey(req));
+        if (!limit.allowed) {
+          json(
+            res,
+            429,
+            { error: "Too many login attempts. Please retry shortly." },
+            { "retry-after": String(limit.retryAfterSec) }
+          );
+          return;
+        }
         if (auth.isDisallowedFormContentType(req) || !auth.isSameOriginAllowed(req)) {
           json(res, 403, { error: "Rejected cross-origin or form-encoded login request." });
           return;
@@ -921,7 +951,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           return;
         }
       }
-      auth.revokeSessionCookie(req);
+      await auth.revokeSessionCookieAsync(req);
       json(
         res,
         200,
@@ -1030,6 +1060,16 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
     // ─── HMAC-Verified Inbound Webhooks ─────────────────────────────────────────
     if (method === "POST" && (pathname === "/webhooks/github" || pathname === "/webhooks/linear")) {
+      const whLimit = webhookLimiter.allow(auth.getClientIpKey(req));
+      if (!whLimit.allowed) {
+        json(
+          res,
+          429,
+          { error: "Too many webhook requests. Please retry shortly." },
+          { "retry-after": String(whLimit.retryAfterSec) }
+        );
+        return;
+      }
       if (!options.webhookSecret) {
         json(res, 503, { error: "Inbound webhooks are disabled (set --webhook-secret or FFIMPL_WEBHOOK_SECRET)." });
         return;
@@ -1049,23 +1089,34 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           return;
         }
 
-        // Delivery ID deduplication (prevents replay bursts from re-triggering work)
+        // Delivery ID deduplication (persisted in StateStore when supported, with bounded in-memory fallback)
         const deliveryHdr = isGithub ? req.headers["x-github-delivery"] : req.headers["linear-delivery"];
         const deliveryId = Array.isArray(deliveryHdr) ? deliveryHdr[0]?.trim() : deliveryHdr?.trim();
         if (deliveryId) {
-          const nowMs = Date.now();
-          for (const [k, exp] of seenWebhookDeliveries.entries()) {
-            if (exp <= nowMs) seenWebhookDeliveries.delete(k);
+          let isNewDelivery = true;
+          if (options.stateStore.recordWebhookDelivery) {
+            isNewDelivery = await options.stateStore
+              .recordWebhookDelivery(options.config.name, deliveryId, WEBHOOK_DELIVERY_TTL_MS)
+              .catch(() => true);
+          } else {
+            const nowMs = Date.now();
+            for (const [k, exp] of seenWebhookDeliveries.entries()) {
+              if (exp <= nowMs) seenWebhookDeliveries.delete(k);
+            }
+            if (seenWebhookDeliveries.has(deliveryId)) {
+              isNewDelivery = false;
+            } else {
+              if (seenWebhookDeliveries.size >= WEBHOOK_DELIVERY_MAX) {
+                const oldest = seenWebhookDeliveries.keys().next().value;
+                if (oldest) seenWebhookDeliveries.delete(oldest);
+              }
+              seenWebhookDeliveries.set(deliveryId, nowMs + WEBHOOK_DELIVERY_TTL_MS);
+            }
           }
-          if (seenWebhookDeliveries.has(deliveryId)) {
+          if (!isNewDelivery) {
             json(res, 200, { ok: true, duplicate: true, summary: `Duplicate delivery ${deliveryId} ignored` });
             return;
           }
-          if (seenWebhookDeliveries.size >= WEBHOOK_DELIVERY_MAX) {
-            const oldest = seenWebhookDeliveries.keys().next().value;
-            if (oldest) seenWebhookDeliveries.delete(oldest);
-          }
-          seenWebhookDeliveries.set(deliveryId, nowMs + WEBHOOK_DELIVERY_TTL_MS);
         }
 
         const payload = JSON.parse(rawBody.toString("utf8") || "{}") as Record<string, unknown>;

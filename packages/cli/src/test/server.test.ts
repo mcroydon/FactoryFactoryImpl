@@ -1075,6 +1075,173 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
       await fs.symlink(secretFile, path.join(ofsDir, "workers", "coder", "worker.md"));
       const ofsCompiled = await loadOfsDirectory(ofsDir, "schemaVersion: v1alpha1\nname: ofs-sec\n");
       assert.doesNotMatch(JSON.stringify(ofsCompiled.config), /SECRET_OUTSIDE_CONTENT/);
+
+      // Shared persistent revocation & webhook replay dedup across replicas + login/webhook rate limiting
+      const sharedStore = new MemoryStateStore();
+      const sharedSecret = "shared-replica-session-secret-0123456789abcdef";
+      const replicaA = createFactoryUiApp({
+        config: makeCfg("rep", ["alice@acme.dev"]),
+        baseDir: tmp,
+        registry: createDefaultPluginRegistry(),
+        stateStore: sharedStore,
+        stateBackend: "file",
+        stateLocation: path.join(tmp, "rep.json"),
+        host: "0.0.0.0",
+        authToken: "rep-tok",
+        sessionSecret: sharedSecret,
+        webhookSecret: "rep-wh",
+        loginRateLimit: { maxRequests: 2, windowMs: 60_000 },
+        webhookRateLimit: { maxRequests: 2, windowMs: 60_000 },
+      });
+      const replicaB = createFactoryUiApp({
+        config: makeCfg("rep", ["alice@acme.dev"]),
+        baseDir: tmp,
+        registry: createDefaultPluginRegistry(),
+        stateStore: sharedStore,
+        stateBackend: "file",
+        stateLocation: path.join(tmp, "rep.json"),
+        host: "0.0.0.0",
+        authToken: "rep-tok",
+        sessionSecret: sharedSecret,
+        webhookSecret: "rep-wh",
+      });
+      try {
+        // Login on replica A, verify cookie works on replica B
+        const repLogin = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/login",
+            remoteAddress: "198.51.100.10",
+            body: JSON.stringify({ token: "rep-tok" }),
+          }),
+          repLogin.res
+        );
+        assert.equal(repLogin.getStatus(), 200);
+        const repCookie = (repLogin.getHeaders()["set-cookie"] ?? "").split(";")[0];
+        const repCsrf = String(repLogin.getJson().csrfToken);
+
+        const bBefore = makeMockRes();
+        await replicaB.handleRequest(
+          makeMockReq({ url: "/api/snapshot", headers: { cookie: repCookie } }),
+          bBefore.res
+        );
+        assert.equal(bBefore.getStatus(), 200);
+
+        // Logout on replica A -> immediately rejected on replica B via shared StateStore revocation!
+        const repLogout = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/logout",
+            headers: { cookie: repCookie, "x-ffimpl-csrf": repCsrf },
+          }),
+          repLogout.res
+        );
+        assert.equal(repLogout.getStatus(), 200);
+
+        const bAfter = makeMockRes();
+        await replicaB.handleRequest(
+          makeMockReq({ url: "/api/snapshot", headers: { cookie: repCookie } }),
+          bAfter.res
+        );
+        assert.equal(bAfter.getStatus(), 401);
+
+        // Webhook delivery seen on replica A is deduplicated on replica B via shared StateStore!
+        const repWhBody = JSON.stringify({
+          action: "opened",
+          repository: { full_name: "acme/widget" },
+          issue: { number: 7 },
+        });
+        const repWhSig = `sha256=${createHmac("sha256", "rep-wh").update(repWhBody).digest("hex")}`;
+        const whA = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            remoteAddress: "198.51.100.20",
+            headers: {
+              "x-github-event": "issues",
+              "x-github-delivery": "cross-replica-deliv-1",
+              "x-hub-signature-256": repWhSig,
+            },
+            body: repWhBody,
+          }),
+          whA.res
+        );
+        assert.equal(whA.getStatus(), 202);
+        const whB = makeMockRes();
+        await replicaB.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            headers: {
+              "x-github-event": "issues",
+              "x-github-delivery": "cross-replica-deliv-1",
+              "x-hub-signature-256": repWhSig,
+            },
+            body: repWhBody,
+          }),
+          whB.res
+        );
+        assert.equal(whB.getStatus(), 200);
+        assert.equal(whB.getJson().duplicate, true);
+
+        // Login rate limiter returns 429 + Retry-After after maxRequests (2) from same IP
+        const attempt2 = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/login",
+            remoteAddress: "198.51.100.10",
+            body: JSON.stringify({ token: "wrong" }),
+          }),
+          attempt2.res
+        );
+        assert.equal(attempt2.getStatus(), 401);
+        const attempt3 = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/login",
+            remoteAddress: "198.51.100.10",
+            body: JSON.stringify({ token: "wrong" }),
+          }),
+          attempt3.res
+        );
+        assert.equal(attempt3.getStatus(), 429);
+        assert.ok(Number(attempt3.getHeaders()["retry-after"]) >= 1);
+
+        // Webhook rate limiter returns 429 after maxRequests (2) from same IP
+        const wh2 = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            remoteAddress: "198.51.100.20",
+            headers: { "x-github-event": "ping", "x-hub-signature-256": "sha256=bad" },
+            body: "{}",
+          }),
+          wh2.res
+        );
+        assert.equal(wh2.getStatus(), 401);
+        const wh3 = makeMockRes();
+        await replicaA.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/github",
+            remoteAddress: "198.51.100.20",
+            headers: { "x-github-event": "ping", "x-hub-signature-256": "sha256=bad" },
+            body: "{}",
+          }),
+          wh3.res
+        );
+        assert.equal(wh3.getStatus(), 429);
+        assert.ok(Number(wh3.getHeaders()["retry-after"]) >= 1);
+      } finally {
+        await replicaA.dispose();
+        await replicaB.dispose();
+      }
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });
     }

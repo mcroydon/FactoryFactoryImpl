@@ -85,6 +85,22 @@ export class PostgresStateStore implements StateStore {
         PRIMARY KEY (factory_name, issue_id)
       )
     `);
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS ${this.tableName}_revoked_sessions (
+        factory_name TEXT NOT NULL,
+        jti TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (factory_name, jti)
+      )
+    `);
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS ${this.tableName}_webhook_deliveries (
+        factory_name TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (factory_name, delivery_id)
+      )
+    `);
   }
 
   async load(factoryName: string): Promise<FactoryState> {
@@ -227,6 +243,46 @@ export class PostgresStateStore implements StateStore {
       }
       st.scoutedTitles = [...existing].slice(-200);
     });
+  }
+
+  async revokeSession(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void> {
+    const db = await this.getClient();
+    await db.query(
+      `DELETE FROM ${this.tableName}_revoked_sessions WHERE factory_name = $1 AND expires_at <= NOW()`,
+      [factoryName]
+    );
+    await db.query(
+      `INSERT INTO ${this.tableName}_revoked_sessions (factory_name, jti, expires_at)
+       VALUES ($1, $2, TO_TIMESTAMP($3))
+       ON CONFLICT (factory_name, jti) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+      [factoryName, jti, expiresAtEpochSec]
+    );
+  }
+
+  async isSessionRevoked(factoryName: string, jti: string): Promise<boolean> {
+    const db = await this.getClient();
+    const res = await db.query<{ ok: number }>(
+      `SELECT 1 AS ok FROM ${this.tableName}_revoked_sessions
+       WHERE factory_name = $1 AND jti = $2 AND expires_at > NOW() LIMIT 1`,
+      [factoryName, jti]
+    );
+    return res.rows.length > 0;
+  }
+
+  async recordWebhookDelivery(factoryName: string, deliveryId: string, ttlMs: number): Promise<boolean> {
+    const db = await this.getClient();
+    await db.query(
+      `DELETE FROM ${this.tableName}_webhook_deliveries WHERE factory_name = $1 AND expires_at <= NOW()`,
+      [factoryName]
+    );
+    const res = await db.query<{ delivery_id: string }>(
+      `INSERT INTO ${this.tableName}_webhook_deliveries (factory_name, delivery_id, expires_at)
+       VALUES ($1, $2, NOW() + ($3 * INTERVAL '1 millisecond'))
+       ON CONFLICT (factory_name, delivery_id) DO NOTHING
+       RETURNING delivery_id`,
+      [factoryName, deliveryId, Math.max(1, Math.floor(ttlMs))]
+    );
+    return res.rows.length > 0;
   }
 
   async close(): Promise<void> {

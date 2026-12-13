@@ -18,6 +18,8 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
     // Lightweight in-memory SQL emulator for PostgresStateStore queries
     const stateRows = new Map<string, string>();
     const leaseRows = new Map<string, { owner_id: string; acquired_at: string; expires_at: string }>();
+    const revokedRows = new Map<string, number>();
+    const deliveryRows = new Map<string, number>();
 
     const seenSql: string[] = [];
     const mockPg: PgQueryable = {
@@ -78,6 +80,40 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
           stateRows.set(String(params[0]), String(params[1]));
           return { rows: [] };
         }
+        if (sql.includes("_revoked_sessions")) {
+          const factory = String(params[0]);
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (sql.startsWith("DELETE FROM")) {
+            for (const [k, exp] of revokedRows.entries()) {
+              if (k.startsWith(`${factory}::`) && exp <= nowSec) revokedRows.delete(k);
+            }
+            return { rows: [] };
+          }
+          if (sql.startsWith("INSERT INTO")) {
+            revokedRows.set(`${factory}::${String(params[1])}`, Number(params[2]));
+            return { rows: [] };
+          }
+          if (sql.startsWith("SELECT 1 AS ok")) {
+            const exp = revokedRows.get(`${factory}::${String(params[1])}`);
+            return { rows: exp && exp > nowSec ? [{ ok: 1 }] : [] } as never;
+          }
+        }
+        if (sql.includes("_webhook_deliveries")) {
+          const factory = String(params[0]);
+          const nowMs = Date.now();
+          if (sql.startsWith("DELETE FROM")) {
+            for (const [k, exp] of deliveryRows.entries()) {
+              if (k.startsWith(`${factory}::`) && exp <= nowMs) deliveryRows.delete(k);
+            }
+            return { rows: [] };
+          }
+          if (sql.startsWith("INSERT INTO")) {
+            const key = `${factory}::${String(params[1])}`;
+            if (deliveryRows.has(key)) return { rows: [] };
+            deliveryRows.set(key, nowMs + Number(params[2]));
+            return { rows: [{ delivery_id: String(params[1]) }] } as never;
+          }
+        }
         throw new Error(`Unexpected SQL: ${sql}`);
       },
     };
@@ -123,6 +159,14 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
     assert.equal(loaded.totals.issuesSucceeded, 1);
     assert.equal(loaded.totals.costUsd, 0.03);
     assert.ok(loaded.leases["GH-1"]);
+
+    // Shared multi-replica session revocation & webhook replay deduplication
+    assert.equal(await store.isSessionRevoked("demo", "jti-1"), false);
+    await store.revokeSession("demo", "jti-1", Math.floor(Date.now() / 1000) + 600);
+    assert.equal(await store.isSessionRevoked("demo", "jti-1"), true);
+
+    assert.equal(await store.recordWebhookDelivery("demo", "gh-deliv-1", 60_000), true);
+    assert.equal(await store.recordWebhookDelivery("demo", "gh-deliv-1", 60_000), false);
     assert.deepEqual(loaded.scoutedTitles, ["add docs"]);
 
     await store.releaseLease("demo", "GH-1", "worker-a");

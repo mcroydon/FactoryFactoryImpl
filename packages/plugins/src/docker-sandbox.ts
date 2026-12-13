@@ -60,6 +60,31 @@ export function resolveContainerBin(sandbox: SandboxConfig): string {
 }
 
 /**
+ * Resolves the non-root UID:GID used for OCI container runs.
+ * - Honors explicit `sandbox.user` when set.
+ * - On Linux hosts running as a non-root user, matches host `uid:gid` so bind-mounted
+ *   workspaces (e.g. GitHub Actions `runner` UID 1001) remain writable without EACCES.
+ * - On macOS/Windows/root hosts, defaults to `"1000:1000"`.
+ */
+export function resolveDefaultContainerUser(sandbox?: SandboxConfig): string {
+  if (typeof sandbox?.user === "string" && sandbox.user.trim()) {
+    return sandbox.user.trim();
+  }
+  if (
+    process.platform === "linux" &&
+    typeof process.getuid === "function" &&
+    typeof process.getgid === "function"
+  ) {
+    const uid = process.getuid();
+    const gid = process.getgid();
+    if (uid > 0 && gid > 0) {
+      return `${uid}:${gid}`;
+    }
+  }
+  return "1000:1000";
+}
+
+/**
  * Builds the exact container `run` argument vector for executing a command inside an
  * ephemeral, hardened container (`docker`, rootless `podman`, or macOS `apple-container`)
  * mounting only the isolated workspace.
@@ -137,8 +162,7 @@ export function buildDockerRunArgs(
     args.push("-i");
   }
 
-  const containerUser =
-    typeof sandbox.user === "string" && sandbox.user.trim() ? sandbox.user.trim() : "1000:1000";
+  const containerUser = resolveDefaultContainerUser(sandbox);
 
   args.push(
     "--user",

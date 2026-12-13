@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defineFactory, FactoryEngine } from "@ffimpl/core";
-import { buildDockerRunArgs, McpStdioClient } from "../index.js";
+import { buildDockerRunArgs, McpStdioClient, resolveDefaultContainerUser } from "../index.js";
 import { createDefaultPluginRegistry } from "../registry.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -281,7 +281,7 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
       "run",
       "--rm",
       "--user",
-      "1000:1000",
+      resolveDefaultContainerUser(),
       "--network",
       "none",
       "--cap-drop=ALL",

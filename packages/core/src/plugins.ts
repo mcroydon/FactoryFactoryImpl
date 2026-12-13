@@ -97,6 +97,8 @@ export interface WorkspaceHandle {
   sandbox?: SandboxConfig;
   /** Workspace creation strategy used for this handle ("worktree" or container-native "clone") */
   workspaceMode?: "worktree" | "clone";
+  /** Optional host-side separate git metadata directory (outside the container workspace mount). */
+  gitDir?: string;
   /** Immutable base commit SHA captured when the workspace was created (for authoritative git diff checks). */
   baseCommitSha?: string;
 }

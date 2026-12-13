@@ -72,8 +72,8 @@ npm run ffimpl -- graph examples/06-closed-loop --format dot
 # 3. Execute a chapter locally (real git worktrees, tests, holdouts, releases)
 npm run ffimpl -- run examples/03-verification-loop
 
-# 4. Try CDK-style TypeScript config (compiles to the exact same IR!)
-npm run ffimpl -- plan examples/cdk-example
+# 4. Try CDK-style TypeScript config (compiles to the exact same IR — requires --trust-config!)
+npm run ffimpl -- plan examples/cdk-example --trust-config
 ```
 
 ## The Growing Factory Story (`examples/`)
@@ -109,12 +109,13 @@ Most production factories were built first for private enterprise repos. When po
 
 ```yaml
 trust:
-  authorized_actors: [your-github-handle]         # Strict allowlist for triggers & /approve
+  authorized_actors: [your-github-handle]         # Strict allowlist for triggers, /approve & Control Plane mutations
+  readonly_actors: [teammate-handle]              # Optional read-only Control Plane viewers (no mutations)
   allowed_associations: [OWNER, MEMBER, COLLABORATOR]
   issue_policy: authorized-only                   # authorized-only | locked-only | labeled-by-authorized
   require_approver_match: true                    # Ignore /approve from untrusted commenters
   deny_paths: [.github/workflows/**, factory.yml, AGENTS.md, .git/**]
-  scrub_host_env: true                            # Strip GITHUB_TOKEN & *_SECRET from gates/workers
+  scrub_host_env: true                            # Allowlist-scrub host secrets from gates/workers/MCP/ACP/twins
 
 budgets:
   max_cost_usd_per_run: 5.00                      # Hard per-run USD circuit breaker (uses exact CLI cost when reported)
@@ -130,9 +131,10 @@ merge_policy:
   merge_method: squash
 ```
 
-Additional built-in hardening:
-- **Ephemeral git auth:** `GitHubRepoPlugin` passes HTTPS tokens transiently via `git -c http.<origin>.extraheader=...` on `clone`/`fetch`/`push` only — tokens are never written to `.git/config`.
-- **Host credential scrubbing & hardened container sandboxes:** Non-container shell gates/workers strip `GITHUB_TOKEN`, `*_API_KEY`, `*_SECRET`, and `*_TOKEN` by default; `sandbox: docker | podman | apple-container` (`node:26-alpine`, plus optional `workspace_mode: clone` for self-contained `.git` inside `/workspace`) runs shell gates, hidden `holdout-suite` checks, and `local-health` probes in isolated containers/microVMs (`--network none --read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g` on Docker/Podman, plus optional containerized CLI workers via `sandbox.agent_image` and an ephemeral host-side LLM egress proxy).
+Additional built-in hardening (see [SECURITY.md](./SECURITY.md) for full threat model & reporting policy):
+- **Ephemeral env-based git auth & redaction:** `GitHubRepoPlugin` passes HTTPS tokens via `GIT_CONFIG_COUNT` environment variables (never CLI `argv` or `.git/config`) and redacts tokens, auth headers, and URL credentials from errors, telemetry, `/api/doctor`, and GitHub comments.
+- **Allowlist host credential scrubbing & hardened container sandboxes:** Non-container workers, gates, MCP servers, ACP workers, and twins receive only a minimal OS allowlist of host env vars by default. `sandbox: docker | podman | apple-container` runs gates, holdouts, and probes non-root (`--user`), offline (`--network none`), read-only (`--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g`), with secret-free `-e KEY` argv and `.git` metadata stored outside the container mount (`worktree` or `--separate-git-dir` `clone`) and masked read-only. Containerized CLI workers (`sandbox.agent_image`) authenticate exclusively through an ephemeral bearer-protected host LLM egress proxy.
+- **Fail-closed Control Plane & config execution:** `ffimpl serve` refuses non-loopback binds without auth (`--auth-token`, pinned `--trust-proxy <cloudflare|tailscale|oauth2-proxy|header:<name>>` + `--trusted-proxies`, or GitHub OAuth; optional Cloudflare Access RS256 JWKS verification via `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`), enforces per-session CSRF + security headers + login/webhook rate limits + persistent session revocation, and gates dangerous operations behind explicit opt-in flags (`--trust-config` for JS/TS configs & external plugins, `--allow-host-bench`, `--allow-autonomy-override`, `--allow-anonymous-read`).
 - **Safe outputs backstop & supervised overrides:** Keep `target.draft: true`, `auto_merge: false`, `scout.mode: propose`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`. When supervising locally, tune runtime behavior without editing `factory.yml` via `--auto-merge` / `--no-auto-merge`, `--draft` / `--no-draft`, `--reconcile-merges` / `--no-reconcile-merges`, `--scout-mode`, `--no-scout-on-idle`, `--scout-cooldown`, `--max-cost`, `--max-daily-cost`, `--concurrency`, `--issue`, `--model` / `--worker-model`, and `--keep-sandbox` (CLI overrides never relax `trust.*`).
 
 ## Hosting the Interactive Story

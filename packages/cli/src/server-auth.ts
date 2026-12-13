@@ -42,6 +42,72 @@ export interface ServerAuthOptions {
   sessionTtlSeconds?: number;
   /** Optional deterministic secret for signing session cookies; defaults to derived/random secret */
   sessionSecret?: string;
+  /** Optional shared persistent revocation store (e.g. StateStore) for multi-replica / post-restart logout enforcement */
+  revocationStore?: {
+    revoke: (jti: string, expiresAtEpochSec: number) => Promise<void>;
+    isRevoked: (jti: string) => Promise<boolean>;
+  };
+}
+
+export interface RateLimitConfig {
+  maxRequests: number;
+  windowMs: number;
+  maxKeys?: number;
+}
+
+export interface SlidingWindowRateLimiter {
+  allow: (key: string) => { allowed: boolean; retryAfterSec: number; remaining: number };
+}
+
+/**
+ * Bounded in-memory per-key sliding-window rate limiter for login and webhook endpoints.
+ */
+export function createSlidingWindowRateLimiter(
+  config: RateLimitConfig
+): SlidingWindowRateLimiter {
+  const maxRequests = Math.max(1, Math.floor(config.maxRequests));
+  const windowMs = Math.max(1000, Math.floor(config.windowMs));
+  const maxKeys = Math.max(16, config.maxKeys ?? 2000);
+  const buckets = new Map<string, number[]>();
+
+  return {
+    allow(rawKey: string) {
+      const key = rawKey || "unknown";
+      const now = Date.now();
+      const cutoff = now - windowMs;
+
+      // Prune stale keys if approaching cap
+      if (buckets.size >= maxKeys && !buckets.has(key)) {
+        for (const [k, hits] of buckets.entries()) {
+          if (hits.length === 0 || hits[hits.length - 1] <= cutoff) {
+            buckets.delete(k);
+          }
+        }
+        if (buckets.size >= maxKeys) {
+          const oldest = buckets.keys().next().value;
+          if (oldest) buckets.delete(oldest);
+        }
+      }
+
+      const existing = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+      if (existing.length >= maxRequests) {
+        buckets.set(key, existing);
+        const retryAfterMs = Math.max(1000, existing[0] + windowMs - now);
+        return {
+          allowed: false,
+          retryAfterSec: Math.ceil(retryAfterMs / 1000),
+          remaining: 0,
+        };
+      }
+      existing.push(now);
+      buckets.set(key, existing);
+      return {
+        allowed: true,
+        retryAfterSec: 0,
+        remaining: Math.max(0, maxRequests - existing.length),
+      };
+    },
+  };
 }
 
 export interface AuthSession {
@@ -403,8 +469,31 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     }
   };
 
+  const revokeSessionCookieAsync = async (req: http.IncomingMessage): Promise<void> => {
+    pruneRevoked();
+    const cookies = parseCookies(headerValue(req, "cookie"));
+    const session = verifySessionCookie(cookies.ffimpl_session);
+    if (session?.jti) {
+      revokedJtis.set(session.jti, session.exp);
+      if (options.revocationStore) {
+        await options.revocationStore.revoke(session.jti, session.exp).catch(() => undefined);
+      }
+    }
+  };
+
   const fromTrustedProxy = (req: http.IncomingMessage): boolean =>
     Boolean(proxyConfig && isTrustedProxyIp(req.socket?.remoteAddress, trustedProxies));
+
+  const getClientIpKey = (req: http.IncomingMessage): string => {
+    if (fromTrustedProxy(req)) {
+      const xff = headerValue(req, "x-forwarded-for");
+      if (xff) {
+        const first = normalizeRemoteIp(xff.split(",")[0]);
+        if (first) return first;
+      }
+    }
+    return normalizeRemoteIp(req.socket?.remoteAddress) || "unknown";
+  };
 
   const isSecureRequest = (req: http.IncomingMessage): boolean => {
     const proto = fromTrustedProxy(req) ? headerValue(req, "x-forwarded-proto") ?? "" : "";
@@ -648,7 +737,23 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
    */
   const authenticateRequest = async (req: http.IncomingMessage): Promise<AuthSession> => {
     const syncSession = authenticate(req);
-    if (syncSession.authenticated) return syncSession;
+    if (syncSession.authenticated) {
+      if (syncSession.method === "cookie" && syncSession.jti && options.revocationStore) {
+        const revoked = await options.revocationStore.isRevoked(syncSession.jti).catch(() => false);
+        if (revoked) {
+          revokedJtis.set(syncSession.jti, syncSession.exp ?? Math.floor(Date.now() / 1000) + 3600);
+          return {
+            authenticated: false,
+            canMutate: false,
+            actor: "anonymous",
+            method: "none",
+            authRequired: true,
+            reason: "Session has been revoked.",
+          };
+        }
+      }
+      return syncSession;
+    }
 
     if (
       proxyConfig?.provider === "cloudflare" &&
@@ -735,6 +840,8 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     signSessionCookie,
     deriveCsrfToken,
     revokeSessionCookie,
+    revokeSessionCookieAsync,
+    getClientIpKey,
     buildCookieHeader,
     buildOAuthStateCookieHeader,
     createOAuthState,
