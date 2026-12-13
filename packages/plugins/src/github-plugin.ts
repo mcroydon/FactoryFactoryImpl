@@ -749,7 +749,8 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       htmlUrl = created.html_url;
     }
 
-    if (autoMerge && !draft) {
+    const didMerge = Boolean(autoMerge && !draft);
+    if (didMerge) {
       await githubFetch(apiBase, token, `/repos/${repo}/pulls/${prNumber}/merge`, {
         method: "PUT",
         body: JSON.stringify({
@@ -761,7 +762,7 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
     const envLabel =
       config.environment && config.environment !== "local"
         ? config.environment
-        : autoMerge
+        : didMerge
           ? "merged"
           : draft
             ? "draft-pr"
@@ -775,7 +776,8 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       environment: envLabel,
       location: htmlUrl,
       deployedAt: new Date().toISOString(),
-      summary: `${autoMerge ? "Merged" : draft ? "Opened draft" : "Opened"} PR #${prNumber} (${htmlUrl})`,
+      merged: didMerge,
+      summary: `${didMerge ? "Merged" : draft ? "Opened draft" : "Opened"} PR #${prNumber} (${htmlUrl})`,
     };
   }
 

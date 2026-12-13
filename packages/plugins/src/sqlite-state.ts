@@ -384,6 +384,21 @@ export class SqliteStateStore implements StateStore {
   }
 }
 
+function redactUrlCredentials(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password) parsed.password = "***";
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (/(?:token|key|secret|password|auth)/i.test(key)) {
+        parsed.searchParams.set(key, "***");
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/\/\/([^:@/\s]+):([^@/\s]+)@/, "//$1:***@");
+  }
+}
+
 /**
  * Resolves the configured StateStore (`file`, `sqlite`, `postgres`, or `http`).
  */
@@ -403,7 +418,7 @@ export function createStateStore(config: FactoryConfig, baseDir: string): {
         "state.backend is 'postgres' but no connection URL was provided (set state.url, FFIMPL_DATABASE_URL, or DATABASE_URL)."
       );
     }
-    const safeLocation = url.replace(/\/\/([^:@/]+):([^@/]+)@/, "//$1:***@");
+    const safeLocation = redactUrlCredentials(url);
     return {
       store: new PostgresStateStore({ connectionString: url, tableName: config.state?.table }),
       backend: "postgres",
@@ -418,11 +433,16 @@ export function createStateStore(config: FactoryConfig, baseDir: string): {
       );
     }
     const tokenEnv = config.state?.token_env ?? "FFIMPL_STATE_TOKEN";
+    if (!/^FFIMPL_STATE_[A-Z0-9_]*$/.test(tokenEnv)) {
+      throw new Error(
+        `Security violation: state.token_env "${tokenEnv}" is not an allowed state token variable name (must start with FFIMPL_STATE_).`
+      );
+    }
     const token = process.env[tokenEnv];
     return {
       store: new HttpStateStore({ baseUrl: url, token }),
       backend: "http",
-      location: url,
+      location: redactUrlCredentials(url),
     };
   }
   if (backend === "sqlite") {

@@ -656,4 +656,22 @@ pipeline:
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("Wave 2 security: blocks JS/TS factory.mjs execution and external plugins without --trust-config (F-20)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-trust-cfg-"));
+    try {
+      const marker = path.join(tmpDir, "pwned.txt");
+      await fs.writeFile(
+        path.join(tmpDir, "factory.mjs"),
+        `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(marker)}, "ran"); export default {};\n`,
+        "utf8"
+      );
+
+      await assert.rejects(() => runCli(["plan", tmpDir]), /Security violation.*--trust-config/i);
+      const markerExists = await fs.access(marker).then(() => true).catch(() => false);
+      assert.equal(markerExists, false, "factory.mjs must never execute without --trust-config");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -316,7 +316,16 @@ export class LocalGitRepoPlugin implements RepoPlugin {
   }
 
   async readSkill(ctx: PluginContext, skillPath: string): Promise<SkillDocument | undefined> {
-    const full = path.resolve(ctx.baseDir, skillPath);
+    let full: string;
+    try {
+      const safe = await assertSafeWorkspacePath(ctx.baseDir, skillPath, {
+        mode: "read",
+        blockGit: true,
+      });
+      full = safe.absPath;
+    } catch {
+      return undefined;
+    }
     const raw = await readFileOptional(full);
     if (!raw) return undefined;
 

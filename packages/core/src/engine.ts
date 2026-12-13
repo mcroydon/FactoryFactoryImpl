@@ -16,7 +16,7 @@ import {
   WorkspaceHandle,
 } from "./plugins.js";
 import { FactoryConfig, PipelineStageConfig, TargetConfig } from "./schema.js";
-import { findDeniedPathViolation, redactSecrets } from "./security.js";
+import { findDeniedPathViolation, redactSecrets, sanitizeInjectedEnv } from "./security.js";
 import { computeRollingSpendUsd, countRecentConsecutiveFailures, StateStore } from "./state.js";
 import { estimateCostUsd } from "./telemetry.js";
 
@@ -458,7 +458,7 @@ export class FactoryEngine {
           const twinPlugin = this.registry.getTwin(twinCfg.plugin);
           const handle = await twinPlugin.start(twinName, twinCfg, ctx);
           runningTwins.push(handle);
-          Object.assign(twinEnv, handle.env);
+          Object.assign(twinEnv, sanitizeInjectedEnv(handle.env));
           bus.emit("factory.twin.started", {
             twinName,
             plugin: twinCfg.plugin,
@@ -704,7 +704,9 @@ export class FactoryEngine {
         // Level 5 auto-merge chaining: when a deploy merged directly to default_branch,
         // mark its dependency resolved for subsequent waves and run `post_merge` immediately.
         for (const out of batchOutcomes) {
-          const mergedDirectly = out.release?.environment === "merged";
+          const mergedDirectly =
+            out.release?.merged === true ||
+            (out.release?.merged === undefined && out.release?.environment === "merged");
           if (mergedDirectly) {
             resolvedDependencyIds.add(out.issueId.toUpperCase());
             if (this.config.post_merge && this.config.post_merge.length > 0) {
@@ -801,25 +803,57 @@ export class FactoryEngine {
       issue.id
     );
 
-    let workspace = await repoPlugin.createWorkspace(this.config.repo, this.config.sandbox, ctx, issue);
-    if (!workspace.sandbox && this.config.sandbox) {
-      workspace = { ...workspace, sandbox: this.config.sandbox };
+    const pendingReview =
+      !initialFeedback?.length && ctx.stateStore?.getPendingReview
+        ? await ctx.stateStore.getPendingReview(this.config.name, issue.id)
+        : undefined;
+
+    let workspace: WorkspaceHandle;
+    let stageIdx = 0;
+
+    if (pendingReview && pendingReview.stageIndex < this.config.pipeline.length) {
+      // Resume directly at the paused human-approval stage on the exact preserved worktree
+      // so approved issues never re-run the coding agent to generate unreviewed V2 code!
+      workspace = {
+        id: pendingReview.workspaceId,
+        branch: pendingReview.branch,
+        path: pendingReview.workspacePath,
+        isolated: pendingReview.isolated,
+        workspaceMode: pendingReview.workspaceMode,
+        baseCommitSha: pendingReview.baseCommitSha,
+        changes: [],
+        sandbox: this.config.sandbox,
+      };
+      if (repoPlugin.inspectWorkspaceChanges) {
+        workspace = {
+          ...workspace,
+          changes: await repoPlugin
+            .inspectWorkspaceChanges(this.config.repo, ctx, workspace)
+            .catch(() => []),
+        };
+      }
+      stageIdx = pendingReview.stageIndex;
+    } else {
+      workspace = await repoPlugin.createWorkspace(this.config.repo, this.config.sandbox, ctx, issue);
+      if (!workspace.sandbox && this.config.sandbox) {
+        workspace = { ...workspace, sandbox: this.config.sandbox };
+      }
+      bus.emit(
+        "factory.sandbox.created",
+        {
+          workspaceId: workspace.id,
+          branch: workspace.branch,
+          isolated: workspace.isolated,
+          sandboxPlugin: workspace.sandbox?.plugin ?? (workspace.isolated ? "git-worktree" : "none"),
+          sandboxImage: workspace.sandbox?.image,
+          sandboxAgentImage: workspace.sandbox?.agent_image,
+          sandboxNetwork: workspace.sandbox?.network,
+          hasAgentsMd: Boolean(workspace.agentsMd),
+          hasCatalogInfo: Boolean(workspace.catalogInfo),
+        },
+        issue.id
+      );
     }
-    bus.emit(
-      "factory.sandbox.created",
-      {
-        workspaceId: workspace.id,
-        branch: workspace.branch,
-        isolated: workspace.isolated,
-        sandboxPlugin: workspace.sandbox?.plugin ?? (workspace.isolated ? "git-worktree" : "none"),
-        sandboxImage: workspace.sandbox?.image,
-        sandboxAgentImage: workspace.sandbox?.agent_image,
-        sandboxNetwork: workspace.sandbox?.network,
-        hasAgentsMd: Boolean(workspace.agentsMd),
-        hasCatalogInfo: Boolean(workspace.catalogInfo),
-      },
-      issue.id
-    );
 
     const stageIndexByName = new Map<string, number>();
     this.config.pipeline.forEach((s, i) => stageIndexByName.set(s.stage, i));
@@ -828,7 +862,6 @@ export class FactoryEngine {
     const feedback: FeedbackItem[] = initialFeedback ? [...initialFeedback] : [];
     const priorNotes: string[] = [];
 
-    let stageIdx = 0;
     let attempts = 1;
     let tokensSpentOnIssue = 0;
     let costSpentOnIssue = 0;
@@ -837,6 +870,7 @@ export class FactoryEngine {
     let openedFollowUpIssueId: string | undefined;
     let finalStatus: Issue["status"] = "done";
     let finalReason: string | undefined;
+    let pausedHumanGateId: string | undefined;
 
     try {
       while (stageIdx < this.config.pipeline.length) {
@@ -884,14 +918,17 @@ export class FactoryEngine {
             ctx,
             bus
           );
-          const tok = workerResult.tokensUsed.input + workerResult.tokensUsed.output;
+          const tok = Math.max(0, workerResult.tokensUsed.input) + Math.max(0, workerResult.tokensUsed.output);
           const cost =
-            typeof workerResult.costUsd === "number" && Number.isFinite(workerResult.costUsd)
+            typeof workerResult.costUsd === "number" && Number.isFinite(workerResult.costUsd) && workerResult.costUsd >= 0
               ? workerResult.costUsd
-              : estimateCostUsd(
-                  workerResult.model ?? this.config.workers[stage.worker]?.model,
-                  workerResult.tokensUsed.input,
-                  workerResult.tokensUsed.output
+              : Math.max(
+                  0,
+                  estimateCostUsd(
+                    workerResult.model ?? this.config.workers[stage.worker]?.model,
+                    Math.max(0, workerResult.tokensUsed.input),
+                    Math.max(0, workerResult.tokensUsed.output)
+                  )
                 );
           tokensSpentOnIssue += tok;
           costSpentOnIssue += cost;
@@ -1009,14 +1046,17 @@ export class FactoryEngine {
               ctx,
               bus
             );
-            const tok = res.tokensUsed.input + res.tokensUsed.output;
+            const tok = Math.max(0, res.tokensUsed.input) + Math.max(0, res.tokensUsed.output);
             const cost =
-              typeof res.costUsd === "number" && Number.isFinite(res.costUsd)
+              typeof res.costUsd === "number" && Number.isFinite(res.costUsd) && res.costUsd >= 0
                 ? res.costUsd
-                : estimateCostUsd(
-                    res.model ?? this.config.workers[memberId]?.model,
-                    res.tokensUsed.input,
-                    res.tokensUsed.output
+                : Math.max(
+                    0,
+                    estimateCostUsd(
+                      res.model ?? this.config.workers[memberId]?.model,
+                      Math.max(0, res.tokensUsed.input),
+                      Math.max(0, res.tokensUsed.output)
+                    )
                   );
             tokensSpentOnIssue += tok;
             costSpentOnIssue += cost;
@@ -1219,6 +1259,7 @@ export class FactoryEngine {
 
             if (failedGate.needsHuman) {
               finalStatus = "in_review";
+              pausedHumanGateId = failedGate.gateId;
               finalReason = `Awaiting human approval at gate "${failedGate.gateId}": ${failedGate.reason}`;
               break;
             }
@@ -1427,9 +1468,31 @@ export class FactoryEngine {
       finalStatus = "blocked";
       finalReason = message;
     } finally {
-      if (this.config.sandbox?.cleanup !== false) {
-        await repoPlugin.cleanupWorkspace(this.config.repo, this.config.sandbox, ctx, workspace);
-        bus.emit("factory.sandbox.cleaned", { workspaceId: workspace.id, branch: workspace.branch }, issue.id);
+      if (finalStatus === "in_review" && pausedHumanGateId) {
+        // Preserve the reviewed worktree/branch while paused at a pre-deploy human gate
+        // so post-approval runs land the exact reviewed commit rather than re-running the coder.
+        if (ctx.stateStore?.savePendingReview) {
+          await ctx.stateStore.savePendingReview(this.config.name, {
+            issueId: issue.id,
+            workspaceId: workspace.id,
+            branch: workspace.branch,
+            workspacePath: workspace.path,
+            isolated: workspace.isolated,
+            workspaceMode: workspace.workspaceMode,
+            baseCommitSha: workspace.baseCommitSha,
+            stageIndex: stageIdx,
+            gateId: pausedHumanGateId,
+            pausedAt: new Date().toISOString(),
+          });
+        }
+      } else {
+        if (ctx.stateStore?.clearPendingReview) {
+          await ctx.stateStore.clearPendingReview(this.config.name, issue.id).catch(() => undefined);
+        }
+        if (this.config.sandbox?.cleanup !== false) {
+          await repoPlugin.cleanupWorkspace(this.config.repo, this.config.sandbox, ctx, workspace);
+          bus.emit("factory.sandbox.cleaned", { workspaceId: workspace.id, branch: workspace.branch }, issue.id);
+        }
       }
     }
 
@@ -2545,14 +2608,17 @@ export class FactoryEngine {
         ctx
       );
 
-      tokensUsed = workerRes.tokensUsed.input + workerRes.tokensUsed.output;
+      tokensUsed = Math.max(0, workerRes.tokensUsed.input) + Math.max(0, workerRes.tokensUsed.output);
       costUsd =
-        typeof workerRes.costUsd === "number" && Number.isFinite(workerRes.costUsd)
+        typeof workerRes.costUsd === "number" && Number.isFinite(workerRes.costUsd) && workerRes.costUsd >= 0
           ? workerRes.costUsd
-          : estimateCostUsd(
-              workerRes.model ?? workerCfg.model,
-              workerRes.tokensUsed.input,
-              workerRes.tokensUsed.output
+          : Math.max(
+              0,
+              estimateCostUsd(
+                workerRes.model ?? workerCfg.model,
+                Math.max(0, workerRes.tokensUsed.input),
+                Math.max(0, workerRes.tokensUsed.output)
+              )
             );
 
       bus.emit("factory.worker.completed", {
@@ -2598,7 +2664,8 @@ export class FactoryEngine {
             .filter((line, idx, arr) => !(line === "" && (idx === 0 || arr[idx - 1] === "")))
             .join("\n");
 
-          const labels = [...new Set([...effectiveLabels, ...(p.labels ?? [])])];
+          // Security (F-29): never merge untrusted LLM-emitted labels into created issues
+          const labels = [...new Set(effectiveLabels)];
           const priority = p.priority ?? "medium";
           const created = await backlogPlugin.create(this.config.backlog, ctx, {
             title: p.title,

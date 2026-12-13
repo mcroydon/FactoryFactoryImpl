@@ -10,33 +10,69 @@ export const DEFAULT_DENY_PATHS = [
 
 export const DEFAULT_ALLOWED_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"] as const;
 
-const SENSITIVE_EXACT_ENV_KEYS = new Set([
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "LINEAR_API_KEY",
-  "SLACK_WEBHOOK_URL",
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "AWS_ACCESS_KEY_ID",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
-  "NPM_TOKEN",
-  "NODE_AUTH_TOKEN",
-  "SSH_AUTH_SOCK",
-  "DOCKER_AUTH_CONFIG",
+const SAFE_HOST_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LANGUAGE",
+  "TERM",
+  "COLORTERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "TZ",
+  "PWD",
+  "SHLVL",
+  "NODE_ENV",
+  "CI",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "EDITOR",
+  "VISUAL",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_RUNTIME_DIR",
+  "XDG_STATE_HOME",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "NUMBER_OF_PROCESSORS",
+  "OS",
+  "PROCESSOR_ARCHITECTURE",
 ]);
 
-const SENSITIVE_ENV_SUFFIXES = [
-  "_TOKEN",
-  "_SECRET",
-  "_API_KEY",
-  "_PASSWORD",
-  "_PRIVATE_KEY",
-  "_WEBHOOK_URL",
-  "_ACCESS_KEY",
-];
+const DANGEROUS_INJECTED_ENV_KEYS = new Set([
+  "NODE_OPTIONS",
+  "NODE_EXTRA_CA_CERTS",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "DYLD_FRAMEWORK_PATH",
+  "PATH",
+  "IFS",
+  "BASH_ENV",
+  "ENV",
+  "ZDOTDIR",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+  "PYTHONPATH",
+  "RUBYOPT",
+  "PERL5OPT",
+]);
 
 /**
  * Normalizes a workspace-relative path to POSIX form without leading `./`.
@@ -204,9 +240,10 @@ export function isActorAuthorized(
 }
 
 /**
- * Returns a copy of `env` with sensitive host credentials stripped (tokens, API keys,
- * secrets, webhooks, SSH agent socket), optionally preserving an explicit allowlist
- * (e.g. only the single LLM provider key needed by a CLI coding harness).
+ * Returns a copy of `env` using a strict allowlist of minimal OS/runtime variables
+ * (preventing host credential leaks such as DATABASE_URL, PGPASSWORD, KUBECONFIG,
+ * GOOGLE_APPLICATION_CREDENTIALS, GITHUB_APP_PRIVATE_KEY_PATH, *_TOKEN, *_SECRET, etc.),
+ * plus any explicitly requested `preserveKeys`.
  */
 export function scrubHostEnv(
   env: Record<string, string | undefined>,
@@ -218,14 +255,34 @@ export function scrubHostEnv(
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue;
     const upper = k.toUpperCase();
-    if (keep.has(upper)) {
+    if (keep.has(upper) || SAFE_HOST_ENV_KEYS.has(upper) || upper.startsWith("LC_")) {
       out[k] = v;
-      continue;
     }
-    if (SENSITIVE_EXACT_ENV_KEYS.has(upper)) continue;
-    if (SENSITIVE_ENV_SUFFIXES.some((suffix) => upper.endsWith(suffix))) continue;
-    out[k] = v;
   }
 
+  return out;
+}
+
+/**
+ * Strips process-hijacking environment keys (e.g. `NODE_OPTIONS`, `LD_PRELOAD`,
+ * `DYLD_*`, `PATH`, `GIT_ASKPASS`) from untrusted plugin/twin environment maps.
+ */
+export function sanitizeInjectedEnv(
+  env: Record<string, string | undefined>
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (
+      DANGEROUS_INJECTED_ENV_KEYS.has(upper) ||
+      upper.startsWith("DYLD_") ||
+      upper.startsWith("LD_") ||
+      upper.startsWith("GIT_CONFIG_")
+    ) {
+      continue;
+    }
+    out[k] = v;
+  }
   return out;
 }

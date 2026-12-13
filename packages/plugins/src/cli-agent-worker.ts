@@ -77,6 +77,8 @@ export function buildAgentPrompt(input: WorkerInput): string {
   return sections.join("\n\n");
 }
 
+const MAX_CLI_OUTPUT_BYTES = 16 * 1024 * 1024;
+
 async function runProcess(
   cmd: string,
   args: string[],
@@ -91,13 +93,38 @@ async function runProcess(
       stdio: ["pipe", "pipe", "pipe"],
     });
 
+    child.stdin.on("error", () => {
+      // Prevent unhandled EPIPE if child exits before stdin write finishes
+    });
+
     let stdout = "";
     let stderr = "";
+    let settled = false;
     let timer: NodeJS.Timeout | undefined;
+
+    const killChild = () => {
+      try {
+        child.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (!child.killed && child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 1500);
+        killTimer.unref?.();
+      } catch {
+        // ignore
+      }
+    };
 
     if (options.timeoutMs) {
       timer = setTimeout(() => {
-        child.kill("SIGTERM");
+        if (settled) return;
+        settled = true;
+        killChild();
         const tail = (stderr || stdout).trim().slice(-400);
         reject(
           new Error(
@@ -108,16 +135,24 @@ async function runProcess(
     }
 
     child.stdout.on("data", (d: Buffer) => {
-      stdout += d.toString("utf8");
+      if (stdout.length < MAX_CLI_OUTPUT_BYTES) {
+        stdout += d.toString("utf8").slice(0, MAX_CLI_OUTPUT_BYTES - stdout.length);
+      }
     });
     child.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
+      if (stderr.length < MAX_CLI_OUTPUT_BYTES) {
+        stderr += d.toString("utf8").slice(0, MAX_CLI_OUTPUT_BYTES - stderr.length);
+      }
     });
     child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
       if (timer) clearTimeout(timer);
       reject(err);
     });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
       if (timer) clearTimeout(timer);
       resolve({ stdout, stderr, exitCode: code ?? 1 });
     });
@@ -178,15 +213,15 @@ export function parsePiJsonlOutput(stdout: string): PiJsonlParseResult {
   const extractUsage = (usage: unknown): { input: number; output: number; cost?: number } => {
     if (!usage || typeof usage !== "object") return { input: 0, output: 0 };
     const u = usage as Record<string, unknown>;
-    const inp = Number(u.input ?? u.input_tokens ?? 0) || 0;
-    const out = Number(u.output ?? u.output_tokens ?? 0) || 0;
+    const inp = Math.max(0, Number(u.input ?? u.input_tokens ?? 0) || 0);
+    const out = Math.max(0, Number(u.output ?? u.output_tokens ?? 0) || 0);
     let cost: number | undefined;
     if (u.cost && typeof u.cost === "object" && typeof (u.cost as Record<string, unknown>).total === "number") {
-      cost = Number((u.cost as Record<string, unknown>).total);
+      cost = Math.max(0, Number((u.cost as Record<string, unknown>).total));
     } else if (typeof u.cost_usd === "number") {
-      cost = u.cost_usd;
+      cost = Math.max(0, u.cost_usd);
     } else if (typeof u.total_cost_usd === "number") {
-      cost = u.total_cost_usd;
+      cost = Math.max(0, u.total_cost_usd);
     }
     return { input: inp, output: out, cost };
   };
@@ -338,9 +373,9 @@ export function parseClaudeJsonOutput(stdout: string): ClaudeJsonParseResult {
 
     return {
       text,
-      inputTokens,
-      outputTokens,
-      ...(costUsd !== undefined ? { costUsd: Number(costUsd.toFixed(6)) } : {}),
+      inputTokens: Math.max(0, Number.isFinite(inputTokens) ? inputTokens : 0),
+      outputTokens: Math.max(0, Number.isFinite(outputTokens) ? outputTokens : 0),
+      ...(costUsd !== undefined ? { costUsd: Math.max(0, Number(costUsd.toFixed(6))) } : {}),
       model,
       error: parsed.is_error
         ? (text ?? "CLI agent reported is_error=true").slice(0, 400)
@@ -357,10 +392,30 @@ function hasAnyFlag(args: string[], names: string[]): boolean {
   return args.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
 }
 
+function stripFlags(args: string[], valueFlags: string[], boolFlags: string[] = []): string[] {
+  const valSet = new Set(valueFlags);
+  const boolSet = new Set(boolFlags);
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i]!;
+    if (boolSet.has(a)) continue;
+    if (valSet.has(a)) {
+      i += 1; // skip flag value
+      continue;
+    }
+    if ([...valSet, ...boolSet].some((f) => a.startsWith(`${f}=`))) {
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
 /**
  * Builds the headless command & argument vector for CLI coding agent presets,
  * supplying non-interactive edit permissions by default unless overridden via `config.args`.
- * When `options.readOnly` is true (e.g. `ffimpl scout`), edit/write tools are stripped.
+ * When `options.readOnly` is true (e.g. `ffimpl scout`), mutating/bypass flags in `config.args`
+ * are stripped and read-only tool/sandbox flags are placed AFTER `extraArgs`.
  */
 export function buildCliAgentCommand(
   preset: CliAgentPreset,
@@ -374,22 +429,43 @@ export function buildCliAgentCommand(
   if (preset === "claude-code") {
     const bin = typeof config.command === "string" ? config.command : "claude";
     const args = ["-p", "--output-format", "json"];
+    if (readOnly) {
+      const safeExtra = stripFlags(
+        extraArgs,
+        ["--allowedTools", "--allowed-tools", "--tools", "--permission-mode", "--permission-prompts"],
+        ["--dangerously-skip-permissions"]
+      );
+      if (!hasAnyFlag(safeExtra, ["--no-session-persistence", "--resume", "-r", "--continue", "-c"])) {
+        args.push("--no-session-persistence");
+      }
+      if (config.model) args.push("--model", config.model);
+      args.push(
+        ...safeExtra,
+        "--restricted",
+        "--permission-prompts",
+        "none",
+        "--allowedTools",
+        DEFAULT_CLAUDE_READONLY_TOOLS,
+        "--",
+        prompt
+      );
+      return { bin, args };
+    }
+
     const skipPerms = hasAnyFlag(extraArgs, ["--dangerously-skip-permissions"]);
     const hasCustomTools = hasAnyFlag(extraArgs, ["--allowedTools", "--allowed-tools", "--tools"]);
     if (!skipPerms && !hasCustomTools && !hasAnyFlag(extraArgs, ["--restricted"])) {
       // Confines file tools strictly to the isolated worktree and disables Bash/WebFetch natively
       args.push("--restricted");
     }
-    if (!readOnly && !skipPerms && !hasAnyFlag(extraArgs, ["--permission-mode"])) {
+    if (!skipPerms && !hasAnyFlag(extraArgs, ["--permission-mode"])) {
       args.push("--permission-mode", "acceptEdits");
     }
     if (!skipPerms && !hasAnyFlag(extraArgs, ["--permission-prompts"])) {
       // Never hang waiting for an interactive permission prompt in headless mode
       args.push("--permission-prompts", "none");
     }
-    if (readOnly) {
-      args.push("--allowedTools", DEFAULT_CLAUDE_READONLY_TOOLS);
-    } else if (!skipPerms && !hasCustomTools) {
+    if (!skipPerms && !hasCustomTools) {
       args.push("--allowedTools", DEFAULT_CLAUDE_ALLOWED_TOOLS);
     }
     if (!hasAnyFlag(extraArgs, ["--no-session-persistence", "--resume", "-r", "--continue", "-c"])) {
@@ -403,6 +479,16 @@ export function buildCliAgentCommand(
   if (preset === "codex") {
     const bin = typeof config.command === "string" ? config.command : "codex";
     const args = ["exec"];
+    if (readOnly) {
+      const safeExtra = stripFlags(
+        extraArgs,
+        ["--sandbox", "-s"],
+        ["--full-auto", "--dangerously-bypass-approvals-and-sandbox"]
+      );
+      if (config.model) args.push("-m", config.model);
+      args.push(...safeExtra, "--sandbox", "read-only", prompt);
+      return { bin, args };
+    }
     if (
       !hasAnyFlag(extraArgs, [
         "--full-auto",
@@ -411,11 +497,7 @@ export function buildCliAgentCommand(
         "--dangerously-bypass-approvals-and-sandbox",
       ])
     ) {
-      if (readOnly) {
-        args.push("--sandbox", "read-only");
-      } else {
-        args.push("--full-auto");
-      }
+      args.push("--full-auto");
     }
     if (config.model) args.push("-m", config.model);
     args.push(...extraArgs, prompt);
@@ -425,7 +507,13 @@ export function buildCliAgentCommand(
   if (preset === "gemini-cli") {
     const bin = typeof config.command === "string" ? config.command : "gemini";
     const args = ["-p", prompt];
-    if (!readOnly && !hasAnyFlag(extraArgs, ["--approval-mode", "-y", "--yolo"])) {
+    if (readOnly) {
+      const safeExtra = stripFlags(extraArgs, ["--approval-mode"], ["-y", "--yolo"]);
+      if (config.model) args.push("-m", config.model);
+      args.push(...safeExtra, "--approval-mode", "plan");
+      return { bin, args };
+    }
+    if (!hasAnyFlag(extraArgs, ["--approval-mode", "-y", "--yolo"])) {
       args.push("--approval-mode", "auto_edit");
     }
     if (config.model) args.push("-m", config.model);
@@ -436,15 +524,30 @@ export function buildCliAgentCommand(
   if (preset === "pi") {
     const bin = typeof config.command === "string" ? config.command : "pi";
     const args: string[] = [];
+    if (readOnly) {
+      const safeExtra = stripFlags(extraArgs, ["--tools"], ["--no-tools"]);
+      if (!hasAnyFlag(safeExtra, ["--mode"])) {
+        args.push("--mode", "json");
+      }
+      if (!hasAnyFlag(safeExtra, ["--no-session", "--session", "--continue", "-c", "--resume", "-r"])) {
+        args.push("--no-session");
+      }
+      if (typeof config.provider === "string" && config.provider.trim() && !hasAnyFlag(safeExtra, ["--provider"])) {
+        args.push("--provider", config.provider.trim());
+      }
+      if (config.model && !hasAnyFlag(safeExtra, ["--model"])) {
+        args.push("--model", config.model);
+      }
+      args.push(...safeExtra, "--tools", DEFAULT_PI_READONLY_TOOLS, "-p", prompt);
+      return { bin, args };
+    }
     if (!hasAnyFlag(extraArgs, ["--mode"])) {
       args.push("--mode", "json");
     }
     if (!hasAnyFlag(extraArgs, ["--no-session", "--session", "--continue", "-c", "--resume", "-r"])) {
       args.push("--no-session");
     }
-    if (readOnly) {
-      args.push("--tools", DEFAULT_PI_READONLY_TOOLS);
-    } else if (!hasAnyFlag(extraArgs, ["--tools", "--no-tools"])) {
+    if (!hasAnyFlag(extraArgs, ["--tools", "--no-tools"])) {
       // Omit `bash` by default on host (mirrors claude-code); override via `args: ["--tools", "read,edit,write,bash"]`
       args.push("--tools", DEFAULT_PI_ALLOWED_TOOLS);
     }
@@ -503,7 +606,14 @@ function presetToProxyProvider(
   return undefined;
 }
 
-function resolvePiPreserveEnvKeys(config: { model?: string; provider?: unknown }): string[] {
+function resolvePiPreserveEnvKeys(config: {
+  model?: string;
+  provider?: unknown;
+  preserve_env?: unknown;
+}): string[] {
+  if (Array.isArray(config.preserve_env)) {
+    return config.preserve_env.filter((k): k is string => typeof k === "string" && k.trim().length > 0);
+  }
   const hint = `${typeof config.provider === "string" ? config.provider : ""} ${config.model ?? ""}`.toLowerCase();
   if (hint.includes("anthropic") || hint.includes("claude")) return ["ANTHROPIC_API_KEY"];
   if (hint.includes("openai") || hint.includes("gpt") || hint.includes("codex")) return ["OPENAI_API_KEY"];
@@ -512,16 +622,7 @@ function resolvePiPreserveEnvKeys(config: { model?: string; provider?: unknown }
   if (hint.includes("xai") || hint.includes("grok")) return ["XAI_API_KEY"];
   if (hint.includes("groq")) return ["GROQ_API_KEY"];
   if (hint.includes("mistral")) return ["MISTRAL_API_KEY"];
-  return [
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "XAI_API_KEY",
-    "GROQ_API_KEY",
-    "MISTRAL_API_KEY",
-  ];
+  return [];
 }
 
 /**
@@ -579,15 +680,26 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
         };
 
         if (provider) {
-          proxy = await startHostLlmProxy();
+          proxy = await startHostLlmProxy({ allowedProviders: [provider] });
           Object.assign(containerEnv, proxy.getContainerEnv(provider));
         }
 
+        const requestedNetwork = input.workspace.sandbox.network ?? "none";
+        if (
+          provider &&
+          requestedNetwork === "none" &&
+          (input.workspace.sandbox as Record<string, unknown>).allow_egress_proxy_bridge !== true
+        ) {
+          throw new Error(
+            `Security violation: containerized LLM worker "${this.name}" cannot reach the host LLM egress proxy while sandbox.network is "none". Explicitly set \`sandbox.network: bridge\` (or \`sandbox.allow_egress_proxy_bridge: true\`) to opt into bridge networking.`
+          );
+        }
+
         const network = provider
-          ? input.workspace.sandbox.network === "host"
+          ? requestedNetwork === "host"
             ? "host"
             : "bridge"
-          : input.workspace.sandbox.network ?? "none";
+          : requestedNetwork;
 
         const dockerRes = await runInWorkspaceSandbox(
           input.workspace,
@@ -598,6 +710,7 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
           {
             image,
             network,
+            workspaceReadOnly: Boolean(input.readOnly),
             allowHostGateway: Boolean(provider),
             argv: cmdSpec.shell ? undefined : [cmdSpec.bin, ...cmdSpec.args],
             stdin: cmdSpec.stdin,
@@ -632,7 +745,7 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
         FACTORY_ISSUE_ID: input.issue.id,
         FACTORY_ISSUE_TITLE: input.issue.title,
         FACTORY_ATTEMPT: String(input.attempt),
-        FACTORY_PROMPT: prompt,
+        ...(this.name === "command-agent" ? { FACTORY_PROMPT: prompt.slice(0, 32_768) } : {}),
       };
 
       res = await runProcess(cmdSpec.bin, cmdSpec.args, input.workspace.path, {
@@ -668,32 +781,35 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
           rawOutput = piRes.text;
           summary = piRes.text.slice(0, 240);
         }
-        inputTokens = piRes.inputTokens;
-        outputTokens = piRes.outputTokens;
-        reportedCostUsd = piRes.costUsd;
+        inputTokens = Math.max(0, piRes.inputTokens);
+        outputTokens = Math.max(0, piRes.outputTokens);
+        reportedCostUsd = piRes.costUsd !== undefined ? Math.max(0, piRes.costUsd) : undefined;
         if (piRes.error) {
           reportedError = piRes.error;
         }
       }
     }
 
-    if (!parsedStructured) {
+    if (!parsedStructured && (this.name === "claude-code" || this.name === "command-agent")) {
       const claudeRes = parseClaudeJsonOutput(res.stdout);
       if (claudeRes.parsedAny) {
+        parsedStructured = true;
         if (claudeRes.text !== undefined) {
           rawOutput = claudeRes.text;
           summary = claudeRes.text.slice(0, 240);
         }
-        inputTokens = claudeRes.inputTokens;
-        outputTokens = claudeRes.outputTokens;
-        reportedCostUsd = claudeRes.costUsd;
+        inputTokens = Math.max(0, claudeRes.inputTokens);
+        outputTokens = Math.max(0, claudeRes.outputTokens);
+        reportedCostUsd = claudeRes.costUsd !== undefined ? Math.max(0, claudeRes.costUsd) : undefined;
         reportedModel = claudeRes.model;
         if (claudeRes.error) reportedError = claudeRes.error;
         permissionDenials = claudeRes.permissionDenials;
-      } else {
-        const firstLine = res.stdout.trim().split("\n").pop();
-        if (firstLine) summary = firstLine.slice(0, 240);
       }
+    }
+
+    if (!parsedStructured) {
+      const firstLine = res.stdout.trim().split("\n").pop();
+      if (firstLine) summary = firstLine.slice(0, 240);
     }
 
     if (reportedError) {

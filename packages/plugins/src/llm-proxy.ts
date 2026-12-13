@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import os from "node:os";
 import { Readable } from "node:stream";
 
 export type ProxyProvider = "anthropic" | "openai" | "gemini";
@@ -7,12 +8,16 @@ export type ProxyProvider = "anthropic" | "openai" | "gemini";
 export interface LlmProxyOptions {
   /** Override real API keys (defaults to host process.env). */
   apiKeys?: Partial<Record<ProxyProvider, string | undefined>>;
+  /** Restrict proxy routes & loaded keys to a single/subset of providers. */
+  allowedProviders?: ProxyProvider[];
   /** Override upstream base URLs (useful for testing or custom gateways). */
   upstreams?: Partial<Record<ProxyProvider, string>>;
-  /** Bind address (defaults to 127.0.0.1 on macOS/Windows, 0.0.0.0 on Linux for docker0 bridge). */
+  /** Bind address (defaults to 127.0.0.1 on macOS/Windows, or Docker/Podman bridge IP on Linux). */
   bindHost?: string;
   /** Hostname used by containers to reach the host (default: host.docker.internal). */
   containerHost?: string;
+  /** Maximum request body size in bytes (default: 16 MB). */
+  maxBodyBytes?: number;
 }
 
 export interface LlmProxyHandle {
@@ -43,6 +48,17 @@ const HOP_BY_HOP_HEADERS = new Set([
   "content-length",
 ]);
 
+function resolveDefaultBindHost(): string {
+  if (process.platform !== "linux") return "127.0.0.1";
+  const ifaces = os.networkInterfaces();
+  for (const name of ["docker0", "podman0", "cni-podman0"]) {
+    const entries = ifaces[name];
+    const ipv4 = entries?.find((e) => e.family === "IPv4" && !e.internal);
+    if (ipv4?.address) return ipv4.address;
+  }
+  return "127.0.0.1";
+}
+
 function constantTimeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
@@ -69,6 +85,34 @@ function extractCallerToken(req: http.IncomingMessage, url: URL): string | undef
   return undefined;
 }
 
+function isAllowedInferenceRoute(
+  provider: ProxyProvider,
+  method: string,
+  upstreamPath: string
+): boolean {
+  const upperMethod = method.toUpperCase();
+  if (upperMethod !== "POST") return false;
+  // Reject path traversal segments
+  if (upstreamPath.includes("..") || upstreamPath.includes("//")) return false;
+
+  if (provider === "anthropic") {
+    return upstreamPath === "/v1/messages" || upstreamPath === "/v1/messages/count_tokens";
+  }
+  if (provider === "openai") {
+    return (
+      upstreamPath === "/v1/chat/completions" ||
+      upstreamPath === "/v1/responses" ||
+      upstreamPath === "/v1/completions"
+    );
+  }
+  if (provider === "gemini") {
+    return /^\/v1(?:beta)?\/models\/[A-Za-z0-9._-]+:(?:generateContent|streamGenerateContent|countTokens)$/.test(
+      upstreamPath
+    );
+  }
+  return false;
+}
+
 function resolveRoute(
   pathname: string
 ): { provider: ProxyProvider; upstreamPath: string } | null {
@@ -84,26 +128,29 @@ function resolveRoute(
   return null;
 }
 
-/**
- * Ephemeral Host-Side Narrow LLM Egress Proxy
- *
- * Allows a containerized coding agent (`claude`, `codex`, `gemini`) to call
- * Anthropic, OpenAI, or Gemini APIs WITHOUT ever receiving raw API keys inside
- * the container. Enforces:
- *   1. Single-run 256-bit ephemeral bearer token verified in constant time.
- *   2. Strict upstream allowlist (`/anthropic/*`, `/openai/*`, `/gemini/*` only).
- *   3. Streaming pass-through (SSE-compatible) with automatic teardown on exit.
- */
-export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<LlmProxyHandle> {
+export function createHostLlmProxyHandler(options: LlmProxyOptions = {}): {
+  proxyToken: string;
+  allowedSet: Set<ProxyProvider>;
+  handleRequest: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>;
+} {
   const proxyToken = `ffimpl-proxy-${crypto.randomBytes(24).toString("hex")}`;
-  const containerHost = options.containerHost ?? "host.docker.internal";
-  const bindHost = options.bindHost ?? (process.platform === "linux" ? "0.0.0.0" : "127.0.0.1");
+  const maxBodyBytes = options.maxBodyBytes ?? 16 * 1024 * 1024;
+  const allowedSet = new Set<ProxyProvider>(
+    options.allowedProviders && options.allowedProviders.length > 0
+      ? options.allowedProviders
+      : ["anthropic", "openai", "gemini"]
+  );
 
-  const apiKeys: Record<ProxyProvider, string | undefined> = {
-    anthropic: options.apiKeys?.anthropic ?? process.env.ANTHROPIC_API_KEY,
-    openai: options.apiKeys?.openai ?? process.env.OPENAI_API_KEY,
-    gemini: options.apiKeys?.gemini ?? process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY,
-  };
+  const apiKeys: Partial<Record<ProxyProvider, string | undefined>> = {};
+  if (allowedSet.has("anthropic")) {
+    apiKeys.anthropic = options.apiKeys?.anthropic ?? process.env.ANTHROPIC_API_KEY;
+  }
+  if (allowedSet.has("openai")) {
+    apiKeys.openai = options.apiKeys?.openai ?? process.env.OPENAI_API_KEY;
+  }
+  if (allowedSet.has("gemini")) {
+    apiKeys.gemini = options.apiKeys?.gemini ?? process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
+  }
 
   const upstreams: Record<ProxyProvider, string> = {
     anthropic: (options.upstreams?.anthropic ?? DEFAULT_UPSTREAMS.anthropic).replace(/\/$/, ""),
@@ -111,7 +158,7 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
     gemini: (options.upstreams?.gemini ?? DEFAULT_UPSTREAMS.gemini).replace(/\/$/, ""),
   };
 
-  const server = http.createServer(async (req, res) => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     try {
       const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
       const callerToken = extractCallerToken(req, parsedUrl);
@@ -122,7 +169,12 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
       }
 
       const route = resolveRoute(parsedUrl.pathname);
-      if (!route) {
+      const method = (req.method ?? "POST").toUpperCase();
+      if (
+        !route ||
+        !allowedSet.has(route.provider) ||
+        !isAllowedInferenceRoute(route.provider, method, route.upstreamPath)
+      ) {
         res.writeHead(403, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "Blocked by ffimpl LLM egress allowlist" }));
         return;
@@ -165,15 +217,25 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
       }
 
       const chunks: Buffer[] = [];
+      let totalBytes = 0;
       for await (const chunk of req) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > maxBodyBytes) {
+          res.writeHead(413, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Request body exceeds LLM proxy limit" }));
+          req.destroy?.();
+          return;
+        }
+        chunks.push(buf);
       }
       const bodyBuf = chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 
       const upstreamRes = await fetch(targetUrl, {
-        method: req.method ?? "POST",
+        method,
         headers,
-        body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf,
+        body: bodyBuf,
+        redirect: "error",
       });
 
       const outHeaders: Record<string, string> = {};
@@ -188,6 +250,16 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
         const nodeStream = Readable.fromWeb(
           upstreamRes.body as unknown as import("node:stream/web").ReadableStream
         );
+        nodeStream.on("error", () => {
+          try {
+            res.destroy?.();
+          } catch {
+            // ignore
+          }
+        });
+        res.on?.("close", () => {
+          if (!nodeStream.destroyed) nodeStream.destroy();
+        });
         nodeStream.pipe(res);
       } else {
         res.end();
@@ -196,12 +268,37 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
       if (!res.headersSent) {
         res.writeHead(502, { "content-type": "application/json" });
       }
-      res.end(
-        JSON.stringify({
-          error: `ffimpl LLM proxy error: ${err instanceof Error ? err.message : String(err)}`,
-        })
-      );
+      if (!res.writableEnded) {
+        res.end(
+          JSON.stringify({
+            error: `ffimpl LLM proxy error: ${err instanceof Error ? err.message : String(err)}`,
+          })
+        );
+      }
     }
+  };
+
+  return { proxyToken, allowedSet, handleRequest };
+}
+
+/**
+ * Ephemeral Host-Side Narrow LLM Egress Proxy
+ *
+ * Allows a containerized coding agent (`claude`, `codex`, `gemini`) to call
+ * Anthropic, OpenAI, or Gemini inference endpoints WITHOUT ever receiving raw
+ * API keys inside the container. Enforces:
+ *   1. Single-run 192-bit ephemeral bearer token verified in constant time.
+ *   2. Per-provider key & route scoping (`allowedProviders`).
+ *   3. Strict inference-only POST route allowlist (no `/v1/files`, `DELETE`, etc.).
+ *   4. `redirect: "error"`, bounded request body cap, and clean stream/socket teardown.
+ */
+export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<LlmProxyHandle> {
+  const containerHost = options.containerHost ?? "host.docker.internal";
+  const bindHost = options.bindHost ?? resolveDefaultBindHost();
+  const { proxyToken, allowedSet, handleRequest } = createHostLlmProxyHandler(options);
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -227,15 +324,15 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
     getContainerEnv(provider?: ProxyProvider): Record<string, string> {
       const base = `http://${containerHost}:${port}`;
       const env: Record<string, string> = {};
-      if (!provider || provider === "anthropic") {
+      if ((!provider && allowedSet.has("anthropic")) || provider === "anthropic") {
         env.ANTHROPIC_BASE_URL = `${base}/anthropic`;
         env.ANTHROPIC_API_KEY = proxyToken;
       }
-      if (!provider || provider === "openai") {
+      if ((!provider && allowedSet.has("openai")) || provider === "openai") {
         env.OPENAI_BASE_URL = `${base}/openai/v1`;
         env.OPENAI_API_KEY = proxyToken;
       }
-      if (!provider || provider === "gemini") {
+      if ((!provider && allowedSet.has("gemini")) || provider === "gemini") {
         env.GOOGLE_GEMINI_BASE_URL = `${base}/gemini`;
         env.GEMINI_API_KEY = proxyToken;
         env.GOOGLE_API_KEY = proxyToken;
@@ -243,6 +340,7 @@ export async function startHostLlmProxy(options: LlmProxyOptions = {}): Promise<
       return env;
     },
     stop: async () => {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());
       });

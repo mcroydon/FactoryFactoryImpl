@@ -256,6 +256,8 @@ export interface ReleaseArtifact {
   location: string;
   deployedAt: string;
   summary: string;
+  /** True when deploy directly merged changes into default_branch (e.g. GitHub auto_merge && !draft) */
+  merged?: boolean;
 }
 
 export interface ProbeResult {
@@ -444,6 +446,8 @@ export interface ProbePlugin {
   check(config: ProbeConfig, ctx: PluginContext, release: ReleaseArtifact): Promise<ProbeResult>;
 }
 
+const PROTECTED_SECURITY_GATES = new Set(["policy", "human", "holdout-suite"]);
+
 export class PluginRegistry {
   private readonly backlogs = new Map<string, BacklogPlugin>();
   private readonly repos = new Map<string, RepoPlugin>();
@@ -466,6 +470,11 @@ export class PluginRegistry {
     return this;
   }
   registerGate(plugin: GatePlugin): this {
+    if (PROTECTED_SECURITY_GATES.has(plugin.name) && this.gates.has(plugin.name)) {
+      throw new Error(
+        `Security violation: refusing to override built-in security gate plugin "${plugin.name}".`
+      );
+    }
     this.gates.set(plugin.name, plugin);
     return this;
   }

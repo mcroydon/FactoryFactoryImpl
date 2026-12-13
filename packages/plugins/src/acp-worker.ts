@@ -1,7 +1,9 @@
 import { spawn } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { lstatSync, promises as fs, realpathSync } from "node:fs";
 import path from "node:path";
 import {
+  DEFAULT_DENY_PATHS,
+  isGitMetadataPath,
   matchesProtectedPath,
   PluginContext,
   scrubHostEnv,
@@ -10,6 +12,9 @@ import {
   WorkerResult,
 } from "@ffimpl/core";
 import { buildAgentPrompt, collectGitChanges } from "./cli-agent-worker.js";
+import { isContainerSandbox } from "./docker-sandbox.js";
+import { isRemoteSandbox } from "./remote-sandbox.js";
+import { assertSafeWorkspacePath } from "./workspace-security.js";
 
 export type AcpPresetName =
   | "acp"
@@ -46,7 +51,7 @@ export const ACP_PRESETS: Record<Exclude<AcpPresetName, "acp">, AcpPresetSpec> =
     bin: "copilot",
     args: ["--acp", "--stdio"],
     description: "GitHub Copilot CLI native ACP agent",
-    preserveEnvKeys: ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+    preserveEnvKeys: ["COPILOT_GITHUB_TOKEN"],
   },
   cursor: {
     bin: "cursor-agent",
@@ -75,24 +80,32 @@ export const ACP_PRESETS: Record<Exclude<AcpPresetName, "acp">, AcpPresetSpec> =
   },
 };
 
-const DEFAULT_MULTI_PROVIDER_ENV_KEYS = [
-  "ANTHROPIC_API_KEY",
-  "OPENAI_API_KEY",
-  "GEMINI_API_KEY",
-  "GOOGLE_API_KEY",
-  "OPENROUTER_API_KEY",
-  "XAI_API_KEY",
-  "GROQ_API_KEY",
-  "MISTRAL_API_KEY",
-  "DEEPSEEK_API_KEY",
-  "OLLAMA_HOST",
-  "OLLAMA_API_KEY",
-  "OPENAI_BASE_URL",
-];
+function inferMultiProviderEnvKeys(config: {
+  model?: string;
+  provider?: unknown;
+  preserve_env?: unknown;
+}): string[] {
+  if (Array.isArray(config.preserve_env)) {
+    return config.preserve_env.filter((k): k is string => typeof k === "string" && k.trim().length > 0);
+  }
+  const hint = `${typeof config.provider === "string" ? config.provider : ""} ${config.model ?? ""}`.toLowerCase();
+  if (hint.includes("anthropic") || hint.includes("claude")) return ["ANTHROPIC_API_KEY"];
+  if (hint.includes("openai") || hint.includes("gpt") || hint.includes("codex") || hint.includes("o3") || hint.includes("o4")) {
+    return ["OPENAI_API_KEY", "OPENAI_BASE_URL"];
+  }
+  if (hint.includes("google") || hint.includes("gemini")) return ["GEMINI_API_KEY", "GOOGLE_API_KEY"];
+  if (hint.includes("openrouter")) return ["OPENROUTER_API_KEY"];
+  if (hint.includes("xai") || hint.includes("grok")) return ["XAI_API_KEY"];
+  if (hint.includes("groq")) return ["GROQ_API_KEY"];
+  if (hint.includes("mistral")) return ["MISTRAL_API_KEY"];
+  if (hint.includes("deepseek")) return ["DEEPSEEK_API_KEY"];
+  if (hint.includes("ollama")) return ["OLLAMA_HOST", "OLLAMA_API_KEY"];
+  return [];
+}
 
 export function resolveAcpCommand(
   preset: AcpPresetName,
-  config: { command?: string; args?: unknown; model?: string }
+  config: { command?: string; args?: unknown; model?: string; provider?: unknown; preserve_env?: unknown }
 ): { bin: string; args: string[]; preserveEnvKeys: string[] } {
   const extraArgs = Array.isArray(config.args) ? config.args.map(String) : [];
 
@@ -107,7 +120,7 @@ export function resolveAcpCommand(
     return {
       bin: parts[0]!,
       args: [...parts.slice(1), ...extraArgs],
-      preserveEnvKeys: DEFAULT_MULTI_PROVIDER_ENV_KEYS,
+      preserveEnvKeys: inferMultiProviderEnvKeys(config),
     };
   }
 
@@ -123,10 +136,14 @@ export function resolveAcpCommand(
   }
   args.push(...extraArgs);
 
+  const explicitPreserve = Array.isArray(config.preserve_env)
+    ? config.preserve_env.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+    : undefined;
+
   return {
     bin,
     args,
-    preserveEnvKeys: spec.preserveEnvKeys ?? DEFAULT_MULTI_PROVIDER_ENV_KEYS,
+    preserveEnvKeys: explicitPreserve ?? spec.preserveEnvKeys ?? inferMultiProviderEnvKeys(config),
   };
 }
 
@@ -156,6 +173,56 @@ export interface AcpPermissionDecision {
     | { outcome: "cancelled" };
 }
 
+const ACP_PATH_KEYS = new Set([
+  "path",
+  "filepath",
+  "file_path",
+  "targetpath",
+  "target_path",
+  "destination",
+  "dest",
+  "file",
+  "filename",
+  "oldpath",
+  "old_path",
+  "newpath",
+  "new_path",
+  "source",
+  "src",
+  "target",
+  "cwd",
+  "dir",
+  "directory",
+  "uri",
+  "paths",
+  "files",
+]);
+
+function collectCandidatePaths(value: unknown, out: string[], depth = 0): void {
+  if (depth > 5 || value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string" && item.trim()) out.push(item.trim());
+      else collectCandidatePaths(item, out, depth + 1);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const lower = k.toLowerCase();
+      if (ACP_PATH_KEYS.has(lower)) {
+        if (typeof v === "string" && v.trim()) {
+          out.push(v.trim().replace(/^file:\/\//i, ""));
+        } else if (Array.isArray(v)) {
+          collectCandidatePaths(v, out, depth + 1);
+        }
+      } else if (v && typeof v === "object") {
+        collectCandidatePaths(v, out, depth + 1);
+      }
+    }
+  }
+}
+
 function normalizeWorkspaceRelPath(
   workspaceRoot: string,
   targetPath: string
@@ -171,29 +238,58 @@ function normalizeWorkspaceRelPath(
   return { absPath, relPath: rel.replace(/\\/g, "/") };
 }
 
-async function verifyNoSymlinkEscape(workspaceRoot: string, absPath: string): Promise<string | null> {
-  const realRoot = await fs.realpath(workspaceRoot).catch(() => path.resolve(workspaceRoot));
-  // Walk up to the deepest existing ancestor so we can verify realpath even for newly created files
-  let probe = absPath;
-  while (true) {
+function checkSyncSymlinkEscape(
+  workspaceRoot: string,
+  absPath: string
+): { canonicalRel: string } | { escapeError: string } {
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(workspaceRoot);
+  } catch {
+    realRoot = path.resolve(workspaceRoot);
+  }
+
+  // Reject direct symlink targets (live or dangling)
+  try {
+    const lst = lstatSync(absPath);
+    if (lst.isSymbolicLink()) {
+      return { escapeError: `Symlink violation: refusing access through symlink "${absPath}"` };
+    }
+  } catch {
+    // target may not exist yet
+  }
+
+  // Walk up to deepest existing ancestor to catch directory symlinks
+  let cursor = absPath;
+  while (cursor.length >= realRoot.length) {
     try {
-      const realProbe = await fs.realpath(probe);
-      const rel = path.relative(realRoot, realProbe);
+      const realCursor = realpathSync(cursor);
+      const rel = path.relative(realRoot, realCursor);
       if (rel.startsWith("..") || path.isAbsolute(rel)) {
-        return `Symlink escape detected: "${absPath}" resolves outside workspace "${realRoot}"`;
+        return { escapeError: `Symlink escape detected: "${absPath}" resolves outside workspace "${realRoot}"` };
       }
-      return null;
+      const tail = path.relative(cursor, absPath);
+      const combined = rel ? path.posix.join(rel.replace(/\\/g, "/"), tail.replace(/\\/g, "/")) : tail.replace(/\\/g, "/");
+      return { canonicalRel: combined };
     } catch {
-      const parent = path.dirname(probe);
-      if (parent === probe) return null;
-      probe = parent;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
     }
   }
+
+  return { canonicalRel: path.relative(path.resolve(workspaceRoot), absPath).replace(/\\/g, "/") };
 }
 
+const SAFE_READ_KINDS = new Set(["read", "search", "glob", "grep", "list", "think"]);
+const MUTATING_KINDS = new Set(["edit", "write", "delete", "move"]);
+const EXECUTE_KINDS = new Set(["execute", "terminal"]);
+
 /**
- * Deterministic ACP permission policy evaluated in-flight by the factory client.
- * Enforces `readOnly` scout mode, workspace confinement, `trust.deny_paths`, and `allow_terminal`.
+ * Deterministic, default-deny ACP permission policy evaluated in-flight by the factory client.
+ * Enforces `readOnly` scout mode, workspace & symlink confinement, `trust.deny_paths`
+ * (defaulting to `DEFAULT_DENY_PATHS` + `.git`), and `allow_terminal`.
+ * Never selects `allow_always` or falls back blindly to `options[0]`.
  */
 export function evaluateAcpPermission(
   params: AcpPermissionParams,
@@ -220,70 +316,81 @@ export function evaluateAcpPermission(
   });
 
   const allow = (): AcpPermissionDecision => {
-    const outcome = pickOption(["allow_once", "allow_always"]);
-    if (outcome.outcome === "cancelled" && options[0]?.optionId) {
-      return { allowed: true, outcome: { outcome: "selected", optionId: options[0].optionId } };
-    }
-    return { allowed: outcome.outcome === "selected", outcome };
+    // Strictly select `allow_once` only — never permanently escalate via `allow_always` or blind `options[0]`
+    const outcome = pickOption(["allow_once"]);
+    return {
+      allowed: outcome.outcome === "selected",
+      ...(outcome.outcome === "cancelled"
+        ? { reason: "No allow_once permission option provided by ACP agent" }
+        : {}),
+      outcome,
+    };
   };
 
   const tc = params.toolCall;
-  const kind = (tc?.kind ?? "").toLowerCase();
-  const title = (tc?.title ?? "").toLowerCase();
+  const kind = (tc?.kind ?? "").trim().toLowerCase();
+  const title = (tc?.title ?? "").trim().toLowerCase();
 
-  // 1. Collect any candidate file paths referenced by this tool call
+  // 1. Collect all candidate file paths referenced by this tool call (recursively across rawInput)
   const candidatePaths: string[] = [];
   for (const loc of tc?.locations ?? []) {
     if (typeof loc?.path === "string" && loc.path.trim()) {
       candidatePaths.push(loc.path.trim());
     }
   }
-  const rawInput = tc?.rawInput;
-  if (rawInput && typeof rawInput === "object") {
-    for (const key of ["path", "filePath", "file_path", "targetPath", "destination"]) {
-      const val = rawInput[key];
-      if (typeof val === "string" && val.trim()) candidatePaths.push(val.trim());
-    }
+  if (tc?.rawInput && typeof tc.rawInput === "object") {
+    collectCandidatePaths(tc.rawInput, candidatePaths);
   }
 
-  const isMutatingKind =
-    kind === "edit" ||
-    kind === "delete" ||
-    kind === "move" ||
-    kind === "write" ||
-    title.includes("write") ||
-    title.includes("edit") ||
-    title.includes("delete");
-  const isExecuteKind =
-    kind === "execute" ||
-    kind === "terminal" ||
-    title.includes("bash") ||
-    title.includes("shell") ||
-    title.includes("terminal") ||
-    title.includes("exec");
+  const titleLooksExecute =
+    /\b(?:bash|shell|terminal|exec|run_command|command)\b/.test(title);
+  const titleLooksMutating =
+    /\b(?:write|edit|delete|remove|move|rename|patch|apply_diff|mkdir|touch)\b/.test(title);
 
-  // 2. Enforce read-only scout mode
+  const isExecuteKind = EXECUTE_KINDS.has(kind) || titleLooksExecute;
+  const isMutatingKind = !isExecuteKind && (MUTATING_KINDS.has(kind) || titleLooksMutating);
+  const isSafeReadKind = !isExecuteKind && !isMutatingKind && SAFE_READ_KINDS.has(kind);
+
+  // 2. Default-deny unrecognized or network-fetch tool kinds (`other`, `fetch`, `""`, unknown MCP tools)
+  if (!isExecuteKind && !isMutatingKind && !isSafeReadKind) {
+    return reject(
+      `Unrecognized or disallowed ACP tool kind "${kind || "(empty)"}" ("${tc?.title ?? "unknown"}") denied by default-deny policy`
+    );
+  }
+
+  // 3. Enforce read-only scout mode
   if (policy.readOnly && (isMutatingKind || isExecuteKind)) {
     return reject(`Tool call "${tc?.title ?? kind}" denied in read-only mode`);
   }
 
-  // 3. Enforce terminal execution policy
+  // 4. Enforce terminal execution policy
   if (isExecuteKind && !policy.allowTerminal) {
     return reject(
       `Terminal/execute tool call "${tc?.title ?? kind}" denied (set \`allow_terminal: true\` on worker to enable)`
     );
   }
 
-  // 4. Enforce workspace confinement & trust.deny_paths on referenced file paths
+  // 5. Enforce workspace confinement, symlink safety, `.git` block & `trust.deny_paths`
+  const effectiveDeny = policy.denyPaths ?? DEFAULT_DENY_PATHS;
   for (const p of candidatePaths) {
     const norm = normalizeWorkspaceRelPath(policy.workspaceRoot, p);
     if ("escapeError" in norm) {
       return reject(norm.escapeError);
     }
-    if (isMutatingKind && policy.denyPaths && policy.denyPaths.length > 0) {
-      const matched = policy.denyPaths.find((pat) => matchesProtectedPath(norm.relPath, pat));
-      if (matched) {
-        return reject(`Trust deny_paths violation: "${norm.relPath}" matches "${matched}"`);
+    const symCheck = checkSyncSymlinkEscape(policy.workspaceRoot, norm.absPath);
+    if ("escapeError" in symCheck) {
+      return reject(symCheck.escapeError);
+    }
+    const pathsToCheck = [norm.relPath, symCheck.canonicalRel].filter(Boolean);
+    for (const rel of pathsToCheck) {
+      if (isGitMetadataPath(rel)) {
+        return reject(`Protected git metadata violation: "${rel}" touches ".git"`);
+      }
+      if (isMutatingKind) {
+        const matched = effectiveDeny.find((pat) => matchesProtectedPath(rel, pat));
+        if (matched) {
+          return reject(`Trust deny_paths violation: "${rel}" matches "${matched}"`);
+        }
       }
     }
   }
@@ -317,6 +424,16 @@ export class AcpWorkerPlugin implements WorkerPlugin {
   }
 
   async execute(input: WorkerInput, ctx: PluginContext): Promise<WorkerResult> {
+    if (
+      input.workspace.sandbox &&
+      (isContainerSandbox(input.workspace.sandbox) || isRemoteSandbox(input.workspace.sandbox)) &&
+      input.workspace.sandbox.containerize_workers !== false
+    ) {
+      throw new Error(
+        `Security violation: ACP worker "${this.name}" runs on the host and cannot execute when "${input.workspace.sandbox.plugin}" container/remote sandbox is active. Set \`sandbox.containerize_workers: false\` explicitly if host ACP execution is intended.`
+      );
+    }
+
     const prompt = buildAgentPrompt(input);
     const timeoutMs =
       typeof input.config.timeout_ms === "number" ? input.config.timeout_ms : 10 * 60 * 1000;
@@ -343,9 +460,17 @@ export class AcpWorkerPlugin implements WorkerPlugin {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
+    child.stdin.on("error", () => {
+      // Prevent unhandled EPIPE if ACP child exits early
+    });
+
+    const MAX_STDERR_BYTES = 16 * 1024;
+    const MAX_STDOUT_BUF_BYTES = 16 * 1024 * 1024;
+    const MAX_ACP_READ_FILE_BYTES = 512 * 1024;
+
     let stderr = "";
     child.stderr.on("data", (d: Buffer) => {
-      stderr += d.toString("utf8");
+      stderr = (stderr + d.toString("utf8")).slice(-MAX_STDERR_BYTES);
     });
 
     let nextId = 1;
@@ -385,8 +510,8 @@ export class AcpWorkerPlugin implements WorkerPlugin {
     const recordUsage = (usage: unknown) => {
       if (!usage || typeof usage !== "object") return;
       const u = usage as Record<string, unknown>;
-      const inp = Number(u.inputTokens ?? u.input_tokens ?? u.input ?? 0) || 0;
-      const out = Number(u.outputTokens ?? u.output_tokens ?? u.output ?? 0) || 0;
+      const inp = Math.max(0, Number(u.inputTokens ?? u.input_tokens ?? u.input ?? 0) || 0);
+      const out = Math.max(0, Number(u.outputTokens ?? u.output_tokens ?? u.output ?? 0) || 0);
       inputTokens += inp;
       outputTokens += out;
     };
@@ -418,12 +543,20 @@ export class AcpWorkerPlugin implements WorkerPlugin {
             sendError(id, -32001, norm.escapeError);
             return;
           }
-          const symErr = await verifyNoSymlinkEscape(input.workspace.path, norm.absPath);
-          if (symErr) {
-            sendError(id, -32001, symErr);
+          const { absPath } = await assertSafeWorkspacePath(input.workspace.path, norm.relPath, {
+            mode: "read",
+            blockGit: true,
+          });
+          const st = await fs.lstat(absPath);
+          if (!st.isFile()) {
+            sendError(id, -32001, `Refusing to read non-regular file "${rawPath}"`);
             return;
           }
-          const fullText = await fs.readFile(norm.absPath, "utf8");
+          if (st.size > MAX_ACP_READ_FILE_BYTES) {
+            sendError(id, -32001, `File "${rawPath}" exceeds max ACP read size (${MAX_ACP_READ_FILE_BYTES} bytes)`);
+            return;
+          }
+          const fullText = await fs.readFile(absPath, "utf8");
           const startLine = typeof params.line === "number" && params.line > 0 ? Math.floor(params.line) : undefined;
           const limit = typeof params.limit === "number" && params.limit > 0 ? Math.floor(params.limit) : undefined;
           let content = fullText;
@@ -450,23 +583,22 @@ export class AcpWorkerPlugin implements WorkerPlugin {
             sendError(id, -32001, norm.escapeError);
             return;
           }
-          const symErr = await verifyNoSymlinkEscape(input.workspace.path, norm.absPath);
-          if (symErr) {
-            permissionDenials.push(symErr);
-            sendError(id, -32001, symErr);
-            return;
-          }
-          const denyMatch = (ctx.trust?.deny_paths ?? []).find((pat) =>
-            matchesProtectedPath(norm.relPath, pat)
-          );
-          if (denyMatch) {
-            const reason = `Trust deny_paths violation: "${norm.relPath}" matches "${denyMatch}"`;
+          let safeTarget: { absPath: string; relPath: string };
+          try {
+            safeTarget = await assertSafeWorkspacePath(input.workspace.path, norm.relPath, {
+              mode: "write",
+              blockGit: true,
+              enforceDenyPaths: true,
+              denyPaths: ctx.trust?.deny_paths,
+            });
+          } catch (secErr) {
+            const reason = secErr instanceof Error ? secErr.message : String(secErr);
             permissionDenials.push(reason);
             sendError(id, -32001, reason);
             return;
           }
-          await fs.mkdir(path.dirname(norm.absPath), { recursive: true });
-          await fs.writeFile(norm.absPath, String(params.content ?? ""), "utf8");
+          await fs.mkdir(path.dirname(safeTarget.absPath), { recursive: true });
+          await fs.writeFile(safeTarget.absPath, String(params.content ?? ""), "utf8");
           sendResponse(id, {});
           return;
         }
@@ -522,6 +654,16 @@ export class AcpWorkerPlugin implements WorkerPlugin {
     let buffer = "";
     child.stdout.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
+      if (buffer.length > MAX_STDOUT_BUF_BYTES) {
+        buffer = "";
+        rejectAllPending(new Error(`ACP agent "${this.name}" exceeded maximum stdout buffer size`));
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        return;
+      }
       let nlIdx: number;
       while ((nlIdx = buffer.indexOf("\n")) !== -1) {
         const line = buffer.slice(0, nlIdx).trim();
@@ -661,7 +803,9 @@ export class AcpWorkerPlugin implements WorkerPlugin {
 
       const rawOutput = (assistantChunks.join("").trim() || promptRes?.output || "").trim();
       const summary = rawOutput ? rawOutput.slice(0, 240) : `${this.name} (ACP) completed ${input.issue.id}`;
-      const changes = readOnly ? [] : await collectGitChanges(input.workspace.path);
+      const changes = readOnly
+        ? []
+        : await collectGitChanges(input.workspace.path, input.workspace.baseCommitSha);
 
       if (!readOnly && changes.length === 0 && permissionDenials.length > 0) {
         throw new Error(
@@ -683,8 +827,18 @@ export class AcpWorkerPlugin implements WorkerPlugin {
       } catch {
         // ignore
       }
-      if (!child.killed) {
+      if (!child.killed && child.exitCode === null) {
         child.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (!child.killed && child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 1500);
+        killTimer.unref?.();
       }
     }
   }

@@ -63,12 +63,17 @@ export async function collectWorkspaceContext(
 
   const allPaths: string[] = [];
 
+const SENSITIVE_CONTEXT_FILE_RE =
+  /(?:^|\/)(?:\.env(?:\..+)?|\.npmrc|\.netrc|id_rsa|id_ed25519|.*\.(?:pem|key|p12|pfx|keystore))$/i;
+
   async function walk(dir: string, relBase: string): Promise<void> {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
       if (IGNORED_DIRS.has(entry.name)) continue;
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
       if (excludePrefixes.some((p) => rel === p || rel.startsWith(p + "/"))) continue;
+      if (SENSITIVE_CONTEXT_FILE_RE.test(rel)) continue;
 
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -151,6 +156,34 @@ export function isLiveModel(model: string | undefined, baseUrl?: string): boolea
   return false;
 }
 
+const OFFICIAL_PROVIDER_HOSTS: Record<"anthropic" | "openai" | "gemini", Set<string>> = {
+  anthropic: new Set(["api.anthropic.com"]),
+  openai: new Set(["api.openai.com"]),
+  gemini: new Set(["generativelanguage.googleapis.com"]),
+};
+
+function canForwardDefaultKeyToBaseUrl(
+  provider: "anthropic" | "openai" | "gemini",
+  baseUrl: string | undefined
+): boolean {
+  if (!baseUrl) return true;
+  if (process.env.FFIMPL_ALLOW_CUSTOM_BASE_URL_KEYS === "true") return true;
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "host.docker.internal"
+    ) {
+      return true;
+    }
+    return OFFICIAL_PROVIDER_HOSTS[provider].has(host);
+  } catch {
+    return false;
+  }
+}
+
 export function resolveProviderCredentials(model: string, baseUrl?: string): {
   provider: "anthropic" | "openai" | "gemini";
   apiModel: string;
@@ -160,11 +193,12 @@ export function resolveProviderCredentials(model: string, baseUrl?: string): {
 } {
   if (model.startsWith("anthropic/")) {
     const base = (baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/$/, "");
+    const allowKey = canForwardDefaultKeyToBaseUrl("anthropic", baseUrl);
     return {
       provider: "anthropic",
       apiModel: model.slice("anthropic/".length),
       endpoint: `${base}/v1/messages`,
-      apiKey: process.env.ANTHROPIC_API_KEY,
+      apiKey: allowKey ? process.env.ANTHROPIC_API_KEY : undefined,
       envVar: "ANTHROPIC_API_KEY",
     };
   }
@@ -176,11 +210,12 @@ export function resolveProviderCredentials(model: string, baseUrl?: string): {
       process.env.GEMINI_BASE_URL ??
       "https://generativelanguage.googleapis.com"
     ).replace(/\/$/, "");
+    const allowKey = canForwardDefaultKeyToBaseUrl("gemini", baseUrl);
     return {
       provider: "gemini",
       apiModel,
-      endpoint: `${base}/v1beta/models/${apiModel}:generateContent`,
-      apiKey: process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY,
+      endpoint: `${base}/v1beta/models/${encodeURIComponent(apiModel)}:generateContent`,
+      apiKey: allowKey ? process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY : undefined,
       envVar: "GEMINI_API_KEY",
     };
   }
@@ -192,30 +227,40 @@ export function resolveProviderCredentials(model: string, baseUrl?: string): {
       ? model.slice("openai-compat/".length)
       : model;
   const base = (baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/$/, "");
+  const allowKey = canForwardDefaultKeyToBaseUrl("openai", baseUrl);
   return {
     provider: "openai",
     apiModel,
     endpoint: base.endsWith("/chat/completions") ? base : `${base}/chat/completions`,
-    apiKey: process.env.OPENAI_API_KEY,
+    apiKey: allowKey ? process.env.OPENAI_API_KEY : undefined,
     envVar: "OPENAI_API_KEY",
   };
 }
 
 /**
  * Extracts a JSON object even if an LLM wraps it in markdown code fences or prose.
+ * Prefers the LAST valid fenced JSON block (preventing prompt-injected code quotes from hijacking verdicts).
  */
 export function extractJsonObject<T>(rawText: string): T {
   const trimmed = rawText.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = (fenced ? fenced[1] : trimmed).trim();
+  const fencedMatches = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let i = fencedMatches.length - 1; i >= 0; i -= 1) {
+    const block = (fencedMatches[i]?.[1] ?? "").trim();
+    if (!block) continue;
+    try {
+      return JSON.parse(block) as T;
+    } catch {
+      // try earlier fenced block
+    }
+  }
 
   try {
-    return JSON.parse(candidate) as T;
+    return JSON.parse(trimmed) as T;
   } catch {
-    const firstBrace = candidate.indexOf("{");
-    const lastBrace = candidate.lastIndexOf("}");
+    const firstBrace = trimmed.indexOf("{");
+    const lastBrace = trimmed.lastIndexOf("}");
     if (firstBrace >= 0 && lastBrace > firstBrace) {
-      return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T;
+      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as T;
     }
     throw new Error(`Model did not return valid JSON. Raw output: ${trimmed.slice(0, 300)}`);
   }
@@ -265,10 +310,11 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
     inputTokens = json.usage?.input_tokens ?? 0;
     outputTokens = json.usage?.output_tokens ?? 0;
   } else if (creds.provider === "gemini") {
-    const url = apiKey ? `${creds.endpoint}?key=${encodeURIComponent(apiKey)}` : creds.endpoint;
-    const res = await fetch(url, {
+    const geminiHeaders: Record<string, string> = { "content-type": "application/json" };
+    if (apiKey) geminiHeaders["x-goog-api-key"] = apiKey;
+    const res = await fetch(creds.endpoint, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: geminiHeaders,
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: options.system }] },
         contents: [{ role: "user", parts: [{ text: options.prompt }] }],

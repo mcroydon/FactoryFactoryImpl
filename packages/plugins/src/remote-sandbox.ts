@@ -137,6 +137,11 @@ export async function runInRemoteSandbox(
   }
 
   const tokenEnv = sandbox.token_env ?? defaultTokenEnvForProvider(sandbox.plugin);
+  if (!/^(?:FFIMPL_SANDBOX_|CLOUDFLARE_SANDBOX_|E2B_|MODAL_)[A-Z0-9_]*$/.test(tokenEnv)) {
+    throw new Error(
+      `Security violation: sandbox.token_env "${tokenEnv}" is not an allowed sandbox token variable name (must start with FFIMPL_SANDBOX_, CLOUDFLARE_SANDBOX_, E2B_, or MODAL_).`
+    );
+  }
   const token = process.env[tokenEnv];
   const effectiveTimeout = sandbox.timeout_ms ?? timeoutMs;
   const files = await collectWorkspaceSnapshot(workspace.path);

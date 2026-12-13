@@ -16,6 +16,7 @@ import {
   RepoConfig,
   RepoPlugin,
   SandboxConfig,
+  scrubHostEnv,
   SkillDocument,
   TargetConfig,
   TargetPlugin,
@@ -52,6 +53,35 @@ export interface RpcPluginDescriptor {
  *   -> {"jsonrpc":"2.0","id":1,"method":"gate.evaluate","params":{...}}\n
  *   <- {"jsonrpc":"2.0","id":1,"result":{"passed":true,"reason":"ok"}}\n
  */
+function splitCommandArgs(command: string): string[] {
+  const args: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current) {
+        args.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current) args.push(current);
+  return args;
+}
+
+const MAX_RPC_STDIO_BYTES = 16 * 1024 * 1024;
+
 export async function callStdioRpc<TResult>(
   command: string,
   method: string,
@@ -60,32 +90,67 @@ export async function callStdioRpc<TResult>(
   extraEnv: Record<string, string> = {},
   timeoutMs = 30_000
 ): Promise<TResult> {
+  const argv = splitCommandArgs(command.trim());
+  if (argv.length === 0) {
+    throw new Error(`RPC plugin command is empty for method "${method}"`);
+  }
+  const [bin, ...args] = argv;
   return new Promise<TResult>((resolve, reject) => {
-    const child = spawn(command, {
+    const baseEnv = scrubHostEnv(process.env);
+    const child = spawn(bin!, args, {
       cwd,
-      shell: true,
-      env: { ...process.env, ...extraEnv },
+      shell: false,
+      env: { ...baseEnv, ...extraEnv },
       stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    child.stdin.on("error", () => {
+      // Prevent unhandled EPIPE on early child exit
     });
 
     let stdout = "";
     let stderr = "";
+    let settled = false;
     const timer = setTimeout(() => {
-      child.kill("SIGTERM");
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (!child.killed && child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 1500);
+        killTimer.unref?.();
+      } catch {
+        // ignore
+      }
       reject(new Error(`RPC plugin \`${command}\` (${method}) timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
+      if (stdout.length < MAX_RPC_STDIO_BYTES) {
+        stdout += chunk.toString("utf8").slice(0, MAX_RPC_STDIO_BYTES - stdout.length);
+      }
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
+      if (stderr.length < MAX_RPC_STDIO_BYTES) {
+        stderr += chunk.toString("utf8").slice(0, MAX_RPC_STDIO_BYTES - stderr.length);
+      }
     });
     child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       reject(err);
     });
     child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       if (code !== 0) {
         reject(new Error(`RPC plugin \`${command}\` (${method}) exited ${code}: ${stderr.trim()}`));

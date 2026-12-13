@@ -5,6 +5,7 @@ import {
   createEmptyState,
   FactoryState,
   HistoricalOutcome,
+  PendingReviewRecord,
   StateStore,
 } from "@ffimpl/core";
 
@@ -145,6 +146,31 @@ export class FileStateStore implements StateStore {
       st.scoutedTitles = [...seen].slice(-200);
       st.updatedAt = new Date().toISOString();
       await this.writeDisk(st);
+    });
+  }
+
+  async savePendingReview(factoryName: string, record: PendingReviewRecord): Promise<void> {
+    return this.withLock(async () => {
+      const st = await this.readDisk(factoryName);
+      st.pendingReviews = { ...(st.pendingReviews ?? {}), [record.issueId]: record };
+      st.updatedAt = new Date().toISOString();
+      await this.writeDisk(st);
+    });
+  }
+
+  async getPendingReview(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined> {
+    const st = await this.load(factoryName);
+    return st.pendingReviews?.[issueId];
+  }
+
+  async clearPendingReview(factoryName: string, issueId: string): Promise<void> {
+    return this.withLock(async () => {
+      const st = await this.readDisk(factoryName);
+      if (st.pendingReviews && issueId in st.pendingReviews) {
+        delete st.pendingReviews[issueId];
+        st.updatedAt = new Date().toISOString();
+        await this.writeDisk(st);
+      }
     });
   }
 }

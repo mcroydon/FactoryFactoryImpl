@@ -20,6 +20,21 @@ export interface ApprovalRecord {
   approvedBy: string;
   approvedAt: string;
   note?: string;
+  /** Optional commit SHA binding so stale approvals cannot approve unreviewed V2 code */
+  commitSha?: string;
+}
+
+export interface PendingReviewRecord {
+  issueId: string;
+  workspaceId: string;
+  branch: string;
+  workspacePath: string;
+  isolated: boolean;
+  workspaceMode?: "worktree" | "clone";
+  baseCommitSha?: string;
+  stageIndex: number;
+  gateId: string;
+  pausedAt: string;
 }
 
 export interface HistoricalOutcome {
@@ -50,6 +65,8 @@ export interface FactoryState {
   lastScoutAt?: string;
   /** Lowercased/normalized titles previously proposed by `scout` (anti-churn memory) */
   scoutedTitles?: string[];
+  /** Preserved workspaces paused at a pre-deploy `human` gate so post-approval runs land exact reviewed code */
+  pendingReviews?: Record<string, PendingReviewRecord>;
 }
 
 export interface StateStore {
@@ -60,6 +77,9 @@ export interface StateStore {
   hasApproval(factoryName: string, issueId: string, gateId?: string): Promise<boolean>;
   recordOutcome(factoryName: string, outcome: HistoricalOutcome): Promise<void>;
   recordScoutRun?(factoryName: string, titles: string[], ranAt?: string): Promise<void>;
+  savePendingReview?(factoryName: string, record: PendingReviewRecord): Promise<void>;
+  getPendingReview?(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined>;
+  clearPendingReview?(factoryName: string, issueId: string): Promise<void>;
 }
 
 export function createEmptyState(factoryName: string): FactoryState {
@@ -188,5 +208,24 @@ export class MemoryStateStore implements StateStore {
     }
     st.scoutedTitles = [...seen].slice(-200);
     st.updatedAt = new Date().toISOString();
+  }
+
+  async savePendingReview(factoryName: string, record: PendingReviewRecord): Promise<void> {
+    const st = await this.load(factoryName);
+    st.pendingReviews = { ...(st.pendingReviews ?? {}), [record.issueId]: record };
+    st.updatedAt = new Date().toISOString();
+  }
+
+  async getPendingReview(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined> {
+    const st = await this.load(factoryName);
+    return st.pendingReviews?.[issueId];
+  }
+
+  async clearPendingReview(factoryName: string, issueId: string): Promise<void> {
+    const st = await this.load(factoryName);
+    if (st.pendingReviews && issueId in st.pendingReviews) {
+      delete st.pendingReviews[issueId];
+      st.updatedAt = new Date().toISOString();
+    }
   }
 }

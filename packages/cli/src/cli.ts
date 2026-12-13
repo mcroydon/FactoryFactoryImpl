@@ -91,7 +91,10 @@ async function resolveConfigFile(targetArg?: string): Promise<{ filePath: string
   throw new ConfigNotFoundError(resolved);
 }
 
-export async function loadFactoryConfig(targetArg?: string): Promise<{
+export async function loadFactoryConfig(
+  targetArg?: string,
+  options: { trustConfig?: boolean } = {}
+): Promise<{
   config: FactoryConfig;
   filePath: string;
   baseDir: string;
@@ -102,6 +105,13 @@ export async function loadFactoryConfig(targetArg?: string): Promise<{
   const ext = path.extname(filePath).toLowerCase();
 
   if (ext === ".ts" || ext === ".mjs" || ext === ".js") {
+    const trustConfig =
+      options.trustConfig === true || process.env.FFIMPL_TRUST_CONFIG === "true";
+    if (!trustConfig) {
+      throw new Error(
+        `Security violation: refusing to execute JS/TS factory config "${filePath}" without explicit opt-in. Pass \`--trust-config\` (or set \`FFIMPL_TRUST_CONFIG=true\`) only for trusted repositories.`
+      );
+    }
     const mod = (await import(pathToFileURL(filePath).href)) as { default?: unknown; factory?: unknown };
     const raw = mod.default ?? mod.factory;
     const { config } = parseFactoryObject(raw);
@@ -541,7 +551,12 @@ async function hasBinary(bin: string): Promise<boolean> {
   }
 }
 
-async function runDoctor(config: FactoryConfig, filePath: string, baseDir: string): Promise<boolean> {
+async function runDoctor(
+  config: FactoryConfig,
+  filePath: string,
+  baseDir: string,
+  trustConfig = false
+): Promise<boolean> {
   const checks: Array<{ ok: boolean; label: string; detail: string }> = [];
 
   const gitOk = await hasBinary("git");
@@ -551,8 +566,18 @@ async function runDoctor(config: FactoryConfig, filePath: string, baseDir: strin
     detail: gitOk ? "found in PATH" : "missing — install git",
   });
 
-  // Check external plugins (ESM/npm modules + JSON-RPC executables)
+  // Check external plugins (ESM/npm modules + JSON-RPC executables) — only probe/import when explicitly trusted
+  const allowExternalPlugins =
+    trustConfig || process.env.FFIMPL_TRUST_CONFIG === "true";
   for (const ext of config.plugins ?? []) {
+    if (!allowExternalPlugins) {
+      checks.push({
+        ok: true,
+        label: `plugin (${ext.name ?? ext.module ?? ext.command})`,
+        detail: `external plugin execution skipped during doctor (pass --trust-config to probe)`,
+      });
+      continue;
+    }
     if (ext.module) {
       const tmpReg = createDefaultPluginRegistry();
       try {
@@ -1045,9 +1070,11 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "doctor") {
+    const trustConfig =
+      Boolean(flags["trust-config"]) || process.env.FFIMPL_TRUST_CONFIG === "true";
     try {
-      const { config, filePath, baseDir } = await loadFactoryConfig(positional[0]);
-      const ok = await runDoctor(config, filePath, baseDir);
+      const { config, filePath, baseDir } = await loadFactoryConfig(positional[0], { trustConfig });
+      const ok = await runDoctor(config, filePath, baseDir, trustConfig);
       if (!ok) process.exit(1);
     } catch (err) {
       if (err instanceof ConfigNotFoundError) {
@@ -1066,13 +1093,25 @@ async function main(): Promise<void> {
     );
   }
 
+  const trustConfig =
+    Boolean(flags["trust-config"]) || process.env.FFIMPL_TRUST_CONFIG === "true";
   const configPathArg = cmd === "merge" ? positional[1] : positional[0];
-  const { config: rawConfig, filePath, baseDir, sourceFormat, ofsWarnings } = await loadFactoryConfig(configPathArg);
+  const { config: rawConfig, filePath, baseDir, sourceFormat, ofsWarnings } =
+    await loadFactoryConfig(configPathArg, { trustConfig });
   const { config, activeOverrides } = applyCliConfigOverrides(rawConfig, flags);
   const issueIds = parseIssueIdsFlag(flags.issue);
 
   const registry = createDefaultPluginRegistry();
-  await loadExternalPlugins(config, registry, baseDir);
+  const isReadOnlyInspectCmd = cmd === "graph" || cmd === "plan" || cmd === "status";
+  if ((config.plugins ?? []).length > 0) {
+    if (trustConfig) {
+      await loadExternalPlugins(config, registry, baseDir);
+    } else if (!isReadOnlyInspectCmd) {
+      throw new Error(
+        `Security violation: factory "${config.name}" declares ${(config.plugins ?? []).length} external plugin(s). Pass \`--trust-config\` (or set \`FFIMPL_TRUST_CONFIG=true\`) to load and execute external plugins.`
+      );
+    }
+  }
   const engine = new FactoryEngine(config, registry);
 
   if (cmd === "graph") {

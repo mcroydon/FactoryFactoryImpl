@@ -168,7 +168,9 @@ export async function runAgentToolLoop(
           `Worker "${input.workerId}" references unknown MCP server "${serverName}". Define it under top-level \`mcp_servers:\`.`
         );
       }
-      const client = new McpStdioClient(serverName, serverCfg, ctx.baseDir);
+      const client = new McpStdioClient(serverName, serverCfg, input.workspace.path, {
+        scrubEnv: ctx.trust?.scrub_host_env !== false,
+      });
       await client.connect();
       mcpClients.push(client);
 
@@ -179,7 +181,7 @@ export async function runAgentToolLoop(
           name: namespaced,
           description: `[MCP:${serverName}] ${tool.description ?? tool.name}`,
           inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
-          execute: async (args) => client.callTool(tool.name, args),
+          execute: async (args) => (await client.callTool(tool.name, args)).slice(0, 24_000),
         });
       }
     }
@@ -365,10 +367,11 @@ async function callProviderTurn(
   }
 
   if (provider === "gemini") {
-    const url = apiKey ? `${endpoint}?key=${encodeURIComponent(apiKey)}` : endpoint;
-    const res = await fetch(url, {
+    const geminiHeaders: Record<string, string> = { "content-type": "application/json" };
+    if (apiKey) geminiHeaders["x-goog-api-key"] = apiKey;
+    const res = await fetch(endpoint, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: geminiHeaders,
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents: messages,
@@ -448,11 +451,24 @@ async function callProviderTurn(
     usage?: { prompt_tokens?: number; completion_tokens?: number };
   };
   const msg = json.choices?.[0]?.message ?? { role: "assistant", content: "" };
-  const toolCalls: NormalizedToolCall[] = (msg.tool_calls ?? []).map((tc) => ({
-    id: tc.id,
-    name: tc.function.name,
-    args: tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {},
-  }));
+  const toolCalls: NormalizedToolCall[] = (msg.tool_calls ?? []).map((tc) => {
+    let parsedArgs: Record<string, unknown> = {};
+    if (tc.function.arguments) {
+      try {
+        const parsed = JSON.parse(tc.function.arguments) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          parsedArgs = parsed as Record<string, unknown>;
+        }
+      } catch {
+        parsedArgs = { __parseError: "Invalid JSON tool arguments" };
+      }
+    }
+    return {
+      id: tc.id,
+      name: tc.function.name,
+      args: parsedArgs,
+    };
+  });
   return {
     text: msg.content ?? "",
     toolCalls,

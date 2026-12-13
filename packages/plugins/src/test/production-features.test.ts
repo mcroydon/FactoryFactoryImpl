@@ -91,10 +91,12 @@ describe("@ffimpl/plugins (leases, llm-judge, digital twins, async Slack/PR appr
       const pausedRun = await engine.run({ baseDir: tmpDir, stateStore, ownerId: "worker-2" });
       assert.equal(pausedRun.outcomes.length, 1);
       assert.equal(pausedRun.outcomes[0].finalStatus, "in_review");
+      assert.ok(pausedRun.totalCostUsd > 0);
       assert.equal(slackMessages.length, 1);
       assert.ok(slackMessages[0].includes("ISS-50"));
 
-      // 2. Record async approval (same as `ffimpl approve ISS-50`) -> next run resumes & ships!
+      // 2. Record async approval (same as `ffimpl approve ISS-50`) -> next run resumes on the EXACT preserved worktree
+      //    without re-running the coding agent (F-31) & ships the reviewed code!
       await stateStore.recordApproval("approval-factory", {
         issueId: "ISS-50",
         gateId: "*",
@@ -106,7 +108,12 @@ describe("@ffimpl/plugins (leases, llm-judge, digital twins, async Slack/PR appr
       assert.equal(resumedRun.outcomes.length, 1);
       assert.equal(resumedRun.outcomes[0].finalStatus, "done");
       assert.equal(resumedRun.releases.length, 1);
-      assert.ok(resumedRun.totalCostUsd > 0);
+      assert.equal(resumedRun.totalCostUsd, 0, "resumed human-approved run must not re-run coding agent");
+      assert.equal(
+        resumedRun.events.some((e) => e.type === "factory.worker.completed"),
+        false,
+        "resumed run must ship reviewed worktree directly without re-invoking coder"
+      );
     } finally {
       globalThis.fetch = originalFetch;
       await fs.rm(tmpDir, { recursive: true, force: true });

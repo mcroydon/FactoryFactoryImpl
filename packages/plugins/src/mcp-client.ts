@@ -1,5 +1,5 @@
 import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { McpServerConfig } from "@ffimpl/core";
+import { McpServerConfig, scrubHostEnv } from "@ffimpl/core";
 
 export interface McpToolDefinition {
   name: string;
@@ -13,6 +13,9 @@ interface PendingRequest {
   timer: NodeJS.Timeout;
 }
 
+const MAX_STDIO_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_STDERR_TAIL_BYTES = 8 * 1024;
+
 /**
  * Lightweight, zero-dependency Model Context Protocol (MCP) Stdio Client.
  *
@@ -24,24 +27,51 @@ interface PendingRequest {
 export class McpStdioClient {
   private child?: ChildProcessWithoutNullStreams;
   private buffer = "";
+  private stderrTail = "";
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly scrubEnv: boolean;
 
   constructor(
     public readonly serverName: string,
     private readonly config: McpServerConfig,
-    private readonly cwd: string
-  ) {}
+    private readonly cwd: string,
+    options: { scrubEnv?: boolean } = {}
+  ) {
+    this.scrubEnv = options.scrubEnv !== false;
+  }
 
   async connect(timeoutMs = 15_000): Promise<void> {
+    const baseEnv = this.scrubEnv ? scrubHostEnv(process.env) : { ...process.env };
     this.child = spawn(this.config.command, this.config.args ?? [], {
       cwd: this.cwd,
-      env: { ...process.env, ...(this.config.env ?? {}) },
+      env: { ...baseEnv, ...(this.config.env ?? {}) },
       stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.child.stdin.on("error", () => {
+      // Prevent unhandled EPIPE if MCP server exits before write completes
+    });
+
+    // Always drain stderr (bounded tail) so verbose MCP servers cannot deadlock the pipe buffer
+    this.child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-MAX_STDERR_TAIL_BYTES);
     });
 
     this.child.stdout.on("data", (chunk: Buffer) => {
       this.buffer += chunk.toString("utf8");
+      if (this.buffer.length > MAX_STDIO_BUFFER_BYTES) {
+        this.buffer = "";
+        this.rejectAll(
+          new Error(`MCP server "${this.serverName}" exceeded maximum stdout buffer size`)
+        );
+        try {
+          this.child?.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        return;
+      }
       let newlineIdx: number;
       while ((newlineIdx = this.buffer.indexOf("\n")) >= 0) {
         const line = this.buffer.slice(0, newlineIdx).trim();
@@ -57,7 +87,12 @@ export class McpStdioClient {
 
     this.child.on("close", (code) => {
       if (this.pending.size > 0) {
-        this.rejectAll(new Error(`MCP server "${this.serverName}" exited unexpectedly (code ${code ?? "null"})`));
+        const tail = this.stderrTail.trim().slice(-300);
+        this.rejectAll(
+          new Error(
+            `MCP server "${this.serverName}" exited unexpectedly (code ${code ?? "null"})${tail ? ` — ${tail}` : ""}`
+          )
+        );
       }
     });
 
@@ -66,7 +101,7 @@ export class McpStdioClient {
       {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "ffimpl", version: "0.1.0" },
+        clientInfo: { name: "ffimpl", version: "0.3.4" },
       },
       timeoutMs
     );
@@ -90,21 +125,32 @@ export class McpStdioClient {
       .join("\n");
 
     if (result.isError) {
-      throw new Error(`MCP tool "${this.serverName}/${name}" returned error: ${text}`);
+      throw new Error(`MCP tool "${this.serverName}/${name}" returned error: ${text.slice(0, 2000)}`);
     }
     return text || JSON.stringify(result);
   }
 
   async close(): Promise<void> {
     this.rejectAll(new Error(`MCP server "${this.serverName}" closed`));
-    if (this.child) {
+    const child = this.child;
+    if (child) {
+      this.child = undefined;
       try {
-        this.child.stdin.end();
-        this.child.kill("SIGTERM");
+        child.stdin.end();
+        child.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (!child.killed && child.exitCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+          }
+        }, 1500);
+        killTimer.unref?.();
       } catch {
         // already exited
       }
-      this.child = undefined;
     }
   }
 
