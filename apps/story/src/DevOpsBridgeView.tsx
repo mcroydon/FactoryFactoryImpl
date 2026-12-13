@@ -1,6 +1,7 @@
 interface DevOpsBridgeViewProps {
   onSelectChapter: (chapterIndex: number) => void;
   onGoToFoundations: () => void;
+  onGoToSecurity: () => void;
 }
 
 interface BridgeRow {
@@ -87,7 +88,11 @@ const PROGRESSION = [
   { ch: "06", idx: 5, level: "L5", discipline: "Outer loop + graph", name: "Closed Loop", added: "run/24h budgets & circuit breakers, swappable plugins, post-merge & outer probes → backlog edge" },
 ];
 
-export function DevOpsBridgeView({ onSelectChapter, onGoToFoundations }: DevOpsBridgeViewProps) {
+export function DevOpsBridgeView({
+  onSelectChapter,
+  onGoToFoundations,
+  onGoToSecurity,
+}: DevOpsBridgeViewProps) {
   return (
     <article className="doc-page">
       <div className="doc-shell">
@@ -251,12 +256,38 @@ npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
         </section>
 
         <section className="doc-section">
-          <h3>4. Running safely on public GitHub repositories</h3>
+          <h3>4. Threat Model &amp; Running Safely on Public Repositories</h3>
           <p className="doc-sub">
             Most first-wave software factories assume a private enterprise repo behind corporate SSO.
-            On a public GitHub repo, any stranger can open issues or post comments—so{" "}
-            <code>ffimpl</code> enforces a declarative <code>trust:</code> boundary by default:
+            On a public repository—or any network-exposed Control Plane—an autonomous factory crosses
+            four hostile trust boundaries (<strong>Network → Control Plane</strong>,{" "}
+            <strong>Public Repo → Engine</strong>, <strong>Compromised Worker → Host</strong>, and{" "}
+            <strong>Untrusted Config → Host CLI</strong>). <code>ffimpl</code> enforces declarative
+            and mechanical defenses across all four by default:
           </p>
+
+          <div className="doc-grid">
+            <div className="doc-card">
+              <h4>Mechanical Sandbox &amp; Git Isolation</h4>
+              <p>
+                Non-root containers (<code>--network none --read-only --cap-drop=ALL</code>),{" "}
+                <code>--separate-git-dir</code> with read-only <code>.git</code> masking, allowlist{" "}
+                <code>scrubHostEnv()</code>, symlink-safe <code>realpath</code>/<code>lstat</code>{" "}
+                checks, and immutable <code>baseCommitSha</code> diffs so worker-created commits can
+                never bypass <code>deny_paths</code>.
+              </p>
+            </div>
+            <div className="doc-card">
+              <h4>Fail-Closed Auth, Merges &amp; Configs</h4>
+              <p>
+                Empty <code>authorized_actors</code> fails closed, pinned <code>--trust-proxy</code>{" "}
+                + Cloudflare Access RS256 JWKS, per-session CSRF &amp; rate limits, same-repo
+                SHA-bound PR merges (blocking fork PR hijacks), env-based{" "}
+                <code>GIT_CONFIG_COUNT</code> auth with secret redaction, and explicit{" "}
+                <code>--trust-config</code> opt-in for JS/TS configs and external plugins.
+              </p>
+            </div>
+          </div>
 
           <pre className="doc-code-block">{`trust:
   authorized_actors: [your-github-handle]       # Explicit allowlist for triggers, /approve & Control Plane
@@ -288,18 +319,36 @@ scout:
   cooldown_minutes: 60`}</pre>
 
           <p className="doc-sub">
-            Pair <code>trust:</code> with ephemeral env-based git auth (<code>ffimpl</code> never puts tokens
-            in CLI args or <code>.git/config</code>), non-root hardened container sandboxes (<code>docker</code>,
-            rootless <code>podman</code>, or macOS <code>apple-container</code> with <code>--separate-git-dir</code>{" "}
-            read-only <code>.git</code> masking and <code>--network none --cap-drop=ALL</code>), explicit opt-in flags
-            (<code>--trust-config</code>, pinned <code>--trust-proxy</code>), Draft PR targets (<code>draft: true</code>,{" "}
-            <code>auto_merge: false</code>, <code>scout.mode: propose</code>),
-            and GitHub branch protection on <code>main</code> so an untrusted prompt can never merge code or
-            exfiltrate secrets. When supervising locally, you can dial autonomy, budgets, targeting, or models via
-            runtime CLI flags (<code>--auto-merge</code>, <code>--scout-mode auto</code>, <code>--max-cost</code>,{" "}
-            <code>--concurrency</code>, <code>--issue</code>, <code>--model</code>, <code>--keep-sandbox</code>)
-            without committing riskier defaults—and CLI overrides never relax <code>trust:</code>.
+            Pair <code>trust:</code> with Draft PR targets (<code>draft: true</code>,{" "}
+            <code>auto_merge: false</code>, <code>scout.mode: propose</code>) and GitHub branch
+            protection on <code>main</code> so an untrusted prompt can never merge code or exfiltrate
+            secrets. When supervising locally, you can dial autonomy, budgets, targeting, or models
+            via runtime CLI flags (<code>--auto-merge</code>, <code>--scout-mode auto</code>,{" "}
+            <code>--max-cost</code>, <code>--concurrency</code>, <code>--issue</code>,{" "}
+            <code>--model</code>, <code>--keep-sandbox</code>) without committing riskier defaults—and
+            CLI overrides never relax <code>trust:</code>.
           </p>
+
+          <div className="sec-bridge-cta">
+            <div>
+              <strong>Want to inspect all 12 real-world attack vectors &amp; mechanical defenses?</strong>
+              <span>
+                Explore the interactive 4-boundary Threat Model Explorer &amp; fail-closed opt-in matrix
+                (or read{" "}
+                <a
+                  href="https://github.com/mcroydon/FactoryFactoryImpl/blob/main/SECURITY.md"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  SECURITY.md
+                </a>
+                ).
+              </span>
+            </div>
+            <button type="button" className="doc-primary-btn" onClick={onGoToSecurity}>
+              Open Security &amp; Trust Explorer →
+            </button>
+          </div>
         </section>
 
         <footer className="doc-footer">

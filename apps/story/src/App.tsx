@@ -16,6 +16,7 @@ import { CHAPTERS } from "./chapters";
 import { ConfigDiffPane } from "./ConfigDiffPane";
 import { DevOpsBridgeView } from "./DevOpsBridgeView";
 import { FoundationsView } from "./FoundationsView";
+import { SecurityView } from "./SecurityView";
 import { ToolsView } from "./ToolsView";
 import {
   analyzeSafeguards,
@@ -33,6 +34,7 @@ type StoryView =
   | { kind: "foundations" }
   | { kind: "chapter"; index: number }
   | { kind: "bridge" }
+  | { kind: "security" }
   | { kind: "tools" };
 
 function loadInitialState(): {
@@ -53,6 +55,9 @@ function loadInitialState(): {
   }
   if (decoded.view === "bridge") {
     return { view: { kind: "bridge" }, chaos: {}, hasCustomSpec: false };
+  }
+  if (decoded.view === "security") {
+    return { view: { kind: "security" }, chaos: {}, hasCustomSpec: false };
   }
   if (decoded.view === "tools") {
     return { view: { kind: "tools" }, chaos: {}, hasCustomSpec: false };
@@ -606,6 +611,18 @@ export function App() {
 
           <button
             type="button"
+            className={`chapter-tab ${view.kind === "security" ? "active" : ""}`}
+            onClick={() => {
+              setView({ kind: "security" });
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            <span className="ch-num">🛡</span>
+            <span className="ch-name">Security</span>
+          </button>
+
+          <button
+            type="button"
             className={`chapter-tab ${view.kind === "tools" ? "active" : ""}`}
             onClick={() => {
               setView({ kind: "tools" });
@@ -664,6 +681,20 @@ export function App() {
             setView({ kind: "foundations" });
             window.scrollTo({ top: 0, behavior: "smooth" });
           }}
+          onGoToSecurity={() => {
+            setView({ kind: "security" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
+      )}
+
+      {view.kind === "security" && (
+        <SecurityView
+          onGoToBridge={() => {
+            setView({ kind: "bridge" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          onSelectChapter={selectChapter}
         />
       )}
 
