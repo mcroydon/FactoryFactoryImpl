@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, createPublicKey, createVerify, randomBytes, timingSafeEqual } from "node:crypto";
 import type http from "node:http";
 
 export interface GitHubOAuthConfig {
@@ -7,13 +7,37 @@ export interface GitHubOAuthConfig {
   publicUrl?: string;
 }
 
+export interface CloudflareAccessConfig {
+  /** Cloudflare Access team domain, e.g. `myteam.cloudflareaccess.com` */
+  teamDomain: string;
+  /** Cloudflare Access application Audience (AUD) tag */
+  aud: string;
+  /** Optional JWKS fetcher override (used by tests) */
+  jwksFetcher?: (url: string) => Promise<{ keys: Array<Record<string, unknown>> }>;
+}
+
 export interface ServerAuthOptions {
   host: string;
   authToken?: string;
-  trustProxy?: boolean;
+  /**
+   * Pinned reverse-proxy identity provider/header:
+   * `"cloudflare"` | `"tailscale"` | `"oauth2-proxy"` | `"x-forwarded-user"` | `"x-webauth-user"` | `"header:<name>"`.
+   * Bare boolean `true` is rejected unless `trustProxyHeader` is explicitly provided.
+   */
+  trustProxy?: boolean | string;
+  /** Explicit header name when pinning a custom reverse proxy header */
+  trustProxyHeader?: string;
+  /** Allowed proxy peer IPs or IPv4 CIDRs (defaults to loopback `["127.0.0.1", "::1"]`) */
+  trustedProxies?: string[];
+  /** Optional Cloudflare Access JWT verification (`Cf-Access-Jwt-Assertion` RS256 JWKS check) */
+  cloudflareAccess?: CloudflareAccessConfig;
   githubOAuth?: GitHubOAuthConfig;
   authorizedActors?: string[];
   webhookSecret?: string;
+  /** Explicitly permit unauthenticated read-only access on non-loopback hosts (default: false) */
+  allowAnonymousRead?: boolean;
+  /** Session cookie lifetime in seconds (default: 86400 = 24h) */
+  sessionTtlSeconds?: number;
   /** Optional deterministic secret for signing session cookies; defaults to derived/random secret */
   sessionSecret?: string;
 }
@@ -25,6 +49,8 @@ export interface AuthSession {
   method: "loopback" | "token" | "cookie" | "proxy" | "none";
   authRequired: boolean;
   reason?: string;
+  /** Unix epoch seconds when a cookie session expires */
+  exp?: number;
 }
 
 export interface WebhookTriggerResult {
@@ -35,11 +61,132 @@ export interface WebhookTriggerResult {
 }
 
 export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase();
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return h === "127.0.0.1" || h === "localhost" || h === "::1";
 }
 
-function safeEqualString(a: string, b: string): boolean {
+export function normalizeRemoteIp(addr: string | undefined): string {
+  if (!addr) return "";
+  const trimmed = addr.trim().toLowerCase();
+  if (trimmed.startsWith("::ffff:")) {
+    return trimmed.slice("::ffff:".length);
+  }
+  return trimmed;
+}
+
+export function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  const ip = normalizeRemoteIp(addr);
+  return ip === "127.0.0.1" || ip === "::1";
+}
+
+export function isValidLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i.test(hostHeader.trim());
+}
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let val = 0;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    val = (val << 8) | n;
+  }
+  return val >>> 0;
+}
+
+export function isTrustedProxyIp(remoteAddress: string | undefined, trustedProxies: string[]): boolean {
+  const ip = normalizeRemoteIp(remoteAddress);
+  if (!ip) return false;
+  const ipInt = ipv4ToInt(ip);
+
+  for (const rawEntry of trustedProxies) {
+    const entry = normalizeRemoteIp(rawEntry);
+    if (!entry) continue;
+    if (entry === ip) return true;
+    if (entry.includes("/") && ipInt !== null) {
+      const [base, prefixStr] = entry.split("/");
+      const baseInt = ipv4ToInt(base);
+      const prefix = Number(prefixStr);
+      if (baseInt !== null && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+        if ((ipInt & mask) === (baseInt & mask)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface ResolvedProxyConfig {
+  provider: string;
+  headerName: string;
+}
+
+export function resolveTrustProxyConfig(
+  trustProxy?: boolean | string,
+  explicitHeader?: string
+): ResolvedProxyConfig | null {
+  if (!trustProxy && !explicitHeader) return null;
+  if (explicitHeader) {
+    const clean = explicitHeader.trim().toLowerCase();
+    if (!/^[a-z0-9-]+$/.test(clean)) {
+      throw new Error(`Invalid trustProxyHeader "${explicitHeader}".`);
+    }
+    return {
+      provider: typeof trustProxy === "string" ? trustProxy.trim().toLowerCase() : "custom",
+      headerName: clean,
+    };
+  }
+  if (trustProxy === true) {
+    throw new Error(
+      `--trust-proxy requires an explicit provider or header (e.g. --trust-proxy cloudflare, --trust-proxy tailscale, --trust-proxy oauth2-proxy, or --trust-proxy header:x-forwarded-user).`
+    );
+  }
+  const mode = String(trustProxy).trim().toLowerCase();
+  if (mode === "cloudflare" || mode === "cf" || mode === "cf-access") {
+    return { provider: "cloudflare", headerName: "cf-access-authenticated-user-email" };
+  }
+  if (mode === "tailscale") {
+    return { provider: "tailscale", headerName: "tailscale-user-login" };
+  }
+  if (mode === "oauth2-proxy" || mode === "x-forwarded-user") {
+    return { provider: "oauth2-proxy", headerName: "x-forwarded-user" };
+  }
+  if (mode === "x-webauth-user") {
+    return { provider: "webauth", headerName: "x-webauth-user" };
+  }
+  if (mode.startsWith("header:")) {
+    const hdr = mode.slice("header:".length).trim().toLowerCase();
+    if (!/^[a-z0-9-]+$/.test(hdr)) {
+      throw new Error(`Invalid custom proxy header "${hdr}" in --trust-proxy.`);
+    }
+    return { provider: "custom", headerName: hdr };
+  }
+  throw new Error(
+    `Unsupported --trust-proxy mode "${trustProxy}". Use cloudflare | tailscale | oauth2-proxy | x-webauth-user | header:<name>.`
+  );
+}
+
+export function safeParseRequestUrl(reqUrl: string | undefined, host: string): URL | null {
+  const safeHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  try {
+    return new URL(reqUrl ?? "/", `http://${safeHost}`);
+  } catch {
+    return null;
+  }
+}
+
+export function safeDecodeUriComponent(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function safeEqualString(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
@@ -60,48 +207,150 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // Malformed percent-encoding must never crash the server
+      out[k] = v;
+    }
   }
   return out;
 }
 
+/**
+ * Checks whether an actor identity is explicitly authorized.
+ *
+ * Fails CLOSED when `authorizedActors` is missing or empty, and requires an
+ * exact case-insensitive match (no email local-part stripping).
+ */
 export function isActorAuthorized(actor: string, authorizedActors?: string[]): boolean {
-  if (!authorizedActors || authorizedActors.length === 0) return true;
+  if (!authorizedActors || authorizedActors.length === 0) return false;
   const normalized = actor.trim().toLowerCase();
-  const localPart = normalized.includes("@") ? normalized.split("@")[0] : normalized;
-  return authorizedActors.some((allowed) => {
-    const a = allowed.trim().toLowerCase();
-    return a === normalized || a === localPart;
-  });
+  if (!normalized) return false;
+  return authorizedActors.some((allowed) => allowed.trim().toLowerCase() === normalized);
+}
+
+const jwksCache = new Map<string, { expiresAt: number; keys: Array<Record<string, unknown>> }>();
+
+/**
+ * Verifies a Cloudflare Access `Cf-Access-Jwt-Assertion` JWT against the team's JWKS.
+ */
+export async function verifyCloudflareAccessJwt(
+  token: string,
+  config: CloudflareAccessConfig
+): Promise<{ email: string } | null> {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const [hdrB64, payB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(hdrB64, "base64url").toString("utf8")) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== "RS256" || !header.kid) return null;
+
+    const payload = JSON.parse(Buffer.from(payB64, "base64url").toString("utf8")) as {
+      email?: string;
+      sub?: string;
+      iss?: string;
+      aud?: string | string[];
+      exp?: number;
+      nbf?: number;
+    };
+    const now = Math.floor(Date.now() / 1000);
+    if (typeof payload.exp !== "number" || payload.exp <= now) return null;
+    if (typeof payload.nbf === "number" && payload.nbf > now + 60) return null;
+
+    const cleanDomain = config.teamDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    const expectedIss = `https://${cleanDomain}`;
+    if (payload.iss !== expectedIss) return null;
+
+    const audList = Array.isArray(payload.aud)
+      ? payload.aud
+      : typeof payload.aud === "string"
+        ? [payload.aud]
+        : [];
+    if (!audList.includes(config.aud)) return null;
+
+    const certsUrl = `${expectedIss}/cdn-cgi/access/certs`;
+    let cached = jwksCache.get(certsUrl);
+    if (!cached || cached.expiresAt <= Date.now()) {
+      const data = config.jwksFetcher
+        ? await config.jwksFetcher(certsUrl)
+        : ((await (await fetch(certsUrl, { signal: AbortSignal.timeout(5000) })).json()) as {
+            keys?: Array<Record<string, unknown>>;
+          });
+      const keys = Array.isArray(data?.keys) ? data.keys : [];
+      cached = { expiresAt: Date.now() + 5 * 60 * 1000, keys };
+      jwksCache.set(certsUrl, cached);
+    }
+
+    const jwk = cached.keys.find((k) => k.kid === header.kid);
+    if (!jwk) return null;
+
+    const pubKey = createPublicKey({ key: jwk as unknown as import("node:crypto").JsonWebKey, format: "jwk" });
+    const verifier = createVerify("RSA-SHA256");
+    verifier.update(`${hdrB64}.${payB64}`);
+    verifier.end();
+    if (!verifier.verify(pubKey, Buffer.from(sigB64, "base64url"))) return null;
+
+    const email = typeof payload.email === "string" && payload.email.trim() ? payload.email.trim() : null;
+    return email ? { email } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function createServerAuthenticator(options: ServerAuthOptions) {
   const loopback = isLoopbackHost(options.host);
+  const proxyConfig = resolveTrustProxyConfig(options.trustProxy, options.trustProxyHeader);
+  const trustedProxies =
+    options.trustedProxies && options.trustedProxies.length > 0
+      ? options.trustedProxies
+      : ["127.0.0.1", "::1"];
   const hasExplicitAuth = Boolean(
-    options.authToken || options.trustProxy || options.githubOAuth
+    options.authToken || proxyConfig || options.githubOAuth
   );
+  const defaultSessionTtl = options.sessionTtlSeconds ?? 60 * 60 * 24; // 24 hours
   const sessionSecret =
     options.sessionSecret ??
     (options.authToken
-      ? createHmac("sha256", "ffimpl-session-v1").update(options.authToken).digest("hex")
+      ? createHmac("sha256", options.authToken).update("ffimpl-session-v1").digest("hex")
       : options.githubOAuth?.clientSecret
-        ? createHmac("sha256", "ffimpl-session-v1")
-            .update(options.githubOAuth.clientSecret)
+        ? createHmac("sha256", options.githubOAuth.clientSecret)
+            .update("ffimpl-session-v1")
             .digest("hex")
         : randomBytes(32).toString("hex"));
 
   const oauthStates = new Map<string, number>();
+  const revokedJtis = new Map<string, number>();
 
-  const signSessionCookie = (actor: string, method: "token" | "github-oauth", ttlSeconds = 60 * 60 * 24 * 7): string => {
+  const pruneRevoked = () => {
+    const now = Math.floor(Date.now() / 1000);
+    for (const [jti, exp] of revokedJtis.entries()) {
+      if (exp < now) revokedJtis.delete(jti);
+    }
+  };
+
+  const signSessionCookie = (
+    actor: string,
+    method: "token" | "github-oauth",
+    ttlSeconds = defaultSessionTtl
+  ): string => {
+    const jti = randomBytes(12).toString("hex");
+    const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
     const payload = Buffer.from(
-      JSON.stringify({ actor, method, exp: Math.floor(Date.now() / 1000) + ttlSeconds }),
+      JSON.stringify({ actor, method, exp, jti }),
       "utf8"
     ).toString("base64url");
     const sig = createHmac("sha256", sessionSecret).update(payload).digest("base64url");
     return `${payload}.${sig}`;
   };
 
-  const verifySessionCookie = (token: string | undefined): { actor: string; method: "token" | "github-oauth" } | null => {
+  const verifySessionCookie = (
+    token: string | undefined
+  ): { actor: string; method: "token" | "github-oauth"; exp: number; jti?: string } | null => {
     if (!token) return null;
     const parts = token.split(".");
     if (parts.length !== 2) return null;
@@ -113,18 +362,39 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
         actor?: string;
         method?: "token" | "github-oauth";
         exp?: number;
+        jti?: string;
       };
       if (!parsed.actor || !parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) {
         return null;
       }
-      return { actor: parsed.actor, method: parsed.method === "github-oauth" ? "github-oauth" : "token" };
+      if (parsed.jti && revokedJtis.has(parsed.jti)) {
+        return null;
+      }
+      return {
+        actor: parsed.actor,
+        method: parsed.method === "github-oauth" ? "github-oauth" : "token",
+        exp: parsed.exp,
+        jti: parsed.jti,
+      };
     } catch {
       return null;
     }
   };
 
+  const revokeSessionCookie = (req: http.IncomingMessage): void => {
+    pruneRevoked();
+    const cookies = parseCookies(headerValue(req, "cookie"));
+    const session = verifySessionCookie(cookies.ffimpl_session);
+    if (session?.jti) {
+      revokedJtis.set(session.jti, session.exp);
+    }
+  };
+
+  const fromTrustedProxy = (req: http.IncomingMessage): boolean =>
+    Boolean(proxyConfig && isTrustedProxyIp(req.socket?.remoteAddress, trustedProxies));
+
   const buildCookieHeader = (req: http.IncomingMessage, value: string, maxAgeSeconds: number): string => {
-    const proto = headerValue(req, "x-forwarded-proto") ?? "";
+    const proto = fromTrustedProxy(req) ? headerValue(req, "x-forwarded-proto") ?? "" : "";
     const secure =
       proto.toLowerCase() === "https" ||
       Boolean(options.githubOAuth?.publicUrl?.startsWith("https://"));
@@ -136,6 +406,31 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
       `Max-Age=${maxAgeSeconds}`,
       ...(secure ? ["Secure"] : []),
     ].join("; ");
+  };
+
+  const isLoopbackOriginAllowed = (req: http.IncomingMessage): boolean => {
+    const origin = headerValue(req, "origin");
+    if (!origin) return true;
+    try {
+      const parsed = new URL(origin);
+      return isLoopbackHost(parsed.hostname);
+    } catch {
+      return false;
+    }
+  };
+
+  const buildProxySession = (proxyActor: string): AuthSession => {
+    const allowed = isActorAuthorized(proxyActor, options.authorizedActors);
+    return {
+      authenticated: true,
+      canMutate: allowed,
+      actor: proxyActor,
+      method: "proxy",
+      authRequired: true,
+      ...(!allowed
+        ? { reason: `Proxy identity "${proxyActor}" is not in trust.authorized_actors.` }
+        : {}),
+    };
   };
 
   const authenticate = (req: http.IncomingMessage): AuthSession => {
@@ -166,36 +461,48 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
         actor: session.actor,
         method: "cookie",
         authRequired: hasExplicitAuth,
+        exp: session.exp,
         ...(!allowed
           ? { reason: `User "${session.actor}" is not listed in trust.authorized_actors.` }
           : {}),
       };
     }
 
-    // 3. Trusted reverse-proxy headers (Cloudflare Access / Tailscale / OAuth2 Proxy)
-    if (options.trustProxy) {
-      const proxyActor =
-        headerValue(req, "cf-access-authenticated-user-email") ||
-        headerValue(req, "tailscale-user-login") ||
-        headerValue(req, "x-forwarded-user") ||
-        headerValue(req, "x-webauth-user");
-      if (proxyActor) {
-        const allowed = isActorAuthorized(proxyActor, options.authorizedActors);
-        return {
-          authenticated: true,
-          canMutate: allowed,
-          actor: proxyActor,
-          method: "proxy",
-          authRequired: true,
-          ...(!allowed
-            ? { reason: `Proxy identity "${proxyActor}" is not in trust.authorized_actors.` }
-            : {}),
-        };
+    // 3. Trusted reverse-proxy header (pinned single provider + trusted proxy peer IP check)
+    // Note: When `cloudflareAccess` JWT verification is configured, require async `authenticateRequest()`.
+    if (proxyConfig && !(proxyConfig.provider === "cloudflare" && options.cloudflareAccess)) {
+      if (isTrustedProxyIp(req.socket?.remoteAddress, trustedProxies)) {
+        const proxyActor = headerValue(req, proxyConfig.headerName);
+        if (proxyActor) {
+          return buildProxySession(proxyActor);
+        }
       }
     }
 
     // 4. Local loopback convenience mode (only when no explicit auth is configured)
+    // Guard against DNS rebinding via Host header & peer socket IP checks.
     if (!hasExplicitAuth && loopback) {
+      const hostHeader = headerValue(req, "host");
+      if (!isValidLoopbackHostHeader(hostHeader)) {
+        return {
+          authenticated: false,
+          canMutate: false,
+          actor: "anonymous",
+          method: "none",
+          authRequired: true,
+          reason: `Rejected non-loopback Host header "${hostHeader ?? ""}" (DNS rebinding protection).`,
+        };
+      }
+      if (req.socket?.remoteAddress && !isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+        return {
+          authenticated: false,
+          canMutate: false,
+          actor: "anonymous",
+          method: "none",
+          authRequired: true,
+          reason: `Rejected non-loopback client address "${req.socket.remoteAddress}".`,
+        };
+      }
       return {
         authenticated: true,
         canMutate: true,
@@ -217,16 +524,53 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
       };
     }
 
-    // 6. Non-loopback host without auth configured -> read-only mode
+    // 6. Non-loopback host without auth configured -> fail closed unless explicitly opted in
+    if (options.allowAnonymousRead) {
+      return {
+        authenticated: true,
+        canMutate: false,
+        actor: "readonly-viewer",
+        method: "none",
+        authRequired: false,
+        reason:
+          "Interactive operator actions are disabled on non-loopback hosts without --auth-token, --trust-proxy, or GitHub OAuth.",
+      };
+    }
+
     return {
-      authenticated: true,
+      authenticated: false,
       canMutate: false,
-      actor: "readonly-viewer",
+      actor: "anonymous",
       method: "none",
-      authRequired: false,
+      authRequired: true,
       reason:
-        "Interactive operator actions are disabled on non-loopback hosts without --auth-token, --trust-proxy, or GitHub OAuth.",
+        "Authentication required on non-loopback host. Configure --auth-token, --trust-proxy, or GitHub OAuth (or pass --allow-anonymous-read for read-only access).",
     };
+  };
+
+  /**
+   * Async authentication entrypoint supporting cryptographic Cloudflare Access JWT verification
+   * (`Cf-Access-Jwt-Assertion`) in addition to all synchronous auth methods.
+   */
+  const authenticateRequest = async (req: http.IncomingMessage): Promise<AuthSession> => {
+    const syncSession = authenticate(req);
+    if (syncSession.authenticated) return syncSession;
+
+    if (
+      proxyConfig?.provider === "cloudflare" &&
+      options.cloudflareAccess &&
+      isTrustedProxyIp(req.socket?.remoteAddress, trustedProxies)
+    ) {
+      const jwt = headerValue(req, "cf-access-jwt-assertion");
+      if (jwt) {
+        const verified = await verifyCloudflareAccessJwt(jwt, options.cloudflareAccess);
+        if (verified?.email) {
+          return buildProxySession(verified.email);
+        }
+      }
+    }
+
+    return syncSession;
   };
 
   const verifyOperatorToken = (candidate: string): boolean => {
@@ -238,6 +582,10 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     const now = Date.now();
     for (const [k, exp] of oauthStates.entries()) {
       if (exp < now) oauthStates.delete(k);
+    }
+    if (oauthStates.size >= 1000) {
+      const oldestKey = oauthStates.keys().next().value;
+      if (oldestKey) oauthStates.delete(oldestKey);
     }
     const state = randomBytes(16).toString("hex");
     oauthStates.set(state, now + 10 * 60 * 1000);
@@ -254,8 +602,12 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     if (options.githubOAuth?.publicUrl) {
       return options.githubOAuth.publicUrl.replace(/\/+$/, "");
     }
-    const proto = headerValue(req, "x-forwarded-proto") || "http";
-    const hostHeader = headerValue(req, "x-forwarded-host") || headerValue(req, "host") || `${options.host}:4310`;
+    const trusted = fromTrustedProxy(req);
+    const proto = (trusted ? headerValue(req, "x-forwarded-proto") : undefined) || "http";
+    const hostHeader =
+      (trusted ? headerValue(req, "x-forwarded-host") : undefined) ||
+      headerValue(req, "host") ||
+      `${options.host}:4310`;
     return `${proto}://${hostHeader}`;
   };
 
@@ -263,12 +615,17 @@ export function createServerAuthenticator(options: ServerAuthOptions) {
     loopback,
     hasExplicitAuth,
     hasTokenAuth: Boolean(options.authToken),
-    hasTrustProxy: Boolean(options.trustProxy),
+    hasTrustProxy: Boolean(proxyConfig),
+    trustProxyProvider: proxyConfig?.provider ?? null,
     hasGitHubOAuth: Boolean(options.githubOAuth),
     hasWebhookSecret: Boolean(options.webhookSecret),
+    sessionTtlSeconds: defaultSessionTtl,
     authenticate,
+    authenticateRequest,
+    isLoopbackOriginAllowed,
     verifyOperatorToken,
     signSessionCookie,
+    revokeSessionCookie,
     buildCookieHeader,
     createOAuthState,
     consumeOAuthState,

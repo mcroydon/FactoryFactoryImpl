@@ -22,11 +22,15 @@ import { runBenchmarkSuite } from "./bench-runner.js";
 import { resolveIssueDiff } from "./git-diff.js";
 import { createLiveRunRecorder, sanitizeArtifactId, SavedIssueArtifact } from "./observability.js";
 import {
+  CloudflareAccessConfig,
   createServerAuthenticator,
   GitHubOAuthConfig,
   isActorAuthorized,
   parseGitHubWebhookEvent,
   parseLinearWebhookEvent,
+  safeDecodeUriComponent,
+  safeEqualString,
+  safeParseRequestUrl,
   verifyGitHubWebhookSignature,
   verifyLinearWebhookSignature,
 } from "./server-auth.js";
@@ -57,10 +61,20 @@ export interface FactoryUiServerOptions {
   configPath?: string;
   /** Optional bearer/login token (`--auth-token` or `FFIMPL_UI_TOKEN`) */
   authToken?: string;
-  /** Trust reverse-proxy auth headers (Cloudflare Access / Tailscale / OAuth2 Proxy) */
-  trustProxy?: boolean;
+  /** Pinned reverse-proxy identity provider/header (`cloudflare` | `tailscale` | `oauth2-proxy` | `header:<name>`) */
+  trustProxy?: boolean | string;
+  /** Explicit header name when pinning a custom reverse proxy header */
+  trustProxyHeader?: string;
+  /** Allowed reverse-proxy peer IPs or IPv4 CIDRs (defaults to loopback `["127.0.0.1", "::1"]`) */
+  trustedProxies?: string[];
+  /** Optional Cloudflare Access JWT verification (`Cf-Access-Jwt-Assertion`) */
+  cloudflareAccess?: CloudflareAccessConfig;
   /** Optional GitHub OAuth credentials (mapped onto `trust.authorized_actors`) */
   githubOAuth?: GitHubOAuthConfig;
+  /** Explicitly allow unauthenticated read-only access on non-loopback hosts (default: false) */
+  allowAnonymousRead?: boolean;
+  /** Explicitly allow running benchmark `verifyCommand` on the host over HTTP without a container/remote sandbox */
+  allowHostBench?: boolean;
   /** Optional HMAC-SHA256 secret for `/webhooks/github` and `/webhooks/linear` */
   webhookSecret?: string;
   /** Optional embedded background scheduler (`ffimpl serve` / `ffimpl ui --watch`) */
@@ -237,6 +251,7 @@ function buildFallbackHtml(factoryName: string): string {
 
 export function createFactoryUiApp(options: FactoryUiServerOptions): {
   csrfToken: string;
+  authenticateRequest: (req: http.IncomingMessage) => Promise<import("./server-auth.js").AuthSession>;
   buildSnapshot: () => Promise<Record<string, unknown>>;
   handleRequest: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>;
   dispose: () => Promise<void>;
@@ -256,8 +271,12 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     host,
     authToken: options.authToken,
     trustProxy: options.trustProxy,
+    trustProxyHeader: options.trustProxyHeader,
+    trustedProxies: options.trustedProxies,
+    cloudflareAccess: options.cloudflareAccess,
     githubOAuth: options.githubOAuth,
     authorizedActors: options.config.trust?.authorized_actors,
+    allowAnonymousRead: options.allowAnonymousRead,
     webhookSecret: options.webhookSecret,
   });
 
@@ -371,15 +390,31 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     };
   };
 
-  const sseClients = new Set<http.ServerResponse>();
+  const MAX_SSE_CLIENTS = 64;
+  const sseClients = new Map<http.ServerResponse, { exp?: number }>();
   let lastFingerprint = "";
 
+  const evictExpiredSseClients = () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const [client, meta] of sseClients.entries()) {
+      if (meta.exp && meta.exp <= nowSec) {
+        sseClients.delete(client);
+        try {
+          client.end();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const pushSseSnapshot = async () => {
+    evictExpiredSseClients();
     if (sseClients.size === 0) return;
     try {
       const snap = await buildSnapshot();
       const payload = `event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`;
-      for (const client of sseClients) {
+      for (const client of sseClients.keys()) {
         client.write(payload);
       }
     } catch {
@@ -388,6 +423,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
   };
 
   const pollTimer = setInterval(async () => {
+    evictExpiredSseClients();
     if (sseClients.size === 0) return;
     const fp = `${await fileFingerprint(eventsPath)}|${await fileFingerprint(options.stateLocation)}|${await fileFingerprint(runsDir)}|${await fileFingerprint(benchDir)}|${activeOperation?.startedAt ?? "idle"}`;
     if (fp === lastFingerprint) return;
@@ -575,11 +611,11 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     res.end(JSON.stringify(payload));
   };
 
-  const requireReadAuth = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    const session = auth.authenticate(req);
+  const requireReadAuth = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const session = await auth.authenticateRequest(req);
     if (!session.authenticated) {
       json(res, 401, {
-        error: "Authentication required",
+        error: session.reason ?? "Authentication required",
         authRequired: true,
         hasTokenAuth: auth.hasTokenAuth,
         hasGitHubOAuth: auth.hasGitHubOAuth,
@@ -590,8 +626,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     return session;
   };
 
-  const requireMutateAuth = (req: http.IncomingMessage, res: http.ServerResponse) => {
-    const session = requireReadAuth(req, res);
+  const requireMutateAuth = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+    const session = await requireReadAuth(req, res);
     if (!session) return null;
     if (!session.canMutate) {
       json(res, 403, {
@@ -601,11 +637,15 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       });
       return null;
     }
+    if (session.method === "loopback" && !auth.isLoopbackOriginAllowed(req)) {
+      json(res, 403, { error: "Rejected cross-origin request in loopback mode." });
+      return null;
+    }
     // Bearer token requests are inherently CSRF-immune; cookie/loopback/proxy browser POSTs require x-ffimpl-csrf
     if (session.method !== "token") {
       const header = req.headers?.["x-ffimpl-csrf"];
       const provided = Array.isArray(header) ? header[0] : header;
-      if (provided !== csrfToken) {
+      if (!provided || !safeEqualString(provided, csrfToken)) {
         json(res, 403, { error: "Missing or invalid x-ffimpl-csrf token." });
         return null;
       }
@@ -747,7 +787,11 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = (req.method ?? "GET").toUpperCase();
-    const reqUrl = new URL(req.url ?? "/", `http://${host}`);
+    const reqUrl = safeParseRequestUrl(req.url, host);
+    if (!reqUrl) {
+      json(res, 400, { error: "Malformed request URL." });
+      return;
+    }
     const pathname = reqUrl.pathname;
 
     // ─── Unauthenticated Health & Readiness Endpoints ───────────────────────────
@@ -757,14 +801,17 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
         factoryName: options.config.name,
         uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
         stateBackend: options.stateBackend,
-        scheduler: getSchedulerStatus(),
+        scheduler: {
+          enabled: schedulerEnabled,
+          paused: schedulerPaused,
+        },
       });
       return;
     }
 
     // ─── Auth Discovery, Token Login/Logout & GitHub OAuth ──────────────────────
     if (method === "GET" && pathname === "/api/auth/me") {
-      const session = auth.authenticate(req);
+      const session = await auth.authenticateRequest(req);
       json(res, 200, {
         ...session,
         factoryName: options.config.name,
@@ -793,7 +840,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           res,
           200,
           { authenticated: true, canMutate: true, actor: "operator", csrfToken },
-          { "set-cookie": auth.buildCookieHeader(req, cookieVal, 60 * 60 * 24 * 7) }
+          { "set-cookie": auth.buildCookieHeader(req, cookieVal, auth.sessionTtlSeconds) }
         );
       } catch (err) {
         json(res, 400, { error: err instanceof Error ? err.message : String(err) });
@@ -802,6 +849,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/auth/logout") {
+      auth.revokeSessionCookie(req);
       json(
         res,
         200,
@@ -873,7 +921,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
         const cookieVal = auth.signSessionCookie(userData.login, "github-oauth");
         res.writeHead(302, {
           location: "/",
-          "set-cookie": auth.buildCookieHeader(req, cookieVal, 60 * 60 * 24 * 7),
+          "set-cookie": auth.buildCookieHeader(req, cookieVal, auth.sessionTtlSeconds),
         });
         res.end();
       } catch (err) {
@@ -940,7 +988,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
     // ─── Authenticated Read API Endpoints ───────────────────────────────────────
     if (method === "GET" && pathname === "/api/factories") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       const snap = await buildSnapshot().catch(() => ({ spend24h: 0 }));
       json(res, 200, {
         defaultId: options.config.name,
@@ -959,7 +1007,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/snapshot") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       try {
         json(res, 200, await buildSnapshot());
       } catch (err) {
@@ -969,7 +1017,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/runs") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       try {
         json(res, 200, { runs: await listSavedRuns(runsDir) });
       } catch (err) {
@@ -979,7 +1027,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/benchmarks") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       try {
         json(res, 200, { benchmarks: await listBenchmarks() });
       } catch (err) {
@@ -989,7 +1037,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/doctor") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       try {
         json(res, 200, await runDoctorChecks());
       } catch (err) {
@@ -999,15 +1047,15 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/scheduler") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       json(res, 200, getSchedulerStatus());
       return;
     }
 
     if (method === "GET" && pathname.startsWith("/api/runs/")) {
-      if (!requireReadAuth(req, res)) return;
-      const runId = decodeURIComponent(pathname.slice("/api/runs/".length));
-      if (!/^[a-zA-Z0-9._-]+$/.test(runId)) {
+      if (!(await requireReadAuth(req, res))) return;
+      const runId = safeDecodeUriComponent(pathname.slice("/api/runs/".length));
+      if (!runId || !/^[a-zA-Z0-9._-]+$/.test(runId)) {
         json(res, 400, { error: "Invalid run ID" });
         return;
       }
@@ -1019,12 +1067,12 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
     // Issue git diff endpoint: GET /api/issue/:id/diff
     if (method === "GET" && pathname.startsWith("/api/issue/") && pathname.endsWith("/diff")) {
-      if (!requireReadAuth(req, res)) return;
-      const issueId = decodeURIComponent(
+      if (!(await requireReadAuth(req, res))) return;
+      const issueId = safeDecodeUriComponent(
         pathname.slice("/api/issue/".length, pathname.length - "/diff".length)
       );
       if (!issueId) {
-        json(res, 400, { error: "Missing issue ID" });
+        json(res, 400, { error: "Missing or malformed issue ID" });
         return;
       }
       try {
@@ -1046,10 +1094,10 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname.startsWith("/api/issue/")) {
-      if (!requireReadAuth(req, res)) return;
-      const issueId = decodeURIComponent(pathname.slice("/api/issue/".length));
+      if (!(await requireReadAuth(req, res))) return;
+      const issueId = safeDecodeUriComponent(pathname.slice("/api/issue/".length));
       if (!issueId) {
-        json(res, 400, { error: "Missing issue ID" });
+        json(res, 400, { error: "Missing or malformed issue ID" });
         return;
       }
       try {
@@ -1083,7 +1131,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/backlog") {
-      if (!requireReadAuth(req, res)) return;
+      if (!(await requireReadAuth(req, res))) return;
       try {
         const backlogPlugin = options.registry.getBacklog(options.config.backlog.plugin);
         const rawIssues = await backlogPlugin.list(options.config.backlog, {
@@ -1103,13 +1151,19 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "GET" && pathname === "/api/stream") {
-      if (!requireReadAuth(req, res)) return;
+      const session = await requireReadAuth(req, res);
+      if (!session) return;
+      evictExpiredSseClients();
+      if (sseClients.size >= MAX_SSE_CLIENTS) {
+        json(res, 503, { error: "Too many concurrent SSE connections." });
+        return;
+      }
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         connection: "keep-alive",
       });
-      sseClients.add(res);
+      sseClients.set(res, { exp: session.exp });
       req.on("close", () => {
         sseClients.delete(res);
       });
@@ -1125,7 +1179,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
     // ─── Authenticated + CSRF-Protected Operator Mutations ──────────────────────
     if (method === "POST" && pathname === "/api/issues") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         const body = await readJsonBody(req);
         const title = typeof body.title === "string" ? body.title.trim() : "";
@@ -1169,7 +1223,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/tick") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         const body = await readJsonBody(req);
         const issueId = typeof body.issueId === "string" && body.issueId.trim() ? body.issueId.trim() : undefined;
@@ -1198,7 +1252,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/merge") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         const body = await readJsonBody(req);
         const ref = typeof body.ref === "string" ? body.ref.trim() : "";
@@ -1234,7 +1288,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/approve") {
-      const session = requireMutateAuth(req, res);
+      const session = await requireMutateAuth(req, res);
       if (!session) return;
       try {
         const body = await readJsonBody(req);
@@ -1263,7 +1317,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/probe") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         const engine = new FactoryEngine(options.config, options.registry);
         const recorder = createLiveRunRecorder(options.baseDir, options.config.name, "ui-probe", {
@@ -1288,7 +1342,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/scout") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         if (!options.config.scout) {
           json(res, 400, { error: "No `scout:` section configured in factory.yml." });
@@ -1335,7 +1389,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/scout/promote") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         const body = await readJsonBody(req);
         const issueId = typeof body.issueId === "string" ? body.issueId.trim() : "";
@@ -1364,7 +1418,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     }
 
     if (method === "POST" && pathname === "/api/bench") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         if (activeOperation) {
           json(res, 409, { error: `Another operation is already running (${activeOperation.kind}).` });
@@ -1386,6 +1440,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
             baseDir: options.baseDir,
             registry: options.registry,
             suitePath: typeof body.suite === "string" ? body.suite : undefined,
+            confineToBenchmarksDir: true,
+            allowHostVerifyCommand: Boolean(options.allowHostBench),
             variants,
             taskFilter:
               typeof body.task === "string" && body.task.trim()
@@ -1398,13 +1454,14 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           await pushSseSnapshot();
         }
       } catch (err) {
-        json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        json(res, msg.includes("Security violation") ? 403 : 500, { error: msg });
       }
       return;
     }
 
     if (method === "POST" && pathname === "/api/scheduler") {
-      if (!requireMutateAuth(req, res)) return;
+      if (!(await requireMutateAuth(req, res))) return;
       try {
         const body = await readJsonBody(req);
         const action = typeof body.action === "string" ? body.action : "";
@@ -1441,13 +1498,14 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
 
   return {
     csrfToken,
+    authenticateRequest: auth.authenticateRequest,
     buildSnapshot,
     handleRequest,
     dispose: async () => {
       clearInterval(pollTimer);
       if (schedulerTimer) clearInterval(schedulerTimer);
       schedulerPaused = true;
-      for (const client of sseClients) {
+      for (const client of sseClients.keys()) {
         client.end();
       }
       sseClients.clear();
@@ -1465,7 +1523,18 @@ export async function startFactoryUiServer(
   const port = options.port ?? 4310;
   const app = createFactoryUiApp(options);
   const server = http.createServer((req, res) => {
-    void app.handleRequest(req, res);
+    void app.handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Internal server error" }));
+      } else {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
+    });
   });
 
   await new Promise<void>((resolve, reject) => {

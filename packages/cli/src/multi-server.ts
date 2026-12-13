@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import http from "node:http";
+import { safeDecodeUriComponent, safeParseRequestUrl } from "./server-auth.js";
 import {
   createFactoryUiApp,
   type FactoryUiServerHandle,
@@ -66,7 +67,11 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const method = (req.method ?? "GET").toUpperCase();
-    const reqUrl = new URL(req.url ?? "/", `http://${host}`);
+    const reqUrl = safeParseRequestUrl(req.url, host);
+    if (!reqUrl) {
+      json(res, 400, { error: "Malformed request URL." });
+      return;
+    }
     const pathname = reqUrl.pathname;
 
     // Aggregated /healthz & /readyz across all mounted factories
@@ -74,17 +79,18 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
       json(res, 200, {
         ok: true,
         multiFactory: true,
-        factories: ordered.map((e) => ({
-          id: e.id,
-          name: e.spec.options.config.name,
-          stateBackend: e.spec.options.stateBackend,
-        })),
+        factoryCount: ordered.length,
       });
       return;
     }
 
-    // List all mounted factories for the UI switcher
+    // List all mounted factories for the UI switcher (requires read auth)
     if (method === "GET" && pathname === "/api/factories") {
+      const session = await defaultEntry.app.authenticateRequest(req);
+      if (!session.authenticated) {
+        json(res, 401, { error: session.reason ?? "Authentication required", authRequired: true });
+        return;
+      }
       const summaries = await Promise.all(
         ordered.map(async (e) => {
           const snap = await e.app.buildSnapshot().catch((): Record<string, unknown> => ({}));
@@ -105,7 +111,11 @@ export function createMultiFactoryUiApp(options: MultiFactoryServerOptions): {
     // Scoped factory API route: /api/f/:factoryId/<rest>
     const scopedMatch = /^\/api\/f\/([^/]+)(\/.*)$/.exec(pathname);
     if (scopedMatch) {
-      const targetId = decodeURIComponent(scopedMatch[1]);
+      const targetId = safeDecodeUriComponent(scopedMatch[1]);
+      if (!targetId) {
+        json(res, 400, { error: "Malformed factory ID." });
+        return;
+      }
       const restPath = scopedMatch[2];
       const entry = apps.get(targetId);
       if (!entry) {
@@ -155,7 +165,18 @@ export async function startMultiFactoryUiServer(
   const port = options.port ?? 4310;
   const app = createMultiFactoryUiApp(options);
   const server = http.createServer((req, res) => {
-    void app.handleRequest(req, res);
+    void app.handleRequest(req, res).catch((err) => {
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Internal server error" }));
+      } else {
+        try {
+          res.end();
+        } catch {
+          // ignore
+        }
+      }
+    });
   });
 
   await new Promise<void>((resolve, reject) => {

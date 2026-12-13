@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { SandboxConfig, WorkspaceHandle } from "@ffimpl/core";
+import { assertSafeWorkspacePath } from "./workspace-security.js";
 
 export const REMOTE_SANDBOX_PLUGINS = new Set([
   "remote-sandbox",
@@ -33,10 +34,11 @@ export interface RemoteSandboxResponse {
 }
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".factory", "dist", ".next", ".turbo"]);
+const SENSITIVE_SNAPSHOT_FILE_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.npmrc|\.netrc|id_rsa|id_ed25519|.*\.(?:pem|key|p12|pfx|keystore))$/i;
 
 /**
  * Collects a bounded UTF-8 file snapshot of the workspace to ship to an ephemeral remote microVM.
- * Skips `.git`, `node_modules`, and binary/oversized files.
+ * Skips `.git`, `node_modules`, symlinks, sensitive secret files (`.env*`, `*.pem`, `*.key`), and binary/oversized files.
  */
 export async function collectWorkspaceSnapshot(
   workspaceDir: string,
@@ -51,15 +53,17 @@ export async function collectWorkspaceSnapshot(
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (count >= maxFiles) break;
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (entry.isSymbolicLink()) continue;
+      if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
       const full = path.join(dir, entry.name);
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (SENSITIVE_SNAPSHOT_FILE_RE.test(rel)) continue;
       if (entry.isDirectory()) {
         await walk(full, rel);
       } else if (entry.isFile()) {
         try {
-          const st = await fs.stat(full);
-          if (st.size > maxBytesPerFile) continue;
+          const st = await fs.lstat(full);
+          if (!st.isFile() || st.size > maxBytesPerFile) continue;
           const buf = await fs.readFile(full);
           // Skip binary files containing null bytes
           if (buf.includes(0)) continue;
@@ -175,20 +179,39 @@ export async function runInRemoteSandbox(
 
     const data = (await resp.json()) as Partial<RemoteSandboxResponse>;
 
-    // Apply any returned file changes safely inside workspace.path (never escaping root or touching .git)
+    // Apply any returned file changes safely inside workspace.path:
+    // canonicalize BEFORE .git / deny_paths checks, reject symlinks on both write & delete,
+    // and enforce strict file count & byte caps.
     if (!readOnly && data.changedFiles && typeof data.changedFiles === "object") {
-      const wsRoot = path.resolve(workspace.path);
+      const MAX_RETURNED_FILES = 200;
+      const MAX_RETURNED_BYTES = 5 * 1024 * 1024;
+      let appliedFiles = 0;
+      let appliedBytes = 0;
+
       for (const [relPath, content] of Object.entries(data.changedFiles)) {
-        const cleanRel = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-        if (!cleanRel || cleanRel.startsWith(".git/") || cleanRel === ".git") continue;
-        const target = path.resolve(wsRoot, cleanRel);
-        const rel = path.relative(wsRoot, target);
-        if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
-        if (content === null) {
-          await fs.rm(target, { force: true }).catch(() => undefined);
-        } else if (typeof content === "string") {
-          await fs.mkdir(path.dirname(target), { recursive: true });
-          await fs.writeFile(target, content, "utf8");
+        if (appliedFiles >= MAX_RETURNED_FILES) break;
+        if (content !== null && typeof content !== "string") continue;
+        if (typeof content === "string") {
+          const byteLen = Buffer.byteLength(content, "utf8");
+          if (appliedBytes + byteLen > MAX_RETURNED_BYTES) continue;
+        }
+        try {
+          const { absPath } = await assertSafeWorkspacePath(workspace.path, relPath, {
+            mode: content === null ? "delete" : "write",
+            blockGit: true,
+            enforceDenyPaths: true,
+          });
+          if (content === null) {
+            await fs.rm(absPath, { force: true }).catch(() => undefined);
+          } else {
+            await fs.mkdir(path.dirname(absPath), { recursive: true });
+            await fs.writeFile(absPath, content, "utf8");
+            appliedBytes += Buffer.byteLength(content, "utf8");
+          }
+          appliedFiles += 1;
+        } catch {
+          // Reject any path escaping root, traversing symlinks, touching .git, or matching deny_paths
+          continue;
         }
       }
     }

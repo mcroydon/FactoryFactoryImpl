@@ -8,15 +8,19 @@ import {
   exportGraphToMermaid,
   extractIssueIdPrefix,
   FactoryEngine,
+  findDeniedPathViolation,
   formatBenchmarkMarkdown,
   generateFactoryJsonSchema,
+  matchesProtectedPath,
   MemoryStateStore,
+  normalizeRelativePath,
   parseBenchmarkSuiteYaml,
   parseBenchmarkTaskYaml,
   parseBenchmarkVariants,
   parseFactoryYaml,
   parseIssueDependencies,
   parseScoutProposals,
+  redactSecrets,
   resolveUnmetDependencies,
   summarizeBenchmarkResults,
   VirtualFactoryWorld,
@@ -222,11 +226,12 @@ pipeline:
       files: { "AGENTS.md": "# Rules" },
     };
 
-    // 1) Unprotected factory: workspaceCollision blocks when no sandbox is configured
+    // 1) Unprotected factory (explicitly opting out of deny_paths): workspaceCollision blocks when no sandbox is configured
     const noSandboxCfg = defineFactory({
       name: "unprotected",
       backlog: { plugin: "local-jsonl" },
       repo: { plugin: "local-git" },
+      trust: { deny_paths: [] },
       workers: { coder: { plugin: "coding-agent" } },
       gates: { tests: { plugin: "shell", command: "node --test" } },
       target: { plugin: "local-release" },
@@ -257,6 +262,7 @@ pipeline:
       backlog: { plugin: "local-jsonl" },
       repo: { plugin: "local-git" },
       sandbox: { plugin: "git-worktree" },
+      trust: { deny_paths: [] },
       workers: { coder: { plugin: "coding-agent" } },
       gates: {
         tests: { plugin: "shell", command: "node --test" },
@@ -1089,5 +1095,58 @@ scorers:
     assert.match(md, /core-regression/);
     assert.match(md, /100%/);
     assert.match(md, /\$0\.0300/);
+  });
+
+  it("Wave 1 security: enforces default deny_paths, case-insensitive globs, team hard-block, and secret redaction (F-05, F-08, F-28)", async () => {
+    // F-28: Omitting denyPaths defaults to DEFAULT_DENY_PATHS (blocks .github/workflows, factory.yml, AGENTS.md, .git)
+    assert.ok(findDeniedPathViolation([{ path: ".github/workflows/ci.yml", content: "", linesAdded: 1, linesRemoved: 0 }]));
+    assert.ok(findDeniedPathViolation([{ path: "FACTORY.YML", content: "", linesAdded: 1, linesRemoved: 0 }]));
+    assert.ok(findDeniedPathViolation([{ path: ".GIT/hooks/pre-commit", content: "", linesAdded: 1, linesRemoved: 0 }]));
+    assert.ok(findDeniedPathViolation([{ path: "sub/.git/config", content: "", linesAdded: 1, linesRemoved: 0 }]));
+
+    // F-28: Glob matching (*.yml, .env*, **/*.key) & Windows drive-relative path rejection
+    assert.equal(matchesProtectedPath("deploy.yml", "*.yml"), true);
+    assert.equal(matchesProtectedPath(".env.production", ".env*"), true);
+    assert.equal(matchesProtectedPath("certs/prod/server.key", "**/*.key"), true);
+    assert.equal(matchesProtectedPath("src/app.ts", "**/*.key"), false);
+    assert.equal(normalizeRelativePath("C:relative.txt"), null);
+    assert.equal(normalizeRelativePath("C:/abs.txt"), null);
+
+    // F-08: redactSecrets strips git extraheader, tokens, and URL credentials
+    const rawErr =
+      "Command failed: git -c http.https://github.com/.extraheader=AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hwX3NlY3JldA== push https://user:pw123@github.com/a/b.git ghp_1234567890abcdef";
+    const redacted = redactSecrets(rawErr, ["super-custom-token"]);
+    assert.doesNotMatch(redacted, /eC1hY2Nlc3MtdG9rZW4/);
+    assert.doesNotMatch(redacted, /pw123/);
+    assert.doesNotMatch(redacted, /ghp_1234567890abcdef/);
+    assert.match(redacted, /\*\*\*REDACTED\*\*\*/);
+
+    // F-05: Team stage deny_paths violation hard-blocks immediately without retrying via on_fail
+    const teamCfg = defineFactory({
+      name: "team-deny-hardblock",
+      backlog: { plugin: "local-jsonl" },
+      repo: { plugin: "local-git" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "coding-agent" } },
+      teams: { squad: { members: ["coder"], mode: "sequential" } },
+      gates: {},
+      target: { plugin: "local-release" },
+      pipeline: [
+        { stage: "build", team: "squad", on_fail: { goto: "build", max_retries: 3 } },
+        { stage: "ship", target: "default" },
+      ],
+    });
+    const world = new VirtualFactoryWorld(
+      {
+        scenario: "apprentice",
+        issues: [{ id: "ISS-5", title: "Modify app", description: "Work", status: "todo" }],
+        files: {},
+      },
+      { scopeCreep: true }
+    );
+    const report = await new FactoryEngine(teamCfg, createVirtualPluginRegistry(world)).run();
+    assert.equal(report.outcomes[0].finalStatus, "blocked");
+    assert.equal(report.outcomes[0].attempts, 1);
+    assert.equal(report.releases.length, 0);
   });
 });

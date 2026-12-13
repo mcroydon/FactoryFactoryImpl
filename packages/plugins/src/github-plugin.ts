@@ -6,6 +6,7 @@ import {
   BacklogConfig,
   BacklogPlugin,
   FileChange,
+  findDeniedPathViolation,
   GateInput,
   GatePlugin,
   GateResult,
@@ -14,6 +15,7 @@ import {
   IssueStatus,
   parseIssueDependencies,
   PluginContext,
+  redactSecrets,
   ReleaseArtifact,
   RepoConfig,
   RepoPlugin,
@@ -29,6 +31,11 @@ import {
 } from "@ffimpl/core";
 import { LocalGitRepoPlugin } from "./local-git.js";
 import { resolveGitHubAppInstallationToken } from "./github-app-auth.js";
+import {
+  collectAuthoritativeGitChanges,
+  runSafeGit,
+  verifyWorkspaceGitIntegrity,
+} from "./workspace-security.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -63,15 +70,51 @@ export function resolveGitHubApiBase(config: Record<string, unknown>): string {
   return (custom ?? "https://api.github.com").replace(/\/$/, "");
 }
 
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
 function resolveRepoSlug(config: Record<string, unknown>): string {
-  const repo = typeof config.repo === "string" ? config.repo : undefined;
-  if (repo) return repo;
+  const repo = typeof config.repo === "string" ? config.repo.trim() : undefined;
+  if (repo) {
+    if (!REPO_SLUG_RE.test(repo) || repo.includes("..")) {
+      throw new Error(`Invalid GitHub repo slug "${repo}" (expected "owner/name").`);
+    }
+    return repo;
+  }
   const remote = typeof config.remote === "string" ? config.remote : undefined;
   if (remote) {
     const m = remote.match(/github\.com[:/]([^/]+\/[^/.]+?)(?:\.git)?$/i);
-    if (m) return m[1];
+    if (m && REPO_SLUG_RE.test(m[1]) && !m[1].includes("..")) return m[1];
   }
   throw new Error("GitHub plugin requires `repo: owner/name` in factory.yml");
+}
+
+async function fetchAllGitHubPages<T>(
+  apiBase: string,
+  token: string,
+  baseEndpoint: string,
+  maxPages = 10
+): Promise<T[]> {
+  const all: T[] = [];
+  const sep = baseEndpoint.includes("?") ? "&" : "?";
+  for (let page = 1; page <= maxPages; page++) {
+    const items = await githubFetch<T[]>(
+      apiBase,
+      token,
+      `${baseEndpoint}${sep}per_page=100&page=${page}`
+    );
+    if (!Array.isArray(items) || items.length === 0) break;
+    all.push(...items);
+    if (items.length < 100) break;
+  }
+  return all;
+}
+
+function isSameRepoPull(
+  pr: { head?: { repo?: { full_name?: string } | null } },
+  repo: string
+): boolean {
+  const headFull = pr.head?.repo?.full_name;
+  return Boolean(headFull && headFull.toLowerCase() === repo.toLowerCase());
 }
 
 async function githubFetch<T>(
@@ -97,39 +140,43 @@ async function githubFetch<T>(
   return (await res.json()) as T;
 }
 
-async function runGit(cwd: string, args: string[], extraEnv?: NodeJS.ProcessEnv): Promise<string> {
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
+async function runGit(
+  cwd: string,
+  args: string[],
+  extraEnv?: Record<string, string | undefined>,
+  redactValues: string[] = []
+): Promise<string> {
+  const env: Record<string, string | undefined> = {
     GIT_TERMINAL_PROMPT: "0",
     ...(extraEnv ?? {}),
   };
 
   if (args[0] === "commit" || args[0] === "merge") {
     const hasName =
-      Boolean(env.GIT_AUTHOR_NAME) ||
+      Boolean(process.env.GIT_AUTHOR_NAME || env.GIT_AUTHOR_NAME) ||
       Boolean(
-        await execFileAsync("git", ["config", "user.name"], { cwd })
-          .then((r) => r.stdout.trim())
+        await runSafeGit(cwd, ["config", "user.name"])
+          .then((r) => r.trim())
           .catch(() => "")
       );
     const hasEmail =
-      Boolean(env.GIT_AUTHOR_EMAIL) ||
+      Boolean(process.env.GIT_AUTHOR_EMAIL || env.GIT_AUTHOR_EMAIL) ||
       Boolean(
-        await execFileAsync("git", ["config", "user.email"], { cwd })
-          .then((r) => r.stdout.trim())
+        await runSafeGit(cwd, ["config", "user.email"])
+          .then((r) => r.trim())
           .catch(() => "")
       );
     if (!hasName) {
       env.GIT_AUTHOR_NAME = "Software Factory";
-      env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "Software Factory";
+      env.GIT_COMMITTER_NAME = process.env.GIT_COMMITTER_NAME ?? "Software Factory";
     }
     if (!hasEmail) {
       env.GIT_AUTHOR_EMAIL = "ffimpl@example.invalid";
-      env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "ffimpl@example.invalid";
+      env.GIT_COMMITTER_EMAIL = process.env.GIT_COMMITTER_EMAIL ?? "ffimpl@example.invalid";
     }
   }
 
-  const { stdout } = await execFileAsync("git", args, { cwd, env });
+  const stdout = await runSafeGit(cwd, args, { extraEnv: env, redactValues });
   return stdout.trim();
 }
 
@@ -328,9 +375,10 @@ export class GitHubIssuesBacklogPlugin implements BacklogPlugin {
     }
 
     if (note) {
+      const safeNote = redactSecrets(note);
       await githubFetch(apiBase, token, `/repos/${repo}/issues/${num}/comments`, {
         method: "POST",
-        body: JSON.stringify({ body: `[ffimpl] Status → \`${status}\`: ${note}` }),
+        body: JSON.stringify({ body: `[ffimpl] Status → \`${status}\`: ${safeNote}` }),
       });
     }
 
@@ -399,19 +447,30 @@ export class GitHubRepoPlugin implements RepoPlugin {
   }
 
   /**
-   * Passes GitHub HTTPS auth transiently via `http.<origin>.extraheader` on
-   * clone/fetch/push only — never persisting the token inside `.git/config`.
+   * Passes GitHub HTTPS auth transiently via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` /
+   * `GIT_CONFIG_VALUE_0` environment variables on clone/fetch/push only — never placing
+   * credentials in CLI argv (invisible to `ps` and Node `execFile` error messages) and
+   * never persisting tokens inside `.git/config`.
    */
-  private async buildGitAuthArgs(remoteUrl: string): Promise<string[]> {
-    if (!/^https?:\/\//i.test(remoteUrl)) return [];
+  private async buildGitAuthEnv(
+    remoteUrl: string
+  ): Promise<{ env: Record<string, string>; redactValues: string[] }> {
+    if (!/^https?:\/\//i.test(remoteUrl)) return { env: {}, redactValues: [] };
     const token = await resolveGitHubToken();
-    if (!token) return [];
+    if (!token) return { env: {}, redactValues: [] };
     try {
       const origin = new URL(remoteUrl).origin;
       const basic = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
-      return ["-c", `http.${origin}/.extraheader=AUTHORIZATION: basic ${basic}`];
+      return {
+        env: {
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: `http.${origin}/.extraheader`,
+          GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+        },
+        redactValues: [token, basic],
+      };
     } catch {
-      return [];
+      return { env: {}, redactValues: [] };
     }
   }
 
@@ -422,7 +481,7 @@ export class GitHubRepoPlugin implements RepoPlugin {
     return this.withLock(repoDir, async () => {
       const gitDir = path.join(repoDir, ".git");
       const remoteUrl = this.resolveCleanRemoteUrl(config);
-      const authArgs = await this.buildGitAuthArgs(remoteUrl);
+      const auth = await this.buildGitAuthEnv(remoteUrl);
       const exists = await fs
         .access(gitDir)
         .then(() => true)
@@ -430,10 +489,10 @@ export class GitHubRepoPlugin implements RepoPlugin {
 
       if (!exists) {
         await fs.mkdir(path.dirname(repoDir), { recursive: true });
-        await runGit(path.dirname(repoDir), [...authArgs, "clone", remoteUrl, repoDir]);
+        await runGit(path.dirname(repoDir), ["clone", remoteUrl, repoDir], auth.env, auth.redactValues);
       } else {
         await runGit(repoDir, ["remote", "set-url", "origin", remoteUrl]).catch(() => undefined);
-        await runGit(repoDir, [...authArgs, "fetch", "origin", defaultBranch]);
+        await runGit(repoDir, ["fetch", "origin", defaultBranch], auth.env, auth.redactValues);
         await runGit(repoDir, ["checkout", defaultBranch]).catch(() => undefined);
         await runGit(repoDir, ["reset", "--hard", `origin/${defaultBranch}`]).catch(() => undefined);
       }
@@ -479,6 +538,15 @@ export class GitHubRepoPlugin implements RepoPlugin {
     return this.local.applyChanges(this.toLocalRepoConfig(repoConfig, repoDir), ctx, workspace, changes);
   }
 
+  async inspectWorkspaceChanges(
+    repoConfig: RepoConfig,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle
+  ): Promise<FileChange[]> {
+    const repoDir = this.resolveCacheDir(repoConfig, ctx);
+    return this.local.inspectWorkspaceChanges(this.toLocalRepoConfig(repoConfig, repoDir), ctx, workspace);
+  }
+
   async mergeWorkspace(
     repoConfig: RepoConfig,
     ctx: PluginContext,
@@ -488,6 +556,18 @@ export class GitHubRepoPlugin implements RepoPlugin {
     const repoDir = this.resolveCacheDir(repoConfig, ctx);
 
     return this.withLock(repoDir, async () => {
+      await verifyWorkspaceGitIntegrity(workspace.path, workspace.workspaceMode);
+      const authoritativeChanges = await collectAuthoritativeGitChanges(
+        workspace.path,
+        workspace.baseCommitSha
+      );
+      const denyHit = findDeniedPathViolation(authoritativeChanges, ctx.trust?.deny_paths);
+      if (denyHit) {
+        throw new Error(
+          `Security violation: refusing to push workspace because "${denyHit.path}" matches protected pattern "${denyHit.pattern}"`
+        );
+      }
+
       await runGit(workspace.path, ["add", "-A"]);
       const status = await runGit(workspace.path, ["status", "--porcelain"]);
       if (status.length > 0) {
@@ -514,7 +594,7 @@ export class GitHubRepoPlugin implements RepoPlugin {
 
       if (shouldPush) {
         const remoteUrl = this.resolveCleanRemoteUrl(repoConfig);
-        const authArgs = await this.buildGitAuthArgs(remoteUrl);
+        const auth = await this.buildGitAuthEnv(remoteUrl);
         if (workspace.workspaceMode === "clone") {
           // Point clone's origin at the clean GitHub remote URL instead of the local file:// cache
           await runGit(workspace.path, ["remote", "set-url", "origin", remoteUrl]).catch(() => undefined);
@@ -523,7 +603,12 @@ export class GitHubRepoPlugin implements RepoPlugin {
         // Speculative auto-rebase: if origin/<defaultBranch> advanced while this worker ran,
         // rebase cleanly onto origin/<defaultBranch> before pushing to avoid stale-branch 409s.
         if (autoRebase) {
-          await runGit(workspace.path, [...authArgs, "fetch", "origin", defaultBranch]).catch(() => undefined);
+          await runGit(
+            workspace.path,
+            ["fetch", "origin", defaultBranch],
+            auth.env,
+            auth.redactValues
+          ).catch(() => undefined);
           const isUpToDate = await runGit(workspace.path, [
             "merge-base",
             "--is-ancestor",
@@ -556,7 +641,12 @@ export class GitHubRepoPlugin implements RepoPlugin {
           }
         }
 
-        await runGit(workspace.path, [...authArgs, "push", "-u", "origin", workspace.branch]);
+        await runGit(
+          workspace.path,
+          ["push", "-u", "origin", workspace.branch],
+          auth.env,
+          auth.redactValues
+        );
       }
 
       return { commitSha: sha };
@@ -711,7 +801,7 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       merged?: boolean;
       merged_at?: string | null;
       mergeable?: boolean | null;
-      head: { ref: string; sha: string };
+      head: { ref: string; sha: string; repo?: { full_name?: string } | null };
     }
 
     const openPrs = await githubFetch<GitHubPullSummary[]>(
@@ -726,15 +816,19 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
     const ghNum = /^GH-(\d+)$/i.exec(rawRef)?.[1];
     const fixesRe = ghNum ? new RegExp(`(?:fixes|closes|resolves)\\s+#${ghNum}\\b`, "i") : null;
 
-    const pr = openPrs.find(
-      (cand) =>
-        cand.title.toUpperCase().startsWith(`${upperRef}:`) ||
-        cand.head.ref.toLowerCase().startsWith(`factory/${lowerRef}-`) ||
-        (fixesRe ? fixesRe.test(cand.body ?? "") : false)
-    );
+    // Strictly restrict PR matching to same-repository branches (never external fork PRs!)
+    // and prioritize exact factory branch provenance over title/body heuristics.
+    const sameRepoPrs = openPrs.filter((cand) => isSameRepoPull(cand, repo));
+    const pr =
+      sameRepoPrs.find((cand) => cand.head.ref.toLowerCase().startsWith(`factory/${lowerRef}-`)) ??
+      sameRepoPrs.find(
+        (cand) =>
+          cand.title.toUpperCase().startsWith(`${upperRef}:`) ||
+          (fixesRe ? fixesRe.test(cand.body ?? "") : false)
+      );
 
     if (!pr) {
-      return { ready: false, reason: `No open PR found for ${input.issue.id}` };
+      return { ready: false, reason: `No open same-repo PR found for ${input.issue.id}` };
     }
 
     if (pr.merged || pr.merged_at) {
@@ -743,6 +837,7 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
         alreadyMerged: true,
         ref: String(pr.number),
         prNumber: pr.number,
+        headSha: pr.head.sha,
         reason: `PR #${pr.number} is already merged`,
       };
     }
@@ -751,6 +846,7 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       return {
         ready: false,
         prNumber: pr.number,
+        headSha: pr.head.sha,
         reason: `PR #${pr.number} has merge conflicts`,
       };
     }
@@ -758,40 +854,49 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
     let approvedBy: string | undefined = input.localApproved ? "local-approval" : undefined;
 
     if (requireApproval) {
-      // 1. Check formal GitHub PR reviews (latest decisive review per authorized actor)
-      const reviews = await githubFetch<
-        Array<{ state?: string; user?: { login?: string }; author_association?: string }>
-      >(apiBase, token, `/repos/${repo}/pulls/${pr.number}/reviews`);
+      // 1. Check formal GitHub PR reviews (paginated across all pages, SHA-bound for APPROVED)
+      const reviews = await fetchAllGitHubPages<{
+        state?: string;
+        commit_id?: string;
+        user?: { login?: string };
+        author_association?: string;
+      }>(apiBase, token, `/repos/${repo}/pulls/${pr.number}/reviews`);
 
-      const latestByReviewer = new Map<string, string>();
+      const latestByReviewer = new Map<string, { state: string; commitId?: string }>();
       for (const rev of reviews) {
         const state = (rev.state ?? "").toUpperCase();
         if (state !== "APPROVED" && state !== "CHANGES_REQUESTED" && state !== "DISMISSED") continue;
         const login = rev.user?.login;
         if (!login) continue;
         if (!isActorAuthorized(login, rev.author_association, trust)) continue;
-        latestByReviewer.set(login, state);
+        latestByReviewer.set(login, { state, commitId: rev.commit_id });
       }
 
-      for (const [login, state] of latestByReviewer) {
-        if (state === "CHANGES_REQUESTED") {
+      for (const [login, rev] of latestByReviewer) {
+        if (rev.state === "CHANGES_REQUESTED") {
           return {
             ready: false,
             prNumber: pr.number,
+            headSha: pr.head.sha,
             reason: `Changes requested on PR #${pr.number} by @${login}`,
           };
         }
-        if (state === "APPROVED" && !approvedBy) {
+        if (
+          rev.state === "APPROVED" &&
+          !approvedBy &&
+          (!rev.commitId || rev.commitId === pr.head.sha)
+        ) {
           approvedBy = `@${login}`;
         }
       }
 
-      // 2. Also accept `/approve` comments on the PR from authorized actors (helpful for solo maintainers
-      //    since GitHub disallows formal self-approval on your own PR).
+      // 2. Also accept `/approve` comments on the PR from authorized actors (paginated)
       if (!approvedBy) {
-        const comments = await githubFetch<
-          Array<{ body?: string; user?: { login?: string }; author_association?: string }>
-        >(apiBase, token, `/repos/${repo}/issues/${pr.number}/comments`);
+        const comments = await fetchAllGitHubPages<{
+          body?: string;
+          user?: { login?: string };
+          author_association?: string;
+        }>(apiBase, token, `/repos/${repo}/issues/${pr.number}/comments`);
         for (const c of comments) {
           if (!/^\s*\/approve\b/i.test(c.body ?? "")) continue;
           const login = c.user?.login;
@@ -805,7 +910,8 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
         return {
           ready: false,
           prNumber: pr.number,
-          reason: `PR #${pr.number} awaiting authorized approval (PR review, /approve comment, or \`ffimpl approve ${input.issue.id}\`)`,
+          headSha: pr.head.sha,
+          reason: `PR #${pr.number} awaiting authorized approval on head ${pr.head.sha.slice(0, 7)} (PR review, /approve comment, or \`ffimpl approve ${input.issue.id}\`)`,
         };
       }
     }
@@ -814,34 +920,20 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       return {
         ready: false,
         prNumber: pr.number,
+        headSha: pr.head.sha,
         reason: `PR #${pr.number} is still a draft`,
       };
     }
 
     if (requireChecks) {
-      const checksData = await githubFetch<{
-        check_runs?: Array<{ name: string; status: string; conclusion: string | null }>;
-      }>(apiBase, token, `/repos/${repo}/commits/${encodeURIComponent(pr.head.sha)}/check-runs`);
-      const runs = checksData.check_runs ?? [];
-      if (runs.length > 0) {
-        const pending = runs.filter((r) => r.status !== "completed");
-        if (pending.length > 0) {
-          return {
-            ready: false,
-            prNumber: pr.number,
-            reason: `PR #${pr.number} waiting on ${pending.length} pending check(s)`,
-          };
-        }
-        const failed = runs.filter(
-          (r) => r.conclusion !== "success" && r.conclusion !== "neutral" && r.conclusion !== "skipped"
-        );
-        if (failed.length > 0) {
-          return {
-            ready: false,
-            prNumber: pr.number,
-            reason: `PR #${pr.number} has failing check(s): ${failed.map((f) => f.name).join(", ")}`,
-          };
-        }
+      const checkOutcome = await this.verifyCommitChecks(apiBase, token, repo, pr.number, pr.head.sha);
+      if (!checkOutcome.ok) {
+        return {
+          ready: false,
+          prNumber: pr.number,
+          headSha: pr.head.sha,
+          reason: checkOutcome.reason,
+        };
       }
     }
 
@@ -849,10 +941,69 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       ready: true,
       ref: String(pr.number),
       prNumber: pr.number,
+      headSha: pr.head.sha,
       approvedBy,
       reason: approvedBy
         ? `PR #${pr.number} approved by ${approvedBy} and ready to merge`
         : `PR #${pr.number} is ready to merge`,
+    };
+  }
+
+  private async verifyCommitChecks(
+    apiBase: string,
+    token: string,
+    repo: string,
+    prNumber: number,
+    headSha: string
+  ): Promise<{ ok: boolean; reason: string }> {
+    const checksData = await githubFetch<{
+      check_runs?: Array<{ name: string; status: string; conclusion: string | null }>;
+    }>(apiBase, token, `/repos/${repo}/commits/${encodeURIComponent(headSha)}/check-runs`);
+    const runs = checksData.check_runs ?? [];
+
+    if (runs.length > 0) {
+      const pending = runs.filter((r) => r.status !== "completed");
+      if (pending.length > 0) {
+        return {
+          ok: false,
+          reason: `PR #${prNumber} waiting on ${pending.length} pending check(s)`,
+        };
+      }
+      const failed = runs.filter(
+        (r) => r.conclusion !== "success" && r.conclusion !== "neutral" && r.conclusion !== "skipped"
+      );
+      if (failed.length > 0) {
+        return {
+          ok: false,
+          reason: `PR #${prNumber} has failing check(s): ${failed.map((f) => f.name).join(", ")}`,
+        };
+      }
+      return { ok: true, reason: `${runs.length} check(s) passed` };
+    }
+
+    // Fallback to legacy Commit Statuses API when GitHub Checks API has 0 runs
+    const statusData = await githubFetch<{
+      state?: string;
+      total_count?: number;
+    }>(apiBase, token, `/repos/${repo}/commits/${encodeURIComponent(headSha)}/status`).catch(() => ({
+      state: undefined,
+      total_count: 0,
+    }));
+
+    if (statusData.total_count && statusData.total_count > 0) {
+      if (statusData.state === "success") {
+        return { ok: true, reason: `${statusData.total_count} commit status(es) passed` };
+      }
+      return {
+        ok: false,
+        reason: `PR #${prNumber} commit statuses are "${statusData.state ?? "unknown"}"`,
+      };
+    }
+
+    // Fail closed when require_checks is enabled and 0 checks/statuses exist on the head commit
+    return {
+      ok: false,
+      reason: `PR #${prNumber} has 0 completed CI check runs or commit statuses on ${headSha.slice(0, 7)} (fail-closed; set merge_policy.require_checks: false if this repo has no CI)`,
     };
   }
 
@@ -904,21 +1055,35 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       const ghNum = /^GH-(\d+)$/i.exec(rawRef)?.[1];
       const fixesRe = ghNum ? new RegExp(`(?:fixes|closes|resolves)\\s+#${ghNum}\\b`, "i") : null;
 
-      pr = openPrs.find(
-        (cand) =>
-          cand.head.ref.toLowerCase() === lowerRef ||
-          cand.title.toUpperCase().startsWith(`${upperRef}:`) ||
-          cand.head.ref.toLowerCase().startsWith(`factory/${lowerRef}-`) ||
-          (fixesRe ? fixesRe.test(cand.body ?? "") : false)
-      );
+      const sameRepoPrs = openPrs.filter((cand) => isSameRepoPull(cand, repo));
+      pr =
+        sameRepoPrs.find((cand) => cand.head.ref.toLowerCase() === lowerRef) ??
+        sameRepoPrs.find((cand) => cand.head.ref.toLowerCase().startsWith(`factory/${lowerRef}-`)) ??
+        sameRepoPrs.find(
+          (cand) =>
+            cand.title.toUpperCase().startsWith(`${upperRef}:`) ||
+            (fixesRe ? fixesRe.test(cand.body ?? "") : false)
+        );
 
       if (!pr) {
         const available =
-          openPrs.length > 0
-            ? ` Open PRs: ${openPrs.map((p) => `#${p.number} (${p.title})`).join(", ")}`
-            : " No open PRs found.";
-        throw new Error(`No open GitHub PR matched "${rawRef}" in ${repo}.${available}`);
+          sameRepoPrs.length > 0
+            ? ` Open same-repo PRs: ${sameRepoPrs.map((p) => `#${p.number} (${p.title})`).join(", ")}`
+            : " No open same-repo PRs found.";
+        throw new Error(`No open same-repo GitHub PR matched "${rawRef}" in ${repo}.${available}`);
       }
+    }
+
+    if (!isSameRepoPull(pr, repo)) {
+      throw new Error(
+        `Security violation: refusing to merge external fork PR #${pr.number} (head repo "${pr.head.repo?.full_name ?? "unknown"}" !== "${repo}").`
+      );
+    }
+
+    if (input.expectedHeadSha && pr.head.sha !== input.expectedHeadSha) {
+      throw new Error(
+        `Security violation: PR #${pr.number} head SHA changed (${input.expectedHeadSha.slice(0, 7)} → ${pr.head.sha.slice(0, 7)}) since readiness verification; refusing to merge unverified commits.`
+      );
     }
 
     const issueId =
@@ -996,32 +1161,62 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       }
     }
 
-    const attemptMerge = () =>
+    const attemptMerge = (headSha: string) =>
       githubFetch<{ sha?: string; merged?: boolean; message?: string }>(
         apiBase,
         token,
         `/repos/${repo}/pulls/${pr.number}/merge`,
         {
           method: "PUT",
-          body: JSON.stringify({ merge_method: mergeMethod }),
+          body: JSON.stringify({ merge_method: mergeMethod, sha: headSha }),
         }
       );
 
+    let activeHeadSha = pr.head.sha;
     let mergeRes: { sha?: string; merged?: boolean; message?: string };
     try {
-      mergeRes = await attemptMerge();
+      mergeRes = await attemptMerge(activeHeadSha);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isOutOfDate = /(?:HTTP\s+|\()(?:405|409)(?:\)|\b)/.test(msg);
       if (isOutOfDate && input.config.auto_rebase !== false) {
         await githubFetch(apiBase, token, `/repos/${repo}/pulls/${pr.number}/update-branch`, {
           method: "PUT",
-          body: JSON.stringify({}),
+          body: JSON.stringify({ expected_head_sha: activeHeadSha }),
         });
         if (apiBase === "https://api.github.com") {
           await new Promise((r) => setTimeout(r, 1500));
         }
-        mergeRes = await attemptMerge();
+        const refreshed = await githubFetch<GitHubPullRecord>(
+          apiBase,
+          token,
+          `/repos/${repo}/pulls/${pr.number}`
+        ).catch(() => pr);
+        activeHeadSha = refreshed.head.sha;
+
+        if (input.requireChecks) {
+          const checkOutcome = await this.verifyCommitChecks(
+            apiBase,
+            token,
+            repo,
+            pr.number,
+            activeHeadSha
+          );
+          if (!checkOutcome.ok) {
+            return {
+              merged: false,
+              ref: `PR #${pr.number}`,
+              prNumber: pr.number,
+              issueId,
+              branch: pr.head.ref,
+              baseBranch: pr.base.ref,
+              commitSha: activeHeadSha,
+              url: pr.html_url,
+              summary: `Updated PR #${pr.number} branch to ${activeHeadSha.slice(0, 7)}; deferring merge until checks pass (${checkOutcome.reason})`,
+            };
+          }
+        }
+        mergeRes = await attemptMerge(activeHeadSha);
       } else {
         throw err;
       }

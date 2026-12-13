@@ -40,11 +40,13 @@ const SENSITIVE_ENV_SUFFIXES = [
 
 /**
  * Normalizes a workspace-relative path to POSIX form without leading `./`.
- * Returns `null` if the path attempts directory traversal (`..`) or is absolute (`/`).
+ * Returns `null` if the path attempts directory traversal (`..`), is absolute (`/`),
+ * uses a Windows drive prefix (`C:` or `C:/`), or contains null bytes.
  */
 export function normalizeRelativePath(filePath: string): string | null {
+  if (!filePath || filePath.includes("\0")) return null;
   const posix = filePath.replace(/\\/g, "/").trim();
-  if (!posix || posix.startsWith("/") || /^[A-Za-z]:\//.test(posix)) {
+  if (!posix || posix.startsWith("/") || /^[A-Za-z]:/.test(posix)) {
     return null;
   }
   const parts: string[] = [];
@@ -53,46 +55,91 @@ export function normalizeRelativePath(filePath: string): string | null {
     if (seg === "..") return null;
     parts.push(seg);
   }
-  return parts.join("/");
+  return parts.length > 0 ? parts.join("/") : null;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  let re = "^";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        // Handle `/**` or `**/` or standalone `**`
+        if (pattern[i + 2] === "/") {
+          re += "(?:.*/)?";
+          i += 3;
+        } else {
+          re += ".*";
+          i += 2;
+        }
+      } else {
+        re += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      re += "[^/]";
+      i += 1;
+    } else {
+      re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i += 1;
+    }
+  }
+  re += "$";
+  return new RegExp(re, "i");
 }
 
 /**
- * Hardened protected-path matcher.
- * - Rejects absolute paths and `..` traversal unconditionally (returns true = violation).
- * - Matches exact paths, `dir/**` prefixes, and `*.ext` / prefix wildcards cleanly.
+ * Hardened protected-path matcher (case-insensitive for macOS/Windows safety).
+ * - Rejects absolute paths, Windows drive-relative paths, and `..` traversal unconditionally (returns true = violation).
+ * - Matches exact paths, `dir/**` prefixes, `dir/*`, `*.ext`, `.env*`, and `**\/*.key` globs cleanly.
  */
 export function matchesProtectedPath(filePath: string, pattern: string): boolean {
   const norm = normalizeRelativePath(filePath);
   if (norm === null) return true; // Traversal or absolute path is always a protected-path violation
 
-  const normPat = pattern.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+  const normLower = norm.toLowerCase();
+  const normPat = pattern.replace(/\\/g, "/").replace(/^\.\//, "").trim().toLowerCase();
   if (!normPat) return false;
 
   if (normPat.endsWith("/**")) {
     const prefix = normPat.slice(0, -3);
-    return norm === prefix || norm.startsWith(`${prefix}/`);
+    if (!prefix) return true;
+    return normLower === prefix || normLower.startsWith(`${prefix}/`);
   }
-  if (normPat.endsWith("/*")) {
-    const prefix = normPat.slice(0, -2);
-    return norm.startsWith(`${prefix}/`) && !norm.slice(prefix.length + 1).includes("/");
+  if (normPat.includes("*") || normPat.includes("?")) {
+    return globToRegExp(normPat).test(normLower);
   }
-  return norm === normPat;
+  return normLower === normPat;
 }
 
 /**
- * Checks a set of candidate FileChanges against path-traversal and trust deny_paths.
+ * Checks whether a normalized workspace path touches any `.git` segment (case-insensitive).
+ */
+export function isGitMetadataPath(filePath: string): boolean {
+  const norm = normalizeRelativePath(filePath);
+  if (norm === null) return true;
+  return norm
+    .toLowerCase()
+    .split("/")
+    .some((seg) => seg === ".git");
+}
+
+/**
+ * Checks a set of candidate FileChanges against path-traversal, `.git` metadata,
+ * and `trust.deny_paths` (defaults to `DEFAULT_DENY_PATHS` when omitted).
  */
 export function findDeniedPathViolation(
   changes: FileChange[],
   denyPaths?: string[]
 ): { path: string; pattern: string } | null {
-  const effectiveDeny = denyPaths ?? [];
+  const effectiveDeny = denyPaths ?? DEFAULT_DENY_PATHS;
   for (const ch of changes) {
     const norm = normalizeRelativePath(ch.path);
     if (norm === null) {
       return { path: ch.path, pattern: "<path-traversal-or-absolute>" };
     }
-    if (norm === ".git" || norm.startsWith(".git/")) {
+    if (isGitMetadataPath(norm)) {
       return { path: ch.path, pattern: ".git/**" };
     }
     for (const pat of effectiveDeny) {
@@ -102,6 +149,25 @@ export function findDeniedPathViolation(
     }
   }
   return null;
+}
+
+/**
+ * Redacts credentials, git HTTP auth headers, bearer tokens, and common provider API keys
+ * from error messages before logging, emitting telemetry, or posting public issue comments.
+ */
+export function redactSecrets(text: string, extraSecrets: string[] = []): string {
+  let out = text;
+  for (const secret of extraSecrets) {
+    if (secret && secret.length >= 6) {
+      out = out.split(secret).join("***REDACTED***");
+    }
+  }
+  out = out.replace(/AUTHORIZATION:\s*(?:basic|bearer)\s+[^\s'"]+/gi, "AUTHORIZATION: ***REDACTED***");
+  out = out.replace(/(http\.[^\s=]*extraheader=)[^\s'"]+/gi, "$1***REDACTED***");
+  out = out.replace(/x-access-token:[^\s@'"]+/gi, "x-access-token:***REDACTED***");
+  out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi, "$1***REDACTED***$2");
+  out = out.replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,}|lin_api_[A-Za-z0-9_-]{10,})\b/g, "***REDACTED***");
+  return out;
 }
 
 /**

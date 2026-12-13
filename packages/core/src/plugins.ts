@@ -78,6 +78,8 @@ export interface FileChange {
   previousContent?: string;
   linesAdded: number;
   linesRemoved: number;
+  /** True when the file was deleted in the workspace (used by authoritative git diff inspection). */
+  deleted?: boolean;
 }
 
 export interface WorkspaceHandle {
@@ -95,6 +97,8 @@ export interface WorkspaceHandle {
   sandbox?: SandboxConfig;
   /** Workspace creation strategy used for this handle ("worktree" or container-native "clone") */
   workspaceMode?: "worktree" | "clone";
+  /** Immutable base commit SHA captured when the workspace was created (for authoritative git diff checks). */
+  baseCommitSha?: string;
 }
 
 export interface SkillDocument {
@@ -346,6 +350,16 @@ export interface RepoPlugin {
     ctx: PluginContext,
     workspace: WorkspaceHandle
   ): Promise<void>;
+  /**
+   * Optional authoritative workspace diff inspector (captures committed, uncommitted,
+   * deleted, and renamed files against `workspace.baseCommitSha` so workers/gates cannot
+   * bypass `deny_paths`, `max_files_changed`, or reviewers).
+   */
+  inspectWorkspaceChanges?(
+    repoConfig: RepoConfig,
+    ctx: PluginContext,
+    workspace: WorkspaceHandle
+  ): Promise<FileChange[]>;
   readSkill?(ctx: PluginContext, skillPath: string): Promise<SkillDocument | undefined>;
 }
 
@@ -367,6 +381,10 @@ export interface TargetMergeInput {
   mergeMethod?: "squash" | "merge" | "rebase";
   deleteBranch?: boolean;
   dryRun?: boolean;
+  /** Optional head commit SHA verified during `checkMergeReady()` to prevent TOCTOU races */
+  expectedHeadSha?: string;
+  /** When true, require CI checks to pass on the new head SHA after an auto-rebase `/update-branch` */
+  requireChecks?: boolean;
 }
 
 export interface TargetMergeResult {
@@ -399,6 +417,8 @@ export interface TargetMergeReadinessResult {
   /** Target-specific ref (e.g. PR number "9" or issue ID "GH-7") to pass to `merge()` */
   ref?: string;
   prNumber?: number;
+  /** Exact head commit SHA of the PR that passed approval and check verification */
+  headSha?: string;
   alreadyMerged?: boolean;
   approvedBy?: string;
   reason: string;

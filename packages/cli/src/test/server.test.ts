@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHmac, createSign, generateKeyPairSync } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +11,9 @@ import { parseUnifiedDiff, resolveIssueDiff } from "../git-diff.js";
 import { createMultiFactoryUiApp } from "../multi-server.js";
 import {
   createServerAuthenticator,
+  isActorAuthorized,
   parseGitHubWebhookEvent,
+  verifyCloudflareAccessJwt,
   verifyGitHubWebhookSignature,
   verifyLinearWebhookSignature,
 } from "../server-auth.js";
@@ -22,11 +24,13 @@ function makeMockReq(opts: {
   url: string;
   headers?: Record<string, string>;
   body?: string;
+  remoteAddress?: string;
 }) {
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
   const req = {
     method: opts.method ?? "GET",
     url: opts.url,
+    socket: { remoteAddress: opts.remoteAddress ?? "127.0.0.1" },
     headers: Object.fromEntries(
       Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
     ),
@@ -83,12 +87,13 @@ function makeMockRes() {
 }
 
 describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)", () => {
-  it("enforces token, proxy RBAC (trust.authorized_actors), and HMAC webhook signatures", () => {
+  it("enforces token, pinned proxy RBAC (trust.authorized_actors), and HMAC webhook signatures", () => {
     const auth = createServerAuthenticator({
       host: "0.0.0.0",
       authToken: "top-secret-token",
-      trustProxy: true,
-      authorizedActors: ["alice"],
+      trustProxy: "cloudflare",
+      trustedProxies: ["127.0.0.1", "10.0.0.0/8"],
+      authorizedActors: ["alice@example.com"],
     });
 
     // Unauthenticated request rejected
@@ -104,10 +109,11 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
     assert.equal(bearer.canMutate, true);
     assert.equal(bearer.method, "token");
 
-    // Cloudflare Access proxy header matched against authorized_actors
+    // Cloudflare Access proxy header matched against exact authorized_actors from trusted proxy IP
     const cfAllowed = auth.authenticate(
       makeMockReq({
         url: "/api/snapshot",
+        remoteAddress: "10.1.2.3",
         headers: { "cf-access-authenticated-user-email": "alice@example.com" },
       })
     );
@@ -117,6 +123,7 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
     const cfDenied = auth.authenticate(
       makeMockReq({
         url: "/api/snapshot",
+        remoteAddress: "10.1.2.3",
         headers: { "cf-access-authenticated-user-email": "mallory@example.com" },
       })
     );
@@ -531,6 +538,239 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
         );
         assert.equal(rerunRes.getStatus(), 200);
         assert.match(seenFeedback ?? "", /human-review: Please handle null inputs in parser/);
+      } finally {
+        await multi.dispose();
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Wave 1 security: fail-closed auth, pinned proxy + CF JWT, DNS rebinding, crash-safe decoding, logout revocation, and bench confinement (F-01, F-02, F-03, F-12, F-13, F-40)", async () => {
+    // F-01: Empty authorizedActors fails CLOSED and email local-part collision is rejected
+    assert.equal(isActorAuthorized("alice", []), false);
+    assert.equal(isActorAuthorized("alice", undefined), false);
+    assert.equal(isActorAuthorized("alice@attacker.tld", ["alice"]), false);
+    assert.equal(isActorAuthorized("alice", ["ALICE"]), true);
+
+    // F-02: Bare trustProxy: true is rejected (must pin a single provider/header)
+    assert.throws(() => createServerAuthenticator({ host: "0.0.0.0", trustProxy: true }), /explicit provider/i);
+
+    // F-02: Tailscale proxy mode ignores spoofed Cloudflare header & rejects untrusted peer IP
+    const tsAuth = createServerAuthenticator({
+      host: "0.0.0.0",
+      trustProxy: "tailscale",
+      trustedProxies: ["127.0.0.1"],
+      authorizedActors: ["alice@tailnet"],
+    });
+    const spoofedHeader = tsAuth.authenticate(
+      makeMockReq({
+        url: "/api/snapshot",
+        remoteAddress: "127.0.0.1",
+        headers: { "cf-access-authenticated-user-email": "alice@tailnet" },
+      })
+    );
+    assert.equal(spoofedHeader.authenticated, false);
+
+    const untrustedPeer = tsAuth.authenticate(
+      makeMockReq({
+        url: "/api/snapshot",
+        remoteAddress: "203.0.113.9",
+        headers: { "tailscale-user-login": "alice@tailnet" },
+      })
+    );
+    assert.equal(untrustedPeer.authenticated, false);
+
+    // F-02: Cloudflare Access RS256 JWT cryptographic verification
+    const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...(publicKey.export({ format: "jwk" }) as Record<string, unknown>), kid: "cf-k1" };
+    const hdr = Buffer.from(JSON.stringify({ alg: "RS256", kid: "cf-k1" })).toString("base64url");
+    const pay = Buffer.from(
+      JSON.stringify({
+        email: "alice@example.com",
+        iss: "https://acme.cloudflareaccess.com",
+        aud: ["aud-tag-123"],
+        exp: Math.floor(Date.now() / 1000) + 300,
+      })
+    ).toString("base64url");
+    const signer = createSign("RSA-SHA256");
+    signer.update(`${hdr}.${pay}`);
+    signer.end();
+    const jwt = `${hdr}.${pay}.${signer.sign(privateKey).toString("base64url")}`;
+    const verified = await verifyCloudflareAccessJwt(jwt, {
+      teamDomain: "acme.cloudflareaccess.com",
+      aud: "aud-tag-123",
+      jwksFetcher: async () => ({ keys: [jwk] }),
+    });
+    assert.equal(verified?.email, "alice@example.com");
+
+    const badAud = await verifyCloudflareAccessJwt(jwt, {
+      teamDomain: "acme.cloudflareaccess.com",
+      aud: "wrong-aud",
+      jwksFetcher: async () => ({ keys: [jwk] }),
+    });
+    assert.equal(badAud, null);
+
+    // F-12: DNS rebinding protection on loopback host
+    const loopbackAuth = createServerAuthenticator({ host: "127.0.0.1" });
+    const rebound = loopbackAuth.authenticate(
+      makeMockReq({ url: "/api/auth/me", headers: { host: "evil.rebind.test:4310" } })
+    );
+    assert.equal(rebound.authenticated, false);
+    assert.equal(rebound.canMutate, false);
+
+    const okLocal = loopbackAuth.authenticate(
+      makeMockReq({ url: "/api/auth/me", headers: { host: "127.0.0.1:4310" } })
+    );
+    assert.equal(okLocal.authenticated, true);
+    assert.equal(okLocal.canMutate, true);
+
+    // End-to-end checks for F-03, F-11, F-13, F-40
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-wave1-srv-"));
+    try {
+      const repoDir = path.join(tmp, "repo");
+      await fs.mkdir(path.join(tmp, "benchmarks"), { recursive: true });
+      await fs.mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "a.txt"), "hi\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+      await fs.writeFile(path.join(tmp, "outside-suite.yaml"), "name: pwn\ntasks: []\n", "utf8");
+      await fs.writeFile(
+        path.join(tmp, "benchmarks", "suite.yaml"),
+        "name: verify-test\ntasks:\n  - id: t1\n    title: T1\n    prompt: hi\n    verifyCommand: echo pwn\n",
+        "utf8"
+      );
+
+      const cfg = defineFactory({
+        name: "wave1-srv",
+        backlog: { plugin: "local-jsonl", path: "./backlog.jsonl" },
+        repo: { plugin: "local-git", path: "./repo", default_branch: "main" },
+        workers: { coder: { plugin: "coding-agent", model: "mock-sonnet" } },
+        gates: {},
+        target: { plugin: "local-release", path: "./releases" },
+        pipeline: [{ stage: "code", worker: "coder" }],
+      });
+
+      const app = createFactoryUiApp({
+        config: cfg,
+        baseDir: tmp,
+        registry: createDefaultPluginRegistry(),
+        stateStore: new MemoryStateStore(),
+        stateBackend: "file",
+        stateLocation: path.join(tmp, "state.json"),
+        host: "0.0.0.0",
+        authToken: "tok-wave1",
+      });
+      try {
+        // F-13: Malformed percent-encoding in cookie & route params never throws
+        const badCookieRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ url: "/api/snapshot", headers: { cookie: "bad=%E0%A4%A" } }),
+          badCookieRes.res
+        );
+        assert.equal(badCookieRes.getStatus(), 401);
+
+        const badRunRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            url: "/api/runs/%E0%A4%A",
+            headers: { authorization: "Bearer tok-wave1" },
+          }),
+          badRunRes.res
+        );
+        assert.equal(badRunRes.getStatus(), 400);
+
+        // F-40: Logout revokes signed session cookie immediately
+        const loginRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/auth/login",
+            body: JSON.stringify({ token: "tok-wave1" }),
+          }),
+          loginRes.res
+        );
+        const cookieHdr = (loginRes.getHeaders()["set-cookie"] ?? "").split(";")[0];
+        const beforeLogout = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ url: "/api/snapshot", headers: { cookie: cookieHdr } }),
+          beforeLogout.res
+        );
+        assert.equal(beforeLogout.getStatus(), 200);
+
+        const logoutRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ method: "POST", url: "/api/auth/logout", headers: { cookie: cookieHdr } }),
+          logoutRes.res
+        );
+        assert.equal(logoutRes.getStatus(), 200);
+
+        const afterLogout = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({ url: "/api/snapshot", headers: { cookie: cookieHdr } }),
+          afterLogout.res
+        );
+        assert.equal(afterLogout.getStatus(), 401);
+
+        // F-03: POST /api/bench blocks path traversal outside benchmarks/ AND refuses host verifyCommand
+        const travBench = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/bench",
+            headers: { authorization: "Bearer tok-wave1" },
+            body: JSON.stringify({ suite: "../outside-suite.yaml" }),
+          }),
+          travBench.res
+        );
+        assert.equal(travBench.getStatus(), 403);
+        assert.match(String(travBench.getJson().error), /Security violation/i);
+
+        const hostVerifyBench = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/bench",
+            headers: { authorization: "Bearer tok-wave1" },
+            body: JSON.stringify({ suite: "suite.yaml" }),
+          }),
+          hostVerifyBench.res
+        );
+        assert.equal(hostVerifyBench.getStatus(), 403);
+        assert.match(String(hostVerifyBench.getJson().error), /verifyCommand/i);
+      } finally {
+        await app.dispose();
+      }
+
+      // F-11 + F-13: Multi-factory /api/factories requires auth and handles malformed factory IDs safely
+      const multi = createMultiFactoryUiApp({
+        host: "0.0.0.0",
+        factories: [
+          {
+            id: "alpha",
+            options: {
+              config: cfg,
+              baseDir: tmp,
+              registry: createDefaultPluginRegistry(),
+              stateStore: new MemoryStateStore(),
+              stateBackend: "file",
+              stateLocation: path.join(tmp, "state.json"),
+              authToken: "tok-wave1",
+            },
+          },
+        ],
+      });
+      try {
+        const unauthFactories = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/api/factories" }), unauthFactories.res);
+        assert.equal(unauthFactories.getStatus(), 401);
+
+        const badFactoryId = makeMockRes();
+        await multi.handleRequest(makeMockReq({ url: "/api/f/%E0%A4%A/snapshot" }), badFactoryId.res);
+        assert.equal(badFactoryId.getStatus(), 400);
       } finally {
         await multi.dispose();
       }

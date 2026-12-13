@@ -15,6 +15,7 @@ import {
   WorkspaceHandle,
 } from "@ffimpl/core";
 import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { isRemoteSandbox } from "./remote-sandbox.js";
 
 const execAsync = promisify(exec);
 
@@ -113,8 +114,8 @@ export class LocalHealthProbePlugin implements ProbePlugin {
   async check(config: ProbeConfig, ctx: PluginContext, release: ReleaseArtifact): Promise<ProbeResult> {
     if (config.command) {
       const scrub = ctx.trust?.scrub_host_env !== false;
-      const inDocker = isContainerSandbox(ctx.sandbox);
-      if (inDocker && ctx.sandbox) {
+      const sandboxed = isContainerSandbox(ctx.sandbox) || isRemoteSandbox(ctx.sandbox);
+      if (sandboxed && ctx.sandbox) {
         const workdir = ctx.sandbox.workdir ?? "/workspace";
         const res = await runInWorkspaceSandbox(
           {
@@ -135,22 +136,25 @@ export class LocalHealthProbePlugin implements ProbePlugin {
           scrub,
           { workspaceReadOnly: true }
         );
+        const sandboxTag = isRemoteSandbox(ctx.sandbox)
+          ? `${ctx.sandbox.plugin} sandbox`
+          : "docker sandbox";
         if (res.exitCode === 0) {
           return {
             healthy: true,
             summary:
               (res.stdout.trim() || `Probe command passed for ${release.releaseId}`) +
-              " (docker sandbox)",
+              ` (${sandboxTag})`,
           };
         }
         const details = [res.stderr, res.stdout].filter(Boolean).join("\n").trim();
         return {
           healthy: false,
-          summary: `Health probe failed on ${release.releaseId} (docker sandbox)`,
+          summary: `Health probe failed on ${release.releaseId} (${sandboxTag})`,
           details,
           suggestedIssue: {
             title: `[Regression] Post-merge probe failed on ${release.releaseId}`,
-            description: `Post-merge probe \`${config.command}\` failed inside Docker:\n\`\`\`\n${details.slice(0, 800)}\n\`\`\``,
+            description: `Post-merge probe \`${config.command}\` failed inside ${sandboxTag}:\n\`\`\`\n${details.slice(0, 800)}\n\`\`\``,
           },
         };
       }

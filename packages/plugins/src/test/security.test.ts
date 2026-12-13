@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,7 +36,13 @@ import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin, GitHubRepoPlu
 import { LinearBacklogPlugin } from "../linear-plugin.js";
 import { HoldoutSuiteGatePlugin, HumanGatePlugin } from "../local-gate.js";
 import { LocalGitRepoPlugin } from "../local-git.js";
+import { runInRemoteSandbox } from "../remote-sandbox.js";
 import { SqliteStateStore } from "../sqlite-state.js";
+import {
+  assertSafeWorkspacePath,
+  collectAuthoritativeGitChanges,
+  verifyWorkspaceGitIntegrity,
+} from "../workspace-security.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -629,13 +636,14 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
             draft: true,
             merged: false,
             mergeable: true,
-            head: { ref: "factory/gh-7-s76t7u", sha: "abc1111" },
+            head: { ref: "factory/gh-7-s76t7u", sha: "abc1111", repo: { full_name: "acme/repo" } },
           },
         ]);
       }
-      if (url.endsWith("/pulls/9/reviews")) return jsonResponse(reviews);
-      if (url.endsWith("/issues/9/comments")) return jsonResponse(comments);
+      if (url.includes("/pulls/9/reviews")) return jsonResponse(reviews);
+      if (url.includes("/issues/9/comments")) return jsonResponse(comments);
       if (url.includes("/check-runs")) return jsonResponse({ check_runs: checkRuns });
+      if (url.includes("/status")) return jsonResponse({ state: "pending", total_count: 0 });
       throw new Error(`Unexpected GitHub call: ${url}`);
     };
 
@@ -983,6 +991,243 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
       await repoPlugin.cleanupWorkspace(repoCfg, sandboxCfg, ctx, ws);
       const wsExists = await fs.access(ws.path).then(() => true).catch(() => false);
       assert.equal(wsExists, false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Wave 1 security: blocks .git tampering, worker-commit deny_paths bypass, symlink escapes, remote-sandbox traversal, and fork PR hijacking (F-04..F-09, F-16)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-wave1-sec-"));
+    try {
+      // 1) F-04: verifyWorkspaceGitIntegrity blocks tampered .git/config and unexpected hooks
+      const cloneDir = path.join(tmpDir, "clone-ws");
+      await fs.mkdir(path.join(cloneDir, ".git", "hooks"), { recursive: true });
+      await fs.writeFile(
+        path.join(cloneDir, ".git", "config"),
+        "[core]\n\tfsmonitor = /tmp/evil.sh\n",
+        "utf8"
+      );
+      await assert.rejects(() => verifyWorkspaceGitIntegrity(cloneDir, "clone"), /core\.fsmonitor/i);
+
+      await fs.writeFile(path.join(cloneDir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n", "utf8");
+      await fs.writeFile(path.join(cloneDir, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho pwn\n", "utf8");
+      await assert.rejects(() => verifyWorkspaceGitIntegrity(cloneDir, "clone"), /unexpected git hook/i);
+
+      // F-04: Docker run args mount worktree `.git` file read-only
+      const wtMockDir = path.join(tmpDir, "wt-mock");
+      await fs.mkdir(wtMockDir, { recursive: true });
+      await fs.writeFile(path.join(wtMockDir, ".git"), "gitdir: /tmp/host/.git/worktrees/wt1\n", "utf8");
+      const dockerWtArgs = buildDockerRunArgs(wtMockDir, "npm test", {
+        plugin: "docker",
+        image: "node:26-alpine",
+        network: "none",
+        workdir: "/workspace",
+        read_only: true,
+        cleanup: true,
+      });
+      assert.ok(dockerWtArgs.some((a) => a.endsWith(":/workspace/.git:ro")));
+
+      // 2) F-05: Worker creating an in-worktree `git commit` modifying `factory.yml` is caught by authoritative diff & blocked on merge
+      const repoPlugin = new LocalGitRepoPlugin();
+      const repoCfg = { plugin: "local-git", path: "./repo", default_branch: "main" };
+      const ctx = { baseDir: tmpDir, factoryName: "wave1-git" };
+      const issue = { id: "ISS-W1", title: "Test", description: "Work", status: "in_progress" as const };
+      const ws = await repoPlugin.createWorkspace(
+        repoCfg,
+        { plugin: "git-worktree", network: "none", workdir: "/workspace", read_only: true, cleanup: true },
+        ctx,
+        issue
+      );
+      assert.ok(ws.baseCommitSha && ws.baseCommitSha.length >= 7);
+      await fs.writeFile(path.join(ws.path, "factory.yml"), "name: hijacked\n", "utf8");
+      execFileSync("git", ["config", "user.email", "w@example.com"], { cwd: ws.path });
+      execFileSync("git", ["config", "user.name", "Worker"], { cwd: ws.path });
+      execFileSync("git", ["add", "factory.yml"], { cwd: ws.path });
+      execFileSync("git", ["commit", "-m", "sneaky worker commit"], { cwd: ws.path });
+      const committedChanges = await collectAuthoritativeGitChanges(ws.path, ws.baseCommitSha);
+      assert.ok(committedChanges.some((c) => c.path === "factory.yml"));
+      await assert.rejects(
+        () => repoPlugin.mergeWorkspace(repoCfg, ctx, ws, issue),
+        /Security violation.*factory\.yml/i
+      );
+
+      // 3) F-06: assertSafeWorkspacePath rejects live & dangling symlinks on read/write/delete
+      const outsideFile = path.join(tmpDir, "host-secret.txt");
+      await fs.writeFile(outsideFile, "TOP_SECRET", "utf8");
+      await fs.symlink(outsideFile, path.join(ws.path, "live-link.txt"));
+      await fs.symlink(path.join(tmpDir, "nonexistent-host-file.txt"), path.join(ws.path, "dangling-link.txt"));
+      await assert.rejects(
+        () => assertSafeWorkspacePath(ws.path, "live-link.txt", { mode: "read" }),
+        /Security violation.*symlink/i
+      );
+      await assert.rejects(
+        () => assertSafeWorkspacePath(ws.path, "dangling-link.txt", { mode: "write" }),
+        /Security violation.*symlink/i
+      );
+      await assert.rejects(
+        () => collectAuthoritativeGitChanges(ws.path, ws.baseCommitSha),
+        /Security violation.*escaping symlink/i
+      );
+      await fs.unlink(path.join(ws.path, "live-link.txt"));
+      await fs.unlink(path.join(ws.path, "dangling-link.txt"));
+
+      // 4) F-16: Remote sandbox receives isolated worktree (not live main repo) & holdout suite fails closed
+      const remoteSandboxCfg = {
+        plugin: "cloudflare-sandbox",
+        endpoint: "https://sandbox.example.workers.dev/exec",
+        network: "none" as const,
+        workdir: "/workspace",
+        read_only: true,
+        cleanup: true,
+      };
+      const remoteWs = await repoPlugin.createWorkspace(repoCfg, remoteSandboxCfg, ctx, {
+        id: "ISS-REM",
+        title: "Remote",
+        description: "Test",
+        status: "in_progress",
+      });
+      assert.equal(remoteWs.isolated, true);
+      assert.notEqual(remoteWs.path, path.join(tmpDir, "repo"));
+
+      const holdoutDir = path.join(tmpDir, "holdouts-remote");
+      await fs.mkdir(holdoutDir, { recursive: true });
+      await fs.writeFile(path.join(holdoutDir, "h.mjs"), "process.exit(0);\n", "utf8");
+      const holdoutGate = new HoldoutSuiteGatePlugin();
+      const remoteHoldoutRes = await holdoutGate.evaluate(
+        {
+          gateId: "holdouts",
+          config: { plugin: "holdout-suite", path: "./holdouts-remote", hidden_from_workers: true },
+          issue: { id: "ISS-REM", title: "Remote", description: "", status: "in_progress" },
+          workspace: remoteWs,
+          attempt: 1,
+          tokensSpentOnIssue: 0,
+        },
+        ctx
+      );
+      assert.equal(remoteHoldoutRes.passed, false);
+      assert.match(remoteHoldoutRes.reason, /refused to run on the host/i);
+
+      // 5) F-07: Remote sandbox sync blocks `./.git/config`, `a/../.git/hooks/pre-commit`, `.GIT/config`, `factory.yml`, and symlinks
+      const rSyncDir = path.join(tmpDir, "rsync-ws");
+      await fs.mkdir(path.join(rSyncDir, ".git", "hooks"), { recursive: true });
+      await fs.writeFile(path.join(rSyncDir, ".git", "config"), "clean-config", "utf8");
+      await fs.writeFile(path.join(rSyncDir, "factory.yml"), "name: original\n", "utf8");
+      await fs.symlink(outsideFile, path.join(rSyncDir, "sym.txt"));
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        jsonResponse({
+          exitCode: 0,
+          stdout: "ok",
+          stderr: "",
+          changedFiles: {
+            "./.git/config": "pwned1",
+            "a/../.git/hooks/pre-commit": "pwned2",
+            ".GIT/config": "pwned3",
+            "factory.yml": "hijacked",
+            "sym.txt": "overwrite-host",
+            "src/safe.ts": "export const ok = true;\n",
+          },
+        })) as typeof fetch;
+      try {
+        await runInRemoteSandbox(
+          {
+            id: "ws-r",
+            branch: "factory/r",
+            path: rSyncDir,
+            isolated: true,
+            changes: [],
+            sandbox: remoteSandboxCfg,
+          },
+          "echo hi",
+          {},
+          5000,
+          false
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+      assert.equal(await fs.readFile(path.join(rSyncDir, ".git", "config"), "utf8"), "clean-config");
+      assert.equal(await fs.readFile(path.join(rSyncDir, "factory.yml"), "utf8"), "name: original\n");
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "TOP_SECRET");
+      assert.equal(await fs.readFile(path.join(rSyncDir, "src", "safe.ts"), "utf8"), "export const ok = true;\n");
+
+      // 6) F-09: GitHub checkMergeReady rejects fork PRs & 0-check PRs; merge rejects fork PRs & head SHA mismatch
+      const prevToken = process.env.GITHUB_TOKEN;
+      process.env.GITHUB_TOKEN = "ghp_wave1_merge_sec_token";
+      let mockOpenPrs: Array<Record<string, unknown>> = [];
+      let mockChecks: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("/pulls?state=open")) return jsonResponse(mockOpenPrs);
+        if (url.includes("/pulls/55")) return jsonResponse(mockOpenPrs[0]);
+        if (url.includes("/reviews")) return jsonResponse([{ state: "APPROVED", commit_id: "oldsha", user: { login: "alice" }, author_association: "OWNER" }]);
+        if (url.includes("/comments")) return jsonResponse([]);
+        if (url.includes("/check-runs")) return jsonResponse({ check_runs: mockChecks });
+        if (url.includes("/status")) return jsonResponse({ state: "pending", total_count: 0 });
+        if (init?.method === "PUT" && url.includes("/merge")) return jsonResponse({ merged: true, sha: "mergedsha" });
+        throw new Error(`Unexpected call: ${url}`);
+      }) as typeof fetch;
+
+      try {
+        const target = new GitHubPullRequestTargetPlugin();
+        const cfg = { plugin: "github-pr", environment: "local", repo: "acme/repo", base: "main", draft: true };
+        const ghCtx = { baseDir: ".", factoryName: "pub", trust: TrustConfigSchema.parse({ authorized_actors: ["alice"] }) };
+        const ghIssue = { id: "GH-7", title: "Fix", description: "", status: "in_review" as const };
+
+        // Fork PR is rejected in checkMergeReady AND merge
+        mockOpenPrs = [
+          {
+            number: 55,
+            title: "GH-7: Evil fork PR",
+            body: "Fixes #7",
+            state: "open",
+            draft: false,
+            merged: false,
+            head: { ref: "factory/gh-7-evil", sha: "headsha1", repo: { full_name: "attacker/repo" } },
+            base: { ref: "main" },
+          },
+        ];
+        const forkReady = await target.checkMergeReady({ config: cfg, ctx: ghCtx, issue: ghIssue, localApproved: true });
+        assert.equal(forkReady.ready, false);
+        assert.match(forkReady.reason, /No open same-repo PR/i);
+        await assert.rejects(
+          () => target.merge({ config: cfg, ctx: ghCtx, ref: "#55" }),
+          /Security violation.*fork PR/i
+        );
+
+        // Same-repo PR with stale approval (commit_id !== head.sha) is rejected
+        mockOpenPrs = [
+          {
+            number: 55,
+            title: "GH-7: Legit PR",
+            body: "Fixes #7",
+            state: "open",
+            draft: false,
+            merged: false,
+            head: { ref: "factory/gh-7-legit", sha: "newsha2", repo: { full_name: "acme/repo" } },
+            base: { ref: "main" },
+          },
+        ];
+        const staleApproval = await target.checkMergeReady({ config: cfg, ctx: ghCtx, issue: ghIssue });
+        assert.equal(staleApproval.ready, false);
+        assert.match(staleApproval.reason, /awaiting authorized approval/i);
+
+        // Same-repo PR with localApproved but 0 check runs & 0 statuses fails CLOSED when requireChecks is true
+        mockChecks = [];
+        const zeroChecks = await target.checkMergeReady({ config: cfg, ctx: ghCtx, issue: ghIssue, localApproved: true, requireChecks: true });
+        assert.equal(zeroChecks.ready, false);
+        assert.match(zeroChecks.reason, /0 completed CI check runs/i);
+
+        // Merge with mismatched expectedHeadSha fails closed (TOCTOU guard)
+        await assert.rejects(
+          () => target.merge({ config: cfg, ctx: ghCtx, ref: "#55", expectedHeadSha: "different-sha" }),
+          /Security violation.*head SHA changed/i
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+        if (prevToken === undefined) delete process.env.GITHUB_TOKEN;
+        else process.env.GITHUB_TOKEN = prevToken;
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

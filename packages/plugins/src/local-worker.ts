@@ -17,6 +17,7 @@ import {
 } from "./llm-client.js";
 import { runAgentToolLoop } from "./agent-loop.js";
 import { runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { assertSafeWorkspacePath, collectAuthoritativeGitChanges } from "./workspace-security.js";
 
 const execAsync = promisify(exec);
 
@@ -30,7 +31,11 @@ function computeLineStats(prev: string | undefined, next: string): { added: numb
 
 async function readWorkspaceFile(wsPath: string, relPath: string): Promise<string | undefined> {
   try {
-    return await fs.readFile(path.join(wsPath, relPath), "utf8");
+    const { absPath } = await assertSafeWorkspacePath(wsPath, relPath, {
+      mode: "read",
+      blockGit: true,
+    });
+    return await fs.readFile(absPath, "utf8");
   } catch {
     return undefined;
   }
@@ -80,28 +85,17 @@ export class ShellWorkerPlugin implements WorkerPlugin {
     }
     const stdout = execRes.stdout;
 
-    // Discover files created/modified by the command via `git status --porcelain`
-    const changes: FileChange[] = [];
+    // Discover all files created/modified/deleted/committed by the command authoritatively
+    let changes: FileChange[] = [];
     try {
-      const { stdout: statusOut } = await execAsync("git status --porcelain -uall", {
-        cwd: input.workspace.path,
-      });
-      for (const line of statusOut.split("\n")) {
-        if (!line.trim()) continue;
-        const rel = line.slice(3).trim();
-        const full = path.join(input.workspace.path, rel);
-        const stat = await fs.stat(full).catch(() => null);
-        if (stat?.isFile()) {
-          const content = await fs.readFile(full, "utf8");
-          changes.push({
-            path: rel,
-            content,
-            linesAdded: content.split("\n").length,
-            linesRemoved: 0,
-          });
-        }
+      changes = await collectAuthoritativeGitChanges(
+        input.workspace.path,
+        input.workspace.baseCommitSha
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("Security violation")) {
+        throw err;
       }
-    } catch {
       // Non-git workspace fallback
     }
 

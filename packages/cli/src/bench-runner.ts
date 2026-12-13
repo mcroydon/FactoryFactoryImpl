@@ -17,6 +17,7 @@ import {
   PluginRegistry,
   summarizeBenchmarkResults,
 } from "@ffimpl/core";
+import { isContainerSandbox, isRemoteSandbox } from "@ffimpl/plugins";
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +28,11 @@ export interface LoadedBenchmarkSuite {
   tasks: Array<BenchmarkTask & { baseCommit: string }>;
 }
 
+export interface LoadBenchmarkSuiteOptions {
+  /** Confine suite & task files strictly inside `<baseDir>/benchmarks/` (used by HTTP `/api/bench`). */
+  confineToBenchmarksDir?: boolean;
+}
+
 export interface RunBenchmarkOptions {
   baseDir: string;
   config: FactoryConfig;
@@ -34,16 +40,62 @@ export interface RunBenchmarkOptions {
   suitePath?: string;
   variants: BenchmarkVariant[];
   taskFilter?: string[];
+  /** Confine suite & task paths strictly inside `<baseDir>/benchmarks/` (enforced on HTTP `/api/bench`). */
+  confineToBenchmarksDir?: boolean;
+  /** Allow executing `task.verifyCommand` directly on the host without a container/remote sandbox (default: true for CLI, false for HTTP `/api/bench`). */
+  allowHostVerifyCommand?: boolean;
   onProgress?: (msg: string) => void;
+}
+
+async function assertPathWithinRoot(rootDir: string, targetPath: string, label: string): Promise<string> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const lexicalRel = path.relative(resolvedRoot, resolvedTarget);
+  if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
+    throw new Error(`Security violation: ${label} "${targetPath}" escapes allowed directory "${rootDir}".`);
+  }
+  const realRoot = await fs.realpath(resolvedRoot);
+  const realTarget = await fs.realpath(resolvedTarget);
+  const realRel = path.relative(realRoot, realTarget);
+  if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+    throw new Error(`Security violation: symlink in ${label} "${targetPath}" escapes allowed directory "${rootDir}".`);
+  }
+  return realTarget;
 }
 
 export async function loadBenchmarkSuite(
   baseDir: string,
-  suitePathArg?: string
+  suitePathArg?: string,
+  opts: LoadBenchmarkSuiteOptions = {}
 ): Promise<LoadedBenchmarkSuite> {
-  const candidate = path.resolve(baseDir, suitePathArg ?? "benchmarks/suite.yaml");
+  const confineRoot = opts.confineToBenchmarksDir
+    ? path.join(baseDir, "benchmarks")
+    : undefined;
+
+  let candidate: string;
+  if (opts.confineToBenchmarksDir) {
+    const rawRel = (suitePathArg ?? "suite.yaml").trim();
+    // Accept both "suite.yaml" and "benchmarks/suite.yaml" relative to baseDir/benchmarks
+    const stripped = rawRel.replace(/^(\.\/)?benchmarks\//, "");
+    candidate = path.resolve(confineRoot!, stripped);
+  } else {
+    candidate = path.resolve(baseDir, suitePathArg ?? "benchmarks/suite.yaml");
+  }
+
   const stat = await fs.stat(candidate).catch(() => null);
   const resolvedSuitePath = stat?.isDirectory() ? path.join(candidate, "suite.yaml") : candidate;
+
+  if (confineRoot) {
+    await assertPathWithinRoot(confineRoot, resolvedSuitePath, "benchmark suite").catch((err) => {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        throw new Error(
+          `Benchmark suite not found at "${resolvedSuitePath}". Create \`benchmarks/suite.yaml\` (OFS-compatible) or pass \`--suite <path>\`.`
+        );
+      }
+      throw err;
+    });
+  }
+
   const suiteDir = path.dirname(resolvedSuitePath);
   const raw = await fs.readFile(resolvedSuitePath, "utf8").catch(() => {
     throw new Error(
@@ -58,6 +110,7 @@ export async function loadBenchmarkSuite(
   for (const entry of suite.tasks) {
     if (typeof entry === "string") {
       const taskPath = path.resolve(suiteDir, entry);
+      await assertPathWithinRoot(confineRoot ?? suiteDir, taskPath, "benchmark task");
       const taskYaml = await fs.readFile(taskPath, "utf8");
       const fallbackId = path.basename(taskPath).replace(/\.ya?ml$/i, "");
       const parsed = parseBenchmarkTaskYaml(taskYaml, fallbackId);
@@ -76,8 +129,15 @@ export async function loadBenchmarkSuite(
 }
 
 async function loadScorerGate(baseDir: string, slug: string): Promise<GateConfig | null> {
-  const scorerPath = path.join(baseDir, "scorers", slug, "scorer.md");
-  const md = await fs.readFile(scorerPath, "utf8").catch(() => null);
+  if (!/^[a-zA-Z0-9._-]+$/.test(slug) || slug.includes("..")) {
+    throw new Error(`Security violation: invalid benchmark scorer slug "${slug}".`);
+  }
+  const scorersRoot = path.join(baseDir, "scorers");
+  const scorerPath = path.join(scorersRoot, slug, "scorer.md");
+  const exists = await fs.access(scorerPath).then(() => true).catch(() => false);
+  if (!exists) return null;
+  const safeScorerPath = await assertPathWithinRoot(scorersRoot, scorerPath, `scorer "${slug}"`);
+  const md = await fs.readFile(safeScorerPath, "utf8").catch(() => null);
   if (md === null) return null;
   const { frontmatter, body } = parseMarkdownFrontmatter(md);
   const rawThreshold = frontmatter.minScore ?? frontmatter.passingScore ?? frontmatter.threshold;
@@ -114,6 +174,9 @@ async function cloneAtPinnedCommit(
   targetRepoDir: string,
   baseCommit: string
 ): Promise<string> {
+  if (!baseCommit || baseCommit.startsWith("-") || /\s/.test(baseCommit)) {
+    throw new Error(`Invalid benchmark baseCommit "${baseCommit}".`);
+  }
   await execFileAsync("git", ["clone", "--no-hardlinks", `file://${sourceRepo}`, targetRepoDir]);
   await execFileAsync("git", ["checkout", "-B", "bench-base", baseCommit], { cwd: targetRepoDir });
   const { stdout } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], { cwd: targetRepoDir });
@@ -219,7 +282,9 @@ export async function runBenchmarkSuite(options: RunBenchmarkOptions): Promise<{
   report: BenchmarkReport;
   savedPath: string;
 }> {
-  const suite = await loadBenchmarkSuite(options.baseDir, options.suitePath);
+  const suite = await loadBenchmarkSuite(options.baseDir, options.suitePath, {
+    confineToBenchmarksDir: options.confineToBenchmarksDir,
+  });
   const sourceRepo = await resolveSourceGitRepo(options.baseDir, options.config);
 
   const selectedTasks =
@@ -229,6 +294,17 @@ export async function runBenchmarkSuite(options: RunBenchmarkOptions): Promise<{
 
   if (selectedTasks.length === 0) {
     throw new Error(`No benchmark tasks matched filter [${(options.taskFilter ?? []).join(", ")}].`);
+  }
+
+  const sandboxed =
+    isContainerSandbox(options.config.sandbox) || isRemoteSandbox(options.config.sandbox);
+  if (options.allowHostVerifyCommand === false && !sandboxed) {
+    const taskWithVerify = selectedTasks.find((t) => Boolean(t.verifyCommand));
+    if (taskWithVerify) {
+      throw new Error(
+        `Security violation: refusing to execute benchmark verifyCommand for task "${taskWithVerify.id}" directly on the host over HTTP. Configure a container/remote sandbox or start the server with --allow-host-bench.`
+      );
+    }
   }
 
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "").replace("T", "-");

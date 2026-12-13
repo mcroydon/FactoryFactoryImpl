@@ -42,6 +42,7 @@ import { runBenchmarkSuite } from "./bench-runner.js";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
 import { createLiveRunRecorder } from "./observability.js";
 import { loadOfsDirectory } from "./ofs-loader.js";
+import { isLoopbackHost, resolveTrustProxyConfig } from "./server-auth.js";
 import { startFactoryUiServer } from "./ui-server.js";
 import { sanitizeFactoryRouteId, startMultiFactoryUiServer } from "./multi-server.js";
 
@@ -508,7 +509,7 @@ ${C.bold}Usage:${C.reset}
   ffimpl status     [path]                                   Inspect backlog, active leases, approvals, and USD cost
   ffimpl ui         [path] [--port 4310] [--host 127.0.0.1] [--watch] [--data-dir dir]
                                                              Start local Control Plane web UI (Board, Diffs, Approvals, Replay, Bench)
-  ffimpl serve      [path] [--factories dir1,dir2] [--host 0.0.0.0] [--port 4310] [--data-dir /data] [--auth-token T] [--trust-proxy]
+  ffimpl serve      [path] [--factories dir1,dir2] [--host 0.0.0.0] [--port 4310] [--data-dir /data] [--auth-token T] [--trust-proxy <provider>] [--trusted-proxies CIDRS]
                            [--webhook-secret S] [--interval 60] [--probe-interval 300] [--scout-on-idle] [--paused]
                                                              Run deployable server (multi-repo UI + Auth + Webhooks + Watch + /healthz)
   ffimpl schema     [--out file]                             Print or write JSON Schema (Draft 2020-12) for factory.yml
@@ -1375,7 +1376,33 @@ async function main(): Promise<void> {
       typeof flags["auth-token"] === "string"
         ? flags["auth-token"]
         : process.env.FFIMPL_UI_TOKEN;
-    const trustProxy = Boolean(flags["trust-proxy"]) || process.env.FFIMPL_TRUST_PROXY === "true";
+    const rawTrustProxy =
+      typeof flags["trust-proxy"] === "string"
+        ? flags["trust-proxy"]
+        : flags["trust-proxy"] === true
+          ? true
+          : process.env.FFIMPL_TRUST_PROXY && process.env.FFIMPL_TRUST_PROXY !== "false"
+            ? process.env.FFIMPL_TRUST_PROXY === "true"
+              ? true
+              : process.env.FFIMPL_TRUST_PROXY
+            : undefined;
+    const trustProxyConfig = resolveTrustProxyConfig(rawTrustProxy);
+    const trustProxy = trustProxyConfig ? (typeof rawTrustProxy === "string" ? rawTrustProxy : undefined) : undefined;
+    const trustedProxiesRaw =
+      typeof flags["trusted-proxies"] === "string"
+        ? flags["trusted-proxies"]
+        : process.env.FFIMPL_TRUSTED_PROXIES;
+    const trustedProxies = trustedProxiesRaw
+      ? trustedProxiesRaw.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    const cfTeamDomain = process.env.CF_ACCESS_TEAM_DOMAIN;
+    const cfAud = process.env.CF_ACCESS_AUD;
+    const cloudflareAccess =
+      cfTeamDomain && cfAud
+        ? { teamDomain: cfTeamDomain, aud: cfAud }
+        : undefined;
+    const allowAnonymousRead = Boolean(flags["allow-anonymous-read"]);
+    const allowHostBench = Boolean(flags["allow-host-bench"]);
     const webhookSecret =
       typeof flags["webhook-secret"] === "string"
         ? flags["webhook-secret"]
@@ -1390,6 +1417,21 @@ async function main(): Promise<void> {
             publicUrl: process.env.FFIMPL_PUBLIC_URL,
           }
         : undefined;
+
+    const hasExplicitAuth = Boolean(authToken || trustProxyConfig || githubOAuth);
+    if (!isLoopbackHost(host) && !hasExplicitAuth && !allowAnonymousRead) {
+      throw new Error(
+        `Refusing to bind ${cmd} to non-loopback host "${host}" without authentication. Configure --auth-token / FFIMPL_UI_TOKEN, --trust-proxy <cloudflare|tailscale|oauth2-proxy|header:name>, or GitHub OAuth (or pass --allow-anonymous-read for explicit read-only exposure).`
+      );
+    }
+
+    const assertActorsConfigured = (cfg: FactoryConfig) => {
+      if ((githubOAuth || trustProxyConfig) && !(cfg.trust?.authorized_actors && cfg.trust.authorized_actors.length > 0)) {
+        throw new Error(
+          `Refusing to start with ${githubOAuth ? "GitHub OAuth" : "--trust-proxy"} for factory "${cfg.name}" because trust.authorized_actors is empty. Add your authorized actor handles/emails to trust.authorized_actors in factory.yml.`
+        );
+      }
+    };
 
     const schedulerEnabled = isServe ? !Boolean(flags["no-watch"]) : Boolean(flags.watch);
     const intervalSec = flags.interval !== undefined ? Number(flags.interval) : 60;
@@ -1406,12 +1448,17 @@ async function main(): Promise<void> {
       ? factoriesRaw.split(",").map((s) => s.trim()).filter(Boolean)
       : [];
 
+    if (factoryTargets.length <= 1) {
+      assertActorsConfigured(config);
+    }
+
     const ui =
       factoryTargets.length > 1
         ? await (async () => {
             const mounted = [];
             for (const target of factoryTargets) {
               const loaded = await loadFactoryConfig(target);
+              assertActorsConfigured(loaded.config);
               const routeId = sanitizeFactoryRouteId(loaded.config.name);
               const fDataDir = dataDir ? path.join(dataDir, routeId) : undefined;
               const fStateConfig = fDataDir
@@ -1442,7 +1489,11 @@ async function main(): Promise<void> {
                   port,
                   authToken,
                   trustProxy,
+                  trustedProxies,
+                  cloudflareAccess,
                   githubOAuth,
+                  allowAnonymousRead,
+                  allowHostBench,
                   webhookSecret,
                   scheduler: {
                     enabled: schedulerEnabled,
@@ -1469,7 +1520,11 @@ async function main(): Promise<void> {
             port,
             authToken,
             trustProxy,
+            trustedProxies,
+            cloudflareAccess,
             githubOAuth,
+            allowAnonymousRead,
+            allowHostBench,
             webhookSecret,
             scheduler: {
               enabled: schedulerEnabled,

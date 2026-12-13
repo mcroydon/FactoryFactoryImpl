@@ -13,6 +13,7 @@ import {
   sanitizeRelativePath,
 } from "./llm-client.js";
 import { McpStdioClient } from "./mcp-client.js";
+import { assertSafeWorkspacePath } from "./workspace-security.js";
 
 interface ToolSpec {
   name: string;
@@ -92,8 +93,12 @@ export async function runAgentToolLoop(
           required: ["path"],
         },
         execute: async (args) => {
-          const safe = sanitizeRelativePath(input.workspace.path, String(args.path ?? ""));
-          const content = await fs.readFile(path.join(input.workspace.path, safe), "utf8");
+          const { absPath } = await assertSafeWorkspacePath(
+            input.workspace.path,
+            String(args.path ?? ""),
+            { mode: "read", blockGit: true }
+          );
+          const content = await fs.readFile(absPath, "utf8");
           return content.slice(0, 24_000);
         },
       },
@@ -109,12 +114,20 @@ export async function runAgentToolLoop(
           required: ["path", "content"],
         },
         execute: async (args) => {
-          const safe = sanitizeRelativePath(input.workspace.path, String(args.path ?? ""));
+          const { absPath, relPath: safe } = await assertSafeWorkspacePath(
+            input.workspace.path,
+            String(args.path ?? ""),
+            {
+              mode: "write",
+              blockGit: true,
+              enforceDenyPaths: true,
+              denyPaths: ctx.trust?.deny_paths,
+            }
+          );
           const content = String(args.content ?? "");
-          const full = path.join(input.workspace.path, safe);
-          const prev = await fs.readFile(full, "utf8").catch(() => undefined);
-          await fs.mkdir(path.dirname(full), { recursive: true });
-          await fs.writeFile(full, content, "utf8");
+          const prev = await fs.readFile(absPath, "utf8").catch(() => undefined);
+          await fs.mkdir(path.dirname(absPath), { recursive: true });
+          await fs.writeFile(absPath, content, "utf8");
           const stats = lineDiffStats(prev, content);
           trackedChanges.set(safe, {
             path: safe,

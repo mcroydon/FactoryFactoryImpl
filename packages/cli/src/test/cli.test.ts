@@ -306,7 +306,7 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
         assert.equal(scoutAction.status, 200);
         assert.equal((JSON.parse(scoutAction.body) as { dryRun: boolean; mode: string }).mode, "propose");
 
-        // Non-loopback host disables interactive POST actions even with valid CSRF
+        // Non-loopback host fails closed (401) by default without auth, and returns 403 on POST when allowAnonymousRead is enabled
         const remoteUi = createFactoryUiApp({
           config: loaded.config,
           baseDir: loaded.baseDir,
@@ -317,15 +317,37 @@ describe("@ffimpl/cli (init, graceful doctor, and schema)", () => {
           host: "0.0.0.0",
         });
         try {
-          const blockedRemote = await invoke("/api/approve", {
+          const unauthRemote = await invoke("/api/approve", {
             method: "POST",
             headers: { "x-ffimpl-csrf": remoteUi.csrfToken },
             body: JSON.stringify({ issueId: "ISS-1" }),
             targetUi: remoteUi,
           });
-          assert.equal(blockedRemote.status, 403);
+          assert.equal(unauthRemote.status, 401);
         } finally {
           remoteUi.dispose();
+        }
+
+        const anonReadUi = createFactoryUiApp({
+          config: loaded.config,
+          baseDir: loaded.baseDir,
+          registry: createDefaultPluginRegistry(),
+          stateStore: store,
+          stateBackend: backend,
+          stateLocation: location,
+          host: "0.0.0.0",
+          allowAnonymousRead: true,
+        });
+        try {
+          const blockedRemote = await invoke("/api/approve", {
+            method: "POST",
+            headers: { "x-ffimpl-csrf": anonReadUi.csrfToken },
+            body: JSON.stringify({ issueId: "ISS-1" }),
+            targetUi: anonReadUi,
+          });
+          assert.equal(blockedRemote.status, 403);
+        } finally {
+          anonReadUi.dispose();
         }
       } finally {
         ui.dispose();

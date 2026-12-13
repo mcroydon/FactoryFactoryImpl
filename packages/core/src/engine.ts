@@ -16,7 +16,7 @@ import {
   WorkspaceHandle,
 } from "./plugins.js";
 import { FactoryConfig, PipelineStageConfig, TargetConfig } from "./schema.js";
-import { findDeniedPathViolation } from "./security.js";
+import { findDeniedPathViolation, redactSecrets } from "./security.js";
 import { computeRollingSpendUsd, countRecentConsecutiveFailures, StateStore } from "./state.js";
 import { estimateCostUsd } from "./telemetry.js";
 
@@ -80,6 +80,10 @@ export interface MergeOptions {
   mergeMethod?: "squash" | "merge" | "rebase";
   deleteBranch?: boolean;
   dryRun?: boolean;
+  /** Optional head commit SHA verified during `checkMergeReady()` to prevent TOCTOU races */
+  expectedHeadSha?: string;
+  /** When true, require CI checks to pass on the new head SHA after an auto-rebase `/update-branch` */
+  requireChecks?: boolean;
   /** Automatically run `post_merge` stages after merging (default true when `post_merge` is configured) */
   runPostMerge?: boolean;
   /** Whether a failed post_merge stage may open a regression issue (default true) */
@@ -514,6 +518,8 @@ export class FactoryEngine {
               baseDir: ctx.baseDir,
               target: mergeTargetName,
               ref: readiness.ref ?? issue.id,
+              expectedHeadSha: readiness.headSha,
+              requireChecks: mergePolicy.require_checks,
               mergeMethod: mergePolicy.merge_method,
               deleteBranch: mergePolicy.delete_branch,
               runPostMerge: true,
@@ -892,6 +898,39 @@ export class FactoryEngine {
           state.totalTokensUsed += tok;
           state.totalCostUsd += cost;
 
+          const inspectAndValidateWorkspace = async (
+            sourceLabel: string
+          ): Promise<string | null> => {
+            if (repoPlugin.inspectWorkspaceChanges) {
+              const diskChanges = await repoPlugin.inspectWorkspaceChanges(
+                this.config.repo,
+                ctx,
+                workspace
+              );
+              if (diskChanges.length > 0) {
+                const byPath = new Map(workspace.changes.map((c) => [c.path, c]));
+                for (const dc of diskChanges) {
+                  const prev = byPath.get(dc.path);
+                  byPath.set(dc.path, prev?.previousContent !== undefined && dc.previousContent === undefined ? { ...dc, previousContent: prev.previousContent } : dc);
+                }
+                workspace = { ...workspace, changes: [...byPath.values()] };
+              }
+            }
+            if (workspace.changes.length > 0) {
+              const denyHit = findDeniedPathViolation(workspace.changes, this.config.trust?.deny_paths);
+              if (denyHit) {
+                return `Trust deny_paths violation (${sourceLabel}): attempted to modify "${denyHit.path}" (matched "${denyHit.pattern}")`;
+              }
+              if (
+                budgets.max_files_changed !== undefined &&
+                workspace.changes.length > budgets.max_files_changed
+              ) {
+                return `Blast-radius budget exceeded (${sourceLabel}): max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
+              }
+            }
+            return null;
+          };
+
           if (workerResult.changes.length > 0) {
             const denyHit = findDeniedPathViolation(workerResult.changes, this.config.trust?.deny_paths);
             if (denyHit) {
@@ -902,16 +941,14 @@ export class FactoryEngine {
               break;
             }
             workspace = await repoPlugin.applyChanges(this.config.repo, ctx, workspace, workerResult.changes);
-            if (
-              budgets.max_files_changed !== undefined &&
-              workspace.changes.length > budgets.max_files_changed
-            ) {
-              const reason = `Blast-radius budget exceeded: max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
-              bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
-              finalStatus = "blocked";
-              finalReason = reason;
-              break;
-            }
+          }
+
+          const workerPostErr = await inspectAndValidateWorkspace(`worker "${stage.worker}"`);
+          if (workerPostErr) {
+            bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason: workerPostErr }, issue.id);
+            finalStatus = "blocked";
+            finalReason = workerPostErr;
+            break;
           }
           if (workerResult.summary) {
             priorNotes.push(`[${stage.worker}] ${workerResult.summary}`);
@@ -958,6 +995,7 @@ export class FactoryEngine {
         if (stage.team) {
           const teamCfg = this.config.teams[stage.team];
           let teamFailedReason: string | undefined;
+          let teamHardBlockedReason: string | undefined;
           let decomposed = false;
 
           for (const memberId of teamCfg.members) {
@@ -988,15 +1026,34 @@ export class FactoryEngine {
             if (res.changes.length > 0) {
               const denyHit = findDeniedPathViolation(res.changes, this.config.trust?.deny_paths);
               if (denyHit) {
-                teamFailedReason = `Trust deny_paths violation: worker "${memberId}" attempted to modify "${denyHit.path}" (matched "${denyHit.pattern}")`;
+                teamHardBlockedReason = `Trust deny_paths violation: worker "${memberId}" attempted to modify "${denyHit.path}" (matched "${denyHit.pattern}")`;
                 break;
               }
               workspace = await repoPlugin.applyChanges(this.config.repo, ctx, workspace, res.changes);
+            }
+            if (repoPlugin.inspectWorkspaceChanges) {
+              const diskChanges = await repoPlugin.inspectWorkspaceChanges(
+                this.config.repo,
+                ctx,
+                workspace
+              );
+              if (diskChanges.length > 0) {
+                const byPath = new Map(workspace.changes.map((c) => [c.path, c]));
+                for (const dc of diskChanges) byPath.set(dc.path, dc);
+                workspace = { ...workspace, changes: [...byPath.values()] };
+              }
+            }
+            if (workspace.changes.length > 0) {
+              const denyHit = findDeniedPathViolation(workspace.changes, this.config.trust?.deny_paths);
+              if (denyHit) {
+                teamHardBlockedReason = `Trust deny_paths violation: worker "${memberId}" modified "${denyHit.path}" (matched "${denyHit.pattern}")`;
+                break;
+              }
               if (
                 budgets.max_files_changed !== undefined &&
                 workspace.changes.length > budgets.max_files_changed
               ) {
-                teamFailedReason = `Blast-radius budget exceeded: max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
+                teamHardBlockedReason = `Blast-radius budget exceeded: max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
                 break;
               }
             }
@@ -1043,6 +1100,13 @@ export class FactoryEngine {
 
           if (decomposed) {
             bus.emit("factory.stage.completed", { stage: stage.stage, passed: true }, issue.id);
+            break;
+          }
+
+          if (teamHardBlockedReason) {
+            bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason: teamHardBlockedReason }, issue.id);
+            finalStatus = "blocked";
+            finalReason = teamHardBlockedReason;
             break;
           }
 
@@ -1186,6 +1250,38 @@ export class FactoryEngine {
             break;
           }
 
+          // Re-inspect workspace after gate stage in case a shell gate or reviewer worker modified disk
+          if (repoPlugin.inspectWorkspaceChanges) {
+            const diskChanges = await repoPlugin.inspectWorkspaceChanges(
+              this.config.repo,
+              ctx,
+              workspace
+            );
+            if (diskChanges.length > 0) {
+              const byPath = new Map(workspace.changes.map((c) => [c.path, c]));
+              for (const dc of diskChanges) byPath.set(dc.path, dc);
+              workspace = { ...workspace, changes: [...byPath.values()] };
+              const gateDeny = findDeniedPathViolation(workspace.changes, this.config.trust?.deny_paths);
+              if (gateDeny) {
+                const reason = `Trust deny_paths violation after gate stage "${stage.stage}": "${gateDeny.path}" matched "${gateDeny.pattern}"`;
+                bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
+                finalStatus = "blocked";
+                finalReason = reason;
+                break;
+              }
+              if (
+                budgets.max_files_changed !== undefined &&
+                workspace.changes.length > budgets.max_files_changed
+              ) {
+                const reason = `Blast-radius budget exceeded after gate stage "${stage.stage}": max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
+                bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
+                finalStatus = "blocked";
+                finalReason = reason;
+                break;
+              }
+            }
+          }
+
           bus.emit("factory.stage.completed", { stage: stage.stage, passed: true }, issue.id);
           stageIdx += 1;
           continue;
@@ -1193,9 +1289,31 @@ export class FactoryEngine {
 
         // --- TARGET / DEPLOY STAGE ---
         if (stage.target) {
+          if (repoPlugin.inspectWorkspaceChanges) {
+            const diskChanges = await repoPlugin.inspectWorkspaceChanges(
+              this.config.repo,
+              ctx,
+              workspace
+            );
+            if (diskChanges.length > 0) {
+              const byPath = new Map(workspace.changes.map((c) => [c.path, c]));
+              for (const dc of diskChanges) byPath.set(dc.path, dc);
+              workspace = { ...workspace, changes: [...byPath.values()] };
+            }
+          }
           const denyHit = findDeniedPathViolation(workspace.changes, this.config.trust?.deny_paths);
           if (denyHit) {
             const reason = `Trust deny_paths violation before merge: "${denyHit.path}" matched "${denyHit.pattern}"`;
+            bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
+            finalStatus = "blocked";
+            finalReason = reason;
+            break;
+          }
+          if (
+            budgets.max_files_changed !== undefined &&
+            workspace.changes.length > budgets.max_files_changed
+          ) {
+            const reason = `Blast-radius budget exceeded before merge: max_files_changed (${workspace.changes.length} > ${budgets.max_files_changed})`;
             bus.emit("factory.stage.completed", { stage: stage.stage, passed: false, reason }, issue.id);
             finalStatus = "blocked";
             finalReason = reason;
@@ -1303,7 +1421,8 @@ export class FactoryEngine {
       }
     } catch (err) {
       const stageName = this.config.pipeline[stageIdx]?.stage ?? "pipeline";
-      const message = err instanceof Error ? err.message : String(err);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message = redactSecrets(rawMessage);
       bus.emit("factory.stage.completed", { stage: stageName, passed: false, reason: message }, issue.id);
       finalStatus = "blocked";
       finalReason = message;
@@ -1903,6 +2022,8 @@ export class FactoryEngine {
       mergeMethod: options.mergeMethod,
       deleteBranch: options.deleteBranch,
       dryRun: options.dryRun,
+      expectedHeadSha: options.expectedHeadSha,
+      requireChecks: options.requireChecks,
     });
 
     bus.emit(

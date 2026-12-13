@@ -1,4 +1,4 @@
-import { exec } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -12,9 +12,10 @@ import {
   scrubHostEnv,
 } from "@ffimpl/core";
 import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
+import { isRemoteSandbox } from "./remote-sandbox.js";
 import { resolveGitHubApiBase, resolveGitHubToken } from "./github-plugin.js";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /**
  * Deterministic Shell Gate (CI / Unit Tests / Linter)
@@ -86,6 +87,16 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
     let passedCount = 0;
     const failures: string[] = [];
     const inDocker = isContainerSandbox(input.workspace.sandbox);
+    const inRemote = isRemoteSandbox(input.workspace.sandbox);
+    if (inRemote) {
+      return {
+        passed: false,
+        reason: `Holdout suite gate "${input.gateId}" refused to run on the host while remote sandbox "${input.workspace.sandbox?.plugin}" is configured.`,
+        details:
+          "Hidden holdout scripts execute candidate workspace code and require a local container sandbox (docker/podman/apple-container) so host isolation is never silently bypassed.",
+        metrics: { scenariosPassed: 0, scenariosTotal: entries.length, satisfactionScore: 0, containerized: false },
+      };
+    }
     const scrub = ctx.trust?.scrub_host_env !== false;
     const baseEnv = scrub ? scrubHostEnv(process.env) : { ...process.env };
 
@@ -94,7 +105,7 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
         const workdir = input.workspace.sandbox?.workdir ?? "/workspace";
         const res = await runInWorkspaceSandbox(
           input.workspace,
-          `node "/holdouts/${file}"`,
+          `node /holdouts/${file}`,
           {
             ...(ctx.twinEnv ?? {}),
             FACTORY_WORKSPACE_DIR: workdir,
@@ -105,6 +116,7 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
           {
             workspaceReadOnly: true,
             extraMounts: [`${holdoutDir}:/holdouts:ro`],
+            argv: ["node", `/holdouts/${file}`],
           }
         );
         if (res.exitCode === 0) {
@@ -118,7 +130,7 @@ export class HoldoutSuiteGatePlugin implements GatePlugin {
 
       const scriptPath = path.join(holdoutDir, file);
       try {
-        await execAsync(`node "${scriptPath}"`, {
+        await execFileAsync("node", [scriptPath], {
           cwd: ctx.baseDir,
           env: {
             ...baseEnv,

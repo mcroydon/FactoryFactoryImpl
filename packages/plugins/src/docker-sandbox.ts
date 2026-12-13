@@ -1,4 +1,6 @@
 import { exec, spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import { SandboxConfig, scrubHostEnv, WorkspaceHandle } from "@ffimpl/core";
 import { isRemoteSandbox, runInRemoteSandbox } from "./remote-sandbox.js";
@@ -97,6 +99,16 @@ export function buildDockerRunArgs(
       ? `${workspaceDir}:${workdir}:ro`
       : `${workspaceDir}:${workdir}`;
     args.push("--volume", wsMount);
+    if (!options.workspaceReadOnly) {
+      try {
+        const gitPath = path.join(workspaceDir, ".git");
+        if (lstatSync(gitPath).isFile()) {
+          args.push("--volume", `${gitPath}:${workdir}/.git:ro`);
+        }
+      } catch {
+        // No .git pointer file present
+      }
+    }
     for (const mount of options.extraMounts ?? []) {
       args.push("--volume", mount);
     }
@@ -147,6 +159,16 @@ export function buildDockerRunArgs(
     ? `${workspaceDir}:${workdir}:ro`
     : `${workspaceDir}:${workdir}`;
   args.push("-v", wsMount);
+  if (!options.workspaceReadOnly) {
+    try {
+      const gitPath = path.join(workspaceDir, ".git");
+      if (lstatSync(gitPath).isFile()) {
+        args.push("-v", `${gitPath}:${workdir}/.git:ro`);
+      }
+    } catch {
+      // No .git pointer file present
+    }
+  }
 
   for (const mount of options.extraMounts ?? []) {
     args.push("-v", mount);

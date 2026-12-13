@@ -14,6 +14,7 @@ import {
 import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
 import { LlmProxyHandle, ProxyProvider, startHostLlmProxy } from "./llm-proxy.js";
 import { AcpPresetName, AcpWorkerPlugin } from "./acp-worker.js";
+import { collectAuthoritativeGitChanges } from "./workspace-security.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -128,45 +129,11 @@ async function runProcess(
   });
 }
 
-export async function collectGitChanges(workspaceDir: string): Promise<FileChange[]> {
-  const changes: FileChange[] = [];
-  const { stdout: statusOut } = await execFileAsync("git", ["status", "--porcelain", "-uall"], {
-    cwd: workspaceDir,
-  }).catch(() => ({ stdout: "" }));
-
-  const numstatMap = new Map<string, { added: number; removed: number }>();
-  const { stdout: diffStat } = await execFileAsync("git", ["diff", "--numstat"], {
-    cwd: workspaceDir,
-  }).catch(() => ({ stdout: "" }));
-
-  for (const line of diffStat.split("\n")) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length >= 3) {
-      numstatMap.set(parts[2], {
-        added: Number(parts[0]) || 0,
-        removed: Number(parts[1]) || 0,
-      });
-    }
-  }
-
-  for (const line of statusOut.split("\n")) {
-    if (!line.trim()) continue;
-    const rel = line.slice(3).trim().replace(/^"|"$/g, "");
-    const full = path.join(workspaceDir, rel);
-    const stat = await fs.stat(full).catch(() => null);
-    if (!stat?.isFile()) continue;
-
-    const content = await fs.readFile(full, "utf8");
-    const diff = numstatMap.get(rel);
-    changes.push({
-      path: rel,
-      content,
-      linesAdded: diff ? diff.added : content.split("\n").length,
-      linesRemoved: diff ? diff.removed : 0,
-    });
-  }
-
-  return changes;
+export async function collectGitChanges(
+  workspaceDir: string,
+  baseCommitSha?: string
+): Promise<FileChange[]> {
+  return collectAuthoritativeGitChanges(workspaceDir, baseCommitSha);
 }
 
 export const DEFAULT_CLAUDE_ALLOWED_TOOLS = "Read,Edit,Write,MultiEdit,Glob,Grep";
@@ -733,7 +700,9 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
       throw new Error(`CLI agent "${this.name}" reported error: ${reportedError}`);
     }
 
-    const changes = input.readOnly ? [] : await collectGitChanges(input.workspace.path);
+    const changes = input.readOnly
+      ? []
+      : await collectGitChanges(input.workspace.path, input.workspace.baseCommitSha);
 
     if (!input.readOnly && changes.length === 0 && permissionDenials.length > 0) {
       throw new Error(

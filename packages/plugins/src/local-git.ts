@@ -1,11 +1,17 @@
-import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { isContainerSandbox } from "./docker-sandbox.js";
+import { isRemoteSandbox } from "./remote-sandbox.js";
+import {
+  assertSafeWorkspacePath,
+  collectAuthoritativeGitChanges,
+  runSafeGit,
+  verifyWorkspaceGitIntegrity,
+} from "./workspace-security.js";
 import {
   FileChange,
+  findDeniedPathViolation,
   Issue,
   PluginContext,
   RepoConfig,
@@ -15,40 +21,38 @@ import {
   WorkspaceHandle,
 } from "@ffimpl/core";
 
-const execFileAsync = promisify(execFile);
-
-async function resolveGitIdentityEnv(cwd: string): Promise<NodeJS.ProcessEnv> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
+async function resolveGitIdentityEnv(cwd: string): Promise<Record<string, string | undefined>> {
+  const extra: Record<string, string | undefined> = {};
   const hasName =
-    Boolean(env.GIT_AUTHOR_NAME) ||
+    Boolean(process.env.GIT_AUTHOR_NAME) ||
     Boolean(
-      await execFileAsync("git", ["config", "user.name"], { cwd })
-        .then((r) => r.stdout.trim())
+      await runSafeGit(cwd, ["config", "user.name"])
+        .then((r) => r.trim())
         .catch(() => "")
     );
   const hasEmail =
-    Boolean(env.GIT_AUTHOR_EMAIL) ||
+    Boolean(process.env.GIT_AUTHOR_EMAIL) ||
     Boolean(
-      await execFileAsync("git", ["config", "user.email"], { cwd })
-        .then((r) => r.stdout.trim())
+      await runSafeGit(cwd, ["config", "user.email"])
+        .then((r) => r.trim())
         .catch(() => "")
     );
 
   if (!hasName) {
-    env.GIT_AUTHOR_NAME = "Software Factory";
-    env.GIT_COMMITTER_NAME = env.GIT_COMMITTER_NAME ?? "Software Factory";
+    extra.GIT_AUTHOR_NAME = "Software Factory";
+    extra.GIT_COMMITTER_NAME = process.env.GIT_COMMITTER_NAME ?? "Software Factory";
   }
   if (!hasEmail) {
-    env.GIT_AUTHOR_EMAIL = "ffimpl@example.invalid";
-    env.GIT_COMMITTER_EMAIL = env.GIT_COMMITTER_EMAIL ?? "ffimpl@example.invalid";
+    extra.GIT_AUTHOR_EMAIL = "ffimpl@example.invalid";
+    extra.GIT_COMMITTER_EMAIL = process.env.GIT_COMMITTER_EMAIL ?? "ffimpl@example.invalid";
   }
-  return env;
+  return extra;
 }
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
-  const env =
-    args[0] === "commit" || args[0] === "merge" ? await resolveGitIdentityEnv(cwd) : { ...process.env };
-  const { stdout } = await execFileAsync("git", args, { cwd, env });
+  const extraEnv =
+    args[0] === "commit" || args[0] === "merge" ? await resolveGitIdentityEnv(cwd) : undefined;
+  const stdout = await runSafeGit(cwd, args, { extraEnv });
   return stdout.trim();
 }
 
@@ -127,11 +131,15 @@ export class LocalGitRepoPlugin implements RepoPlugin {
       const { agentsMd, catalogInfo } = await this.readContext(repoConfig, ctx);
 
       const isolated = Boolean(
-        sandboxConfig && (sandboxConfig.plugin === "git-worktree" || isContainerSandbox(sandboxConfig))
+        sandboxConfig &&
+          (sandboxConfig.plugin === "git-worktree" ||
+            isContainerSandbox(sandboxConfig) ||
+            isRemoteSandbox(sandboxConfig))
       );
       const slug = issue.id.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
 
       if (!isolated) {
+        const baseCommitSha = await runGit(repoDir, ["rev-parse", "HEAD"]).catch(() => undefined);
         return {
           id: `ws-${slug}`,
           branch: defaultBranch,
@@ -141,6 +149,7 @@ export class LocalGitRepoPlugin implements RepoPlugin {
           agentsMd,
           catalogInfo,
           sandbox: sandboxConfig,
+          baseCommitSha,
         };
       }
 
@@ -173,6 +182,8 @@ export class LocalGitRepoPlugin implements RepoPlugin {
         await runGit(repoDir, ["worktree", "add", "-b", branch, worktreeDir, defaultBranch]);
       }
 
+      const baseCommitSha = await runGit(worktreeDir, ["rev-parse", "HEAD"]).catch(() => undefined);
+
       return {
         id: `ws-${slug}-${uniqueSuffix}`,
         branch,
@@ -183,55 +194,46 @@ export class LocalGitRepoPlugin implements RepoPlugin {
         agentsMd,
         catalogInfo,
         sandbox: sandboxConfig,
+        baseCommitSha,
       };
     });
   }
 
-  private async assertSafeWorkspaceTarget(workspaceRoot: string, relPath: string): Promise<string> {
-  const realRoot = await fs.realpath(workspaceRoot);
-  const fullPath = path.resolve(realRoot, relPath);
-  const relCheck = path.relative(realRoot, fullPath);
-  if (relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-    throw new Error(`Security violation: "${relPath}" escapes workspace root`);
+  async inspectWorkspaceChanges(
+    _repoConfig: RepoConfig,
+    _ctx: PluginContext,
+    workspace: WorkspaceHandle
+  ): Promise<FileChange[]> {
+    return collectAuthoritativeGitChanges(workspace.path, workspace.baseCommitSha);
   }
-
-  // Walk existing parent components to verify no symlink escapes the workspace root
-  let cursor = path.dirname(fullPath);
-  while (cursor.length >= realRoot.length) {
-    const realCursor = await fs.realpath(cursor).catch(() => null);
-    if (realCursor) {
-      const parentRel = path.relative(realRoot, realCursor);
-      if (parentRel.startsWith("..") || path.isAbsolute(parentRel)) {
-        throw new Error(`Security violation: symlink in "${relPath}" escapes workspace root`);
-      }
-      break;
-    }
-    const next = path.dirname(cursor);
-    if (next === cursor) break;
-    cursor = next;
-  }
-
-  // Also reject overwriting an existing symlink directly
-  const targetLstat = await fs.lstat(fullPath).catch(() => null);
-  if (targetLstat?.isSymbolicLink()) {
-    throw new Error(`Security violation: refusing to write through symlink "${relPath}"`);
-  }
-
-  return fullPath;
-}
 
   async applyChanges(
     _repoConfig: RepoConfig,
-    _ctx: PluginContext,
+    ctx: PluginContext,
     workspace: WorkspaceHandle,
     changes: FileChange[]
   ): Promise<WorkspaceHandle> {
     const merged = [...workspace.changes];
 
     for (const ch of changes) {
-      const fullPath = await this.assertSafeWorkspaceTarget(workspace.path, ch.path);
-      await fs.mkdir(path.dirname(fullPath), { recursive: true });
-      await fs.writeFile(fullPath, ch.content, "utf8");
+      if (ch.deleted) {
+        const { absPath } = await assertSafeWorkspacePath(workspace.path, ch.path, {
+          mode: "delete",
+          blockGit: true,
+          enforceDenyPaths: true,
+          denyPaths: ctx.trust?.deny_paths,
+        });
+        await fs.rm(absPath, { force: true });
+      } else {
+        const { absPath } = await assertSafeWorkspacePath(workspace.path, ch.path, {
+          mode: "write",
+          blockGit: true,
+          enforceDenyPaths: true,
+          denyPaths: ctx.trust?.deny_paths,
+        });
+        await fs.mkdir(path.dirname(absPath), { recursive: true });
+        await fs.writeFile(absPath, ch.content, "utf8");
+      }
 
       const idx = merged.findIndex((c) => c.path === ch.path);
       if (idx >= 0) merged[idx] = ch;
@@ -249,6 +251,18 @@ export class LocalGitRepoPlugin implements RepoPlugin {
   ): Promise<{ commitSha: string }> {
     const repoDir = this.resolveRepoDir(repoConfig, ctx);
     return this.withRepoLock(repoDir, async () => {
+      await verifyWorkspaceGitIntegrity(workspace.path, workspace.workspaceMode);
+      const authoritativeChanges = await collectAuthoritativeGitChanges(
+        workspace.path,
+        workspace.baseCommitSha
+      );
+      const denyHit = findDeniedPathViolation(authoritativeChanges, ctx.trust?.deny_paths);
+      if (denyHit) {
+        throw new Error(
+          `Security violation: refusing to merge workspace because "${denyHit.path}" matches protected pattern "${denyHit.pattern}"`
+        );
+      }
+
       const defaultBranch = repoConfig.default_branch ?? "main";
 
       // Stage and commit inside workspace (works for both isolated worktree and direct repo)
