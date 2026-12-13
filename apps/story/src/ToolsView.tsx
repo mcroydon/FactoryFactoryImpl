@@ -8,9 +8,10 @@ import {
   parseFactoryYaml,
   renderCompiledFactoryYaml,
 } from "@ffimpl/core";
+import { ControlPlanePreview } from "./ControlPlanePreview";
 import { TopologyGraph } from "./TopologyGraph";
 
-type ToolTab = "converter" | "trace";
+type ToolTab = "converter" | "trace" | "preview";
 
 const SAMPLE_OFS_YAML = `schemaVersion: v1alpha1
 name: acme-open-factory
@@ -454,12 +455,13 @@ export function ToolsView() {
       <div className="doc-shell" style={{ maxWidth: 1220 }}>
         <header className="doc-header">
           <div className="doc-meta">IN-BROWSER WORKBENCH · ZERO BACKEND</div>
-          <h2>Factory Validator, OFS Converter &amp; Trace Replay</h2>
+          <h2>Factory Validator, Trace Replay &amp; Control Plane UI</h2>
           <p className="doc-intro">
             Powered live by <code>@ffimpl/core</code> right in your browser. Validate native{" "}
             <code>factory.yml</code> configs, compile Warp Open Factory Spec (<code>factory.yaml</code>)
-            repositories into deterministic <code>ffimpl</code> IR, or drop a real{" "}
-            <code>.factory/events.jsonl</code> / <code>traces.otlp.json</code> file for offline replay.
+            repositories into deterministic <code>ffimpl</code> IR, replay real{" "}
+            <code>.factory/events.jsonl</code> / <code>traces.otlp.json</code> runs, or click through
+            interactive preview screens of the <code>ffimpl ui</code> / <code>ffimpl serve</code> Control Plane.
           </p>
 
           <div className="tools-tabs" role="tablist">
@@ -480,6 +482,15 @@ export function ToolsView() {
               onClick={() => setTab("trace")}
             >
               Trace Replay Viewer ({parsedTrace.events.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "preview"}
+              className={`tools-tab-btn ${tab === "preview" ? "active" : ""}`}
+              onClick={() => setTab("preview")}
+            >
+              Control Plane UI Preview
             </button>
           </div>
         </header>
@@ -741,6 +752,7 @@ export function ToolsView() {
             )}
           </div>
         )}
+        {tab === "preview" && <ControlPlanePreview />}
       </div>
     </article>
   );
