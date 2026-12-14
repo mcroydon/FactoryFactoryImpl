@@ -359,7 +359,10 @@ export async function verifyCloudflareAccessJwt(
     const jwk = cached.keys.find((k) => k.kid === header.kid);
     if (!jwk) return null;
 
-    const pubKey = createPublicKey({ key: jwk as unknown as import("node:crypto").JsonWebKey, format: "jwk" });
+    const pubKey = createPublicKey({
+      key: jwk,
+      format: "jwk",
+    } as Parameters<typeof createPublicKey>[0]);
     const verifier = createVerify("RSA-SHA256");
     verifier.update(`${hdrB64}.${payB64}`);
     verifier.end();

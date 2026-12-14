@@ -16,7 +16,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(__dirname, "../../packages/cli/dist/ui-assets"),
+    outDir: path.resolve(import.meta.dirname, "../../packages/cli/dist/ui-assets"),
     emptyOutDir: true,
     sourcemap: false,
   },
