@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import {
   buildFactoryGraph,
   compileOpenFactorySpec,
+  exportFactoryTarget,
+  ExportTarget,
   FactoryCloudEvent,
   FactoryConfig,
   isOpenFactorySpecYaml,
@@ -347,10 +349,11 @@ function summarizeTraceEvent(ev: FactoryCloudEvent): { badge: string; tone: stri
 export function ToolsView() {
   const [tab, setTab] = useState<ToolTab>("converter");
 
-  // Converter & Validator state
+  // Converter, Validator & Multi-Target Exporter state
   const [yamlText, setYamlText] = useState<string>(SAMPLE_OFS_YAML);
   const [workerMd, setWorkerMd] = useState<string>(SAMPLE_OFS_WORKER_MD);
   const [scorerMd, setScorerMd] = useState<string>(SAMPLE_OFS_SCORER_MD);
+  const [exportFormat, setExportFormat] = useState<"ffimpl" | ExportTarget>("ffimpl");
   const [copied, setCopied] = useState(false);
 
   // Trace Replay state
@@ -448,20 +451,37 @@ export function ToolsView() {
     });
   }, [parsedTrace.events, selectedIssue]);
 
+  const exportedOutput = useMemo(() => {
+    if (!compiled.ok) return null;
+    if (exportFormat === "ffimpl") {
+      return {
+        filename: "factory.yml",
+        content: compiled.renderedYaml,
+        notes: [] as string[],
+      };
+    }
+    const res = exportFactoryTarget(compiled.config, exportFormat);
+    return {
+      filename: res.suggestedFilename.split("/").pop() ?? res.suggestedFilename,
+      content: res.content,
+      notes: res.notes,
+    };
+  }, [compiled, exportFormat]);
+
   const handleCopy = async () => {
-    if (!compiled.ok) return;
-    await navigator.clipboard?.writeText(compiled.renderedYaml).catch(() => undefined);
+    if (!exportedOutput) return;
+    await navigator.clipboard?.writeText(exportedOutput.content).catch(() => undefined);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
 
   const handleDownload = () => {
-    if (!compiled.ok) return;
-    const blob = new Blob([compiled.renderedYaml], { type: "text/yaml;charset=utf-8" });
+    if (!exportedOutput) return;
+    const blob = new Blob([exportedOutput.content], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "factory.yml";
+    a.download = exportedOutput.filename;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -478,13 +498,15 @@ export function ToolsView() {
       <div className="doc-shell" style={{ maxWidth: 1220 }}>
         <header className="doc-header">
           <div className="doc-meta">IN-BROWSER WORKBENCH · ZERO BACKEND</div>
-          <h2>Factory Validator, Trace Replay &amp; Control Plane UI</h2>
+          <h2>Factory Validator, Multi-Target Exporter &amp; Control Plane UI</h2>
           <p className="doc-intro">
             Powered live by <code>@ffimpl/core</code> right in your browser. Validate native{" "}
             <code>factory.yml</code> configs, compile Warp Open Factory Spec (<code>factory.yaml</code>)
-            repositories into deterministic <code>ffimpl</code> IR, replay real{" "}
-            <code>.factory/events.jsonl</code> / <code>traces.otlp.json</code> runs, or click through
-            interactive preview screens of the <code>ffimpl ui</code> / <code>ffimpl serve</code> Control Plane.
+            repositories into deterministic <code>ffimpl</code> IR, transpile to{" "}
+            <code>GitHub Actions</code> / <code>Docker Compose</code> / <code>Temporal</code> /{" "}
+            <code>Cloudflare Workflows</code>, replay real <code>.factory/events.jsonl</code> /{" "}
+            <code>traces.otlp.json</code> runs, or click through interactive preview screens of the{" "}
+            <code>ffimpl ui</code> / <code>ffimpl serve</code> Control Plane.
           </p>
 
           <div className="tools-tabs" role="tablist">
@@ -495,7 +517,7 @@ export function ToolsView() {
               className={`tools-tab-btn ${tab === "converter" ? "active" : ""}`}
               onClick={() => setTab("converter")}
             >
-              Validator &amp; OFS Converter
+              Validator, OFS Converter &amp; Exporter
             </button>
             <button
               type="button"
@@ -587,13 +609,13 @@ export function ToolsView() {
                       : "Valid Native ffimpl/v1alpha1"
                     : "Validation Error"}
                 </span>
-                {compiled.ok && (
+                {compiled.ok && exportedOutput && (
                   <div className="tools-btn-row">
                     <button type="button" className="tools-mini-btn" onClick={handleCopy}>
-                      {copied ? "✓ Copied" : "Copy YAML"}
+                      {copied ? "✓ Copied" : "Copy Output"}
                     </button>
                     <button type="button" className="tools-mini-btn" onClick={handleDownload}>
-                      ↓ Download factory.yml
+                      ↓ Download {exportedOutput.filename}
                     </button>
                   </div>
                 )}
@@ -609,20 +631,41 @@ export function ToolsView() {
                     </div>
                   )}
 
-                  {compiled.warnings.length > 0 && (
+                  <div className="tools-btn-row" role="group" aria-label="Export target format">
+                    {(
+                      [
+                        ["ffimpl", "factory.yml"],
+                        ["github-actions", "GitHub Actions"],
+                        ["compose", "Docker Compose"],
+                        ["temporal", "Temporal TS"],
+                        ["cloudflare-workflows", "CF Workflows"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`tools-mini-btn ${exportFormat === id ? "active" : ""}`}
+                        onClick={() => setExportFormat(id)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {(compiled.warnings.length > 0 || (exportedOutput?.notes.length ?? 0) > 0) && (
                     <div className="tools-warnings">
                       <div className="tools-warn-title">
-                        Compatibility Notes ({compiled.warnings.length})
+                        Notes ({compiled.warnings.length + (exportedOutput?.notes.length ?? 0)})
                       </div>
                       <ul>
-                        {compiled.warnings.map((w, i) => (
+                        {[...compiled.warnings, ...(exportedOutput?.notes ?? [])].map((w, i) => (
                           <li key={i}>{w}</li>
                         ))}
                       </ul>
                     </div>
                   )}
 
-                  <pre className="tools-code">{compiled.renderedYaml}</pre>
+                  <pre className="tools-code">{exportedOutput?.content ?? compiled.renderedYaml}</pre>
                 </div>
               )}
             </section>

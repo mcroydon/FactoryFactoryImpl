@@ -1,10 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  CassettePlayer,
+  CassetteRecorder,
   compileOpenFactorySpec,
   computeRollingSpendUsd,
   countRecentConsecutiveFailures,
+  createCassettePluginRegistry,
   defineFactory,
+  exportFactoryTarget,
   exportGraphToDot,
   exportGraphToMermaid,
   extractIssueIdPrefix,
@@ -1368,5 +1372,151 @@ scorers:
     assert.ok(tag1 && tag2, "expected randomized untrusted_issue_<hex> tag");
     assert.notEqual(tag1, tag2, "each call must generate a distinct nonce");
     assert.ok(w1.includes(`</${tag1}>`));
+  });
+
+  it("v0.4.0: deterministic cassette record/replay (including live gate re-evaluation) and multi-target transpiler (GitHub Actions, Compose, Temporal, CF Workflows)", async () => {
+    // 1. Cassette record + offline replay + live gate re-evaluation
+    let workerCalls = 0;
+    let gateCalls = 0;
+
+    const makeWorld = () =>
+      new VirtualFactoryWorld({
+        scenario: "apprentice",
+        files: { "src/app.js": "export const v = 1;\n" },
+        issues: [{ id: "ISS-CAS", title: "Add helper", description: "Create src/helper.js", status: "todo" }],
+      });
+
+    const baseCfg = defineFactory({
+      name: "cassette-demo",
+      backlog: { plugin: "memory" },
+      repo: { plugin: "memory" },
+      sandbox: { plugin: "git-worktree" },
+      workers: { coder: { plugin: "rec-worker", model: "mock-sonnet" } },
+      gates: { pol: { plugin: "rec-gate", max_diff_lines: 10 } },
+      target: { plugin: "memory" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "pol" },
+        { stage: "ship", target: "default" },
+      ],
+    });
+
+    const world1 = makeWorld();
+    const reg1 = createVirtualPluginRegistry(world1);
+    reg1.registerWorker({
+      name: "rec-worker",
+      async execute() {
+        workerCalls += 1;
+        return {
+          summary: "Implemented helper with token ghp_1234567890abcdef1234",
+          changes: [
+            { path: "src/helper.js", content: "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n", linesAdded: 3, linesRemoved: 0 },
+          ],
+          tokensUsed: { input: 200, output: 80 },
+          costUsd: 0.01,
+          model: "mock-sonnet",
+        };
+      },
+    });
+    reg1.registerGate({
+      name: "rec-gate",
+      async evaluate(input) {
+        gateCalls += 1;
+        const lines = input.workspace.changes.reduce((s, c) => s + c.linesAdded + c.linesRemoved, 0);
+        const max = input.config.max_diff_lines ?? 10;
+        return {
+          passed: lines <= max,
+          reason: lines <= max ? `OK (${lines} <= ${max})` : `Too big (${lines} > ${max})`,
+        };
+      },
+    });
+
+    const recorder = new CassetteRecorder(baseCfg.name, "cas-1");
+    const recReg = createCassettePluginRegistry(reg1, { mode: "record", recorder });
+    const liveReport = await new FactoryEngine(baseCfg, recReg).run();
+    assert.equal(liveReport.outcomes[0].finalStatus, "done");
+    assert.equal(workerCalls, 1);
+    assert.equal(gateCalls, 1);
+
+    const cassette = recorder.toJSON();
+    assert.equal(cassette.issues.length, 1);
+    assert.equal(cassette.entries.length, 2);
+    // Secret inside recorded worker summary must be redacted
+    assert.doesNotMatch(JSON.stringify(cassette), /ghp_1234567890abcdef1234/);
+
+    // Exact offline replay: zero worker or gate invocations!
+    const player1 = new CassettePlayer(cassette);
+    const replayReg1 = createCassettePluginRegistry(reg1, {
+      mode: "replay",
+      player: player1,
+      reEvaluateGates: false,
+    });
+    const replay1 = await new FactoryEngine(baseCfg, replayReg1).run();
+    assert.equal(replay1.outcomes[0].finalStatus, "done");
+    assert.equal(workerCalls, 1, "replay must not invoke live worker");
+    assert.equal(gateCalls, 1, "exact replay must not invoke live gate");
+    assert.equal(player1.stats.workerHits, 1);
+    assert.equal(player1.stats.gateHits, 1);
+
+    // Live gate re-evaluation replay against a newly tightened policy (max_diff_lines: 1):
+    // catches the failure without re-calling the coding worker!
+    const stricterCfg = structuredClone(baseCfg);
+    stricterCfg.gates.pol.max_diff_lines = 1;
+    const player2 = new CassettePlayer(cassette);
+    const replayReg2 = createCassettePluginRegistry(reg1, {
+      mode: "replay",
+      player: player2,
+      reEvaluateGates: true,
+    });
+    const replay2 = await new FactoryEngine(stricterCfg, replayReg2).run();
+    assert.equal(replay2.outcomes[0].finalStatus, "blocked");
+    assert.equal(workerCalls, 1, "reEvaluateGates replay still must not re-call live worker");
+    assert.equal(gateCalls, 2, "reEvaluateGates must execute live gate");
+    assert.equal(player2.stats.gateLiveReEvaluations, 1);
+
+    // 2. Multi-target transpiler (`exportFactoryTarget`)
+    const fullCfg = defineFactory({
+      name: "acme-factory",
+      state: { backend: "postgres", url: "postgres://u:p@db/app" },
+      backlog: { plugin: "github-issues", repo: "acme/app", labels: ["factory:ready"] },
+      repo: { plugin: "github", repo: "acme/app", default_branch: "main" },
+      sandbox: { plugin: "docker", image: "node:26-alpine", network: "none" },
+      twins: {
+        stripe: { plugin: "docker", image: "stripe/stripe-mock:latest", ports: ["12111:12111"] },
+      },
+      workers: { coder: { plugin: "claude-code", model: "claude-sonnet-4-5" } },
+      gates: {
+        ci: { plugin: "shell", command: "npm test" },
+        approve: { plugin: "human", mode: "required" },
+      },
+      target: { plugin: "github-pr", repo: "acme/app", draft: true, auto_merge: false },
+      probes: { health: { plugin: "http-health", url: "https://acme.example/health" } },
+      post_merge: [{ stage: "smoke", probe: "health" }],
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gate: "ci", on_fail: { goto: "code", max_retries: 2, feedback: true } },
+        { stage: "human-review", gate: "approve" },
+        { stage: "open-pr", target: "default" },
+      ],
+    });
+
+    const gha = exportFactoryTarget(fullCfg, "github-actions");
+    assert.match(gha.content, /actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1/);
+    assert.match(gha.content, /ANTHROPIC_API_KEY/);
+    assert.match(gha.content, /post_merge:/);
+    assert.doesNotMatch(gha.content, /^\s+workflows:\s*write/m);
+
+    const compose = exportFactoryTarget(fullCfg, "compose");
+    assert.match(compose.content, /cap_drop:\n\s+- ALL/);
+    assert.match(compose.content, /postgres:17-alpine/);
+    assert.match(compose.content, /127\.0\.0\.1:12111:12111/);
+
+    const temporal = exportFactoryTarget(fullCfg, "temporal");
+    assert.match(temporal.content, /defineSignal<\[string\]>\("approve"\)/);
+    assert.match(temporal.content, /acmeFactoryWorkflow/);
+
+    const cf = exportFactoryTarget(fullCfg, "cloudflare-workflows");
+    assert.match(cf.content, /extends WorkflowEntrypoint/);
+    assert.match(cf.content, /step\.waitForEvent/);
   });
 });

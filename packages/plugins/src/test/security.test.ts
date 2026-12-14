@@ -42,8 +42,17 @@ import { CodingAgentWorkerPlugin } from "../local-worker.js";
 import { AcpWorkerPlugin, evaluateAcpPermission, resolveAcpCommand } from "../acp-worker.js";
 import { extractJsonObject, resolveProviderCredentials } from "../llm-client.js";
 import { LlmJudgeGatePlugin } from "../llm-judge.js";
-import { createHostLlmProxyHandler } from "../llm-proxy.js";
-import { McpStdioClient } from "../mcp-client.js";
+import {
+  buildUnixSocketBridgeArgv,
+  createHostLlmProxyHandler,
+  startHostLlmProxy,
+} from "../llm-proxy.js";
+import { buildContainerizedMcpArgs, McpStdioClient } from "../mcp-client.js";
+import { formatConformanceMarkdown, runPluginConformance } from "../conformance.js";
+import { LocalJsonlBacklogPlugin } from "../local-backlog.js";
+import { LocalHealthProbePlugin, LocalReleaseTargetPlugin } from "../local-target.js";
+import { PolicyGatePlugin } from "../local-gate.js";
+import { MockTwinPlugin } from "../twin-plugin.js";
 import { runInRemoteSandbox } from "../remote-sandbox.js";
 import { createStateStore, SqliteStateStore } from "../sqlite-state.js";
 import { normalizeTwinPortMapping } from "../twin-plugin.js";
@@ -1844,12 +1853,129 @@ describe("@ffimpl/plugins (public-repo security & trust boundaries)", () => {
         assert.notEqual(out.uid, 0, "container must not run as root UID 0");
         assert.equal(out.gitRo, true, "/workspace/.git must be mounted read-only inside container");
         const written = await fs.readFile(path.join(ws.path, "probe.txt"), "utf8");
-        assert.equal(written, "ok:secret-via-env-not-argv");
+    assert.equal(written, "ok:secret-via-env-not-argv");
       } finally {
         await repoPlugin.cleanupWorkspace(repoCfg, sandboxCfg, ctx, ws);
       }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("v0.4.0: zero-network Unix-socket LLM proxy bridge, containerized MCP args, and 7-primitive plugin conformance suite", async () => {
+    // 1) Unix-socket host LLM proxy creates real socket, strips raw keys from container env, and cleans up on stop()
+    const unixProxy = await startHostLlmProxy({
+      transport: "unix",
+      allowedProviders: ["anthropic"],
+      apiKeys: { anthropic: "sk-ant-host-secret-only" },
+    });
+    const sockPath = unixProxy.socketPath!;
+    try {
+      assert.equal(unixProxy.transport, "unix");
+      assert.ok(sockPath.endsWith("llm.sock"));
+      const sockStat = await fs.stat(sockPath);
+      assert.equal(sockStat.isSocket(), true);
+      const cEnv = unixProxy.getContainerEnv("anthropic");
+      assert.equal(cEnv.ANTHROPIC_BASE_URL, `http://127.0.0.1:${unixProxy.containerLoopbackPort}/anthropic`);
+      assert.equal(cEnv.ANTHROPIC_API_KEY, unixProxy.proxyToken);
+      assert.notEqual(cEnv.ANTHROPIC_API_KEY, "sk-ant-host-secret-only");
+    } finally {
+      await unixProxy.stop();
+    }
+    const afterStop = await fs.access(sockPath).then(() => true).catch(() => false);
+    assert.equal(afterStop, false, "stop() must remove temporary Unix socket dir");
+
+    // 2) buildUnixSocketBridgeArgv + containerized CLI worker uses --network none + mounted Unix socket (no bridge!)
+    const bridgeArgv = buildUnixSocketBridgeArgv("/run/ffimpl-llm.sock", 18321, ["claude", "-p", "hi"]);
+    assert.equal(bridgeArgv[0], "node");
+    assert.equal(bridgeArgv[1], "-e");
+    assert.equal(bridgeArgv[3], "/run/ffimpl-llm.sock");
+    assert.equal(bridgeArgv[5], "claude");
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-unix-cli-"));
+    try {
+      const fakeDocker = path.join(tmpDir, "fake-docker.sh");
+      await fs.writeFile(
+        fakeDocker,
+        `#!/bin/sh\necho '{"result":"unix ok","usage":{"input_tokens":10,"output_tokens":5},"total_cost_usd":0.001}'\necho "ARGS:$*" >&2\nexit 0\n`,
+        { mode: 0o755 }
+      );
+      const cliWorker = new CliAgentWorkerPlugin("claude-code");
+      const capturedArgsFile = path.join(tmpDir, "captured-args.txt");
+      await fs.writeFile(
+        fakeDocker,
+        `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(capturedArgsFile)}\necho '{"result":"unix ok","usage":{"input_tokens":10,"output_tokens":5},"total_cost_usd":0.001}'\nexit 0\n`,
+        { mode: 0o755 }
+      );
+      await cliWorker.execute(
+        {
+          workerId: "coder",
+          config: { plugin: "claude-code", tools: [], skills: [], mcp_servers: [], agent_loop: "auto", max_turns: 4, context: { agents_md: false, catalog_info: false } },
+          issue: { id: "ISS-U1", title: "Unix socket test", description: "Test", status: "in_progress" },
+          workspace: {
+            id: "ws-u1",
+            branch: "factory/u1",
+            path: tmpDir,
+            isolated: true,
+            changes: [],
+            sandbox: {
+              plugin: "docker",
+              image: "node:26-alpine",
+              agent_image: "ffimpl-agent:node26",
+              network: "none",
+              workdir: "/workspace",
+              read_only: true,
+              cleanup: true,
+              docker_bin: fakeDocker,
+            },
+          },
+          skills: [],
+          feedback: [],
+          attempt: 1,
+        },
+        { baseDir: tmpDir, factoryName: "unix-test" }
+      );
+      const captured = await fs.readFile(capturedArgsFile, "utf8");
+      const argLines = captured.trim().split("\n");
+      const netIdx = argLines.indexOf("--network");
+      assert.equal(argLines[netIdx + 1], "none", "containerized CLI worker must keep --network none with Unix socket proxy");
+      assert.ok(argLines.some((a) => a.endsWith(":/run/ffimpl-llm.sock")), "must mount host Unix socket into container");
+      assert.ok(!argLines.some((a) => a.includes("host.docker.internal")), "must not expose host-gateway bridge");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // 3) Containerized MCP server args enforce --network none, --read-only, --cap-drop=ALL, -i, and strip LD_PRELOAD
+    const mcpSpec = buildContainerizedMcpArgs(
+      "/tmp/ws",
+      { command: "node", args: ["server.js"], env: { SAFE_VAR: "1", LD_PRELOAD: "/evil.so" } },
+      { plugin: "docker", image: "node:26-alpine", network: "none", workdir: "/workspace", read_only: true, cleanup: true },
+      "ffimpl-mcp-test"
+    );
+    assert.ok(mcpSpec.args.includes("-i"));
+    assert.ok(mcpSpec.args.includes("--network"));
+    assert.ok(mcpSpec.args.includes("none"));
+    assert.ok(mcpSpec.args.includes("--cap-drop=ALL"));
+    assert.ok(mcpSpec.args.includes("SAFE_VAR"));
+    assert.ok(!mcpSpec.args.includes("LD_PRELOAD"));
+    assert.equal(mcpSpec.safeEnv.LD_PRELOAD, undefined);
+
+    // 4) 7-primitive Plugin Conformance Suite passes across all 7 built-in primitives
+    const reports = await Promise.all([
+      runPluginConformance({ kind: "backlog", plugin: new LocalJsonlBacklogPlugin() }),
+      runPluginConformance({ kind: "repo", plugin: new LocalGitRepoPlugin() }),
+      runPluginConformance({ kind: "worker", plugin: new CodingAgentWorkerPlugin() }),
+      runPluginConformance({ kind: "gate", plugin: new PolicyGatePlugin() }),
+      runPluginConformance({ kind: "target", plugin: new LocalReleaseTargetPlugin() }),
+      runPluginConformance({ kind: "probe", plugin: new LocalHealthProbePlugin() }),
+      runPluginConformance({ kind: "twin", plugin: new MockTwinPlugin() }),
+    ]);
+    for (const r of reports) {
+      assert.equal(r.passed, true, `Conformance failed for ${r.kind}/${r.pluginName}: ${JSON.stringify(r.checks)}`);
+    }
+    const md = formatConformanceMarkdown(reports[1]);
+    assert.match(md, /repo\.security\.pathTraversal/);
+    assert.match(md, /repo\.security\.gitMetadata/);
+    assert.match(md, /repo\.security\.symlinkEscape/);
   });
 });

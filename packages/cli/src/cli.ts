@@ -6,18 +6,25 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   buildOtlpTracePayload,
+  CassettePlayer,
+  CassetteRecorder,
   computeRollingSpendUsd,
   countRecentConsecutiveFailures,
+  createCassettePluginRegistry,
+  exportFactoryTarget,
   exportGraphToDot,
   exportGraphToMermaid,
   exportOtlpTraces,
+  ExportTarget,
   FactoryCloudEvent,
   FactoryConfig,
   FactoryEngine,
   formatBenchmarkMarkdown,
   generateFactoryJsonSchema,
   isOpenFactorySpecYaml,
+  MemoryStateStore,
   parseBenchmarkVariants,
+  parseCassetteJson,
   parseFactoryObject,
   parseFactoryYaml,
   renderCompiledFactoryYaml,
@@ -26,9 +33,11 @@ import {
 import {
   ACP_PRESETS,
   AcpPresetName,
+  ConformancePrimitiveKind,
   createDefaultPluginRegistry,
   createStateStore,
   describeRpcPlugin,
+  formatConformanceMarkdown,
   isContainerSandbox,
   isLiveModel,
   loadExternalPlugins,
@@ -36,6 +45,14 @@ import {
   resolveContainerBin,
   resolveGitHubToken,
   resolveProviderCredentials,
+  RpcBacklogPlugin,
+  RpcGatePlugin,
+  RpcProbePlugin,
+  RpcRepoPlugin,
+  RpcTargetPlugin,
+  RpcTwinPlugin,
+  RpcWorkerPlugin,
+  runPluginConformance,
   shouldContainerizeCliWorker,
 } from "@ffimpl/plugins";
 import { runBenchmarkSuite } from "./bench-runner.js";
@@ -246,6 +263,10 @@ const BOOLEAN_FLAGS = new Set([
   "watch",
   "no-watch",
   "paused",
+  "record-cassette",
+  "re-evaluate-gates",
+  "no-schedule",
+  "rpc",
 ]);
 
 export function parseScoutModeFlag(
@@ -518,6 +539,12 @@ ${C.bold}Usage:${C.reset}
                                                              Proactively inspect ROADMAP/codebase/traces and propose next issues
   ffimpl bench      [path] [--suite benchmarks/suite.yaml] [--compare w1,w2] [--models m1,m2] [--format table|markdown|json]
                                                              Run SHA-pinned OFS-compatible replay benchmarks & compare harnesses/models
+  ffimpl replay     <cassette> [path] [--re-evaluate-gates] [--issue ID] [--approve]
+                                                             Deterministically replay a recorded cassette offline at $0 LLM cost
+  ffimpl export     [path] --target github-actions|compose|temporal|cloudflare-workflows [--out file] [--no-schedule]
+                                                             Transpile factory.yml into GitHub Actions, Compose, Temporal, or CF Workflows
+  ffimpl conformance <plugin|module|cmd> --kind <primitive> [--rpc] [--format table|markdown|json] [--trust-config]
+                                                             Run 7-primitive contract & security conformance suite against a plugin
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
                                                              Ready & merge a staged PR via target plugin, then run post_merge
   ffimpl post-merge [path] [--sha S] [--pr N]                Run post_merge gates/probes on main & file regressions
@@ -546,6 +573,7 @@ ${C.bold}Runtime Config Overrides${C.reset} ${C.dim}(keep safe defaults in facto
   --model <model>                          Override model for all non-shell workers
   --worker-model <id=model[,id2=model2]>   Override model for specific worker ID(s)
   --keep-sandbox                           Keep worktree sandbox after completion/failure (sandbox.cleanup=false)
+  --record-cassette                        Record deterministic replay cassette to .factory/cassettes/ during \`run\`/\`tick\`
 
 ${C.bold}Security & Server Flags${C.reset} ${C.dim}(fail-closed by default):${C.reset}
   --trust-config                           Allow executing JS/TS factory configs & external plugins (or FFIMPL_TRUST_CONFIG=true)
@@ -1115,15 +1143,170 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "conformance") {
+    const targetPlugin = positional[0];
+    const kind = typeof flags.kind === "string" ? flags.kind.trim().toLowerCase() : "";
+    const validKinds: readonly ConformancePrimitiveKind[] = [
+      "backlog",
+      "repo",
+      "worker",
+      "gate",
+      "target",
+      "probe",
+      "twin",
+    ];
+    if (!targetPlugin || !validKinds.includes(kind as ConformancePrimitiveKind)) {
+      throw new Error(
+        `Usage: ffimpl conformance <plugin-name|module-path|rpc-cmd> --kind <${validKinds.join("|")}> [--rpc] [--name <id>] [--config <json>] [--format table|markdown|json] [--trust-config]`
+      );
+    }
+    const primitiveKind = kind as ConformancePrimitiveKind;
+    const trustConfig =
+      Boolean(flags["trust-config"]) || process.env.FFIMPL_TRUST_CONFIG === "true";
+    const sampleConfig =
+      typeof flags.config === "string"
+        ? (JSON.parse(flags.config) as Record<string, unknown>)
+        : undefined;
+    const defaultReg = createDefaultPluginRegistry();
+
+    let pluginObj:
+      | ReturnType<typeof defaultReg.getBacklog>
+      | ReturnType<typeof defaultReg.getRepo>
+      | ReturnType<typeof defaultReg.getWorker>
+      | ReturnType<typeof defaultReg.getGate>
+      | ReturnType<typeof defaultReg.getTarget>
+      | ReturnType<typeof defaultReg.getProbe>
+      | ReturnType<typeof defaultReg.getTwin>;
+
+    if (Boolean(flags.rpc)) {
+      if (!trustConfig) {
+        throw new Error(
+          `Security violation: refusing to execute external JSON-RPC plugin "${targetPlugin}" without --trust-config.`
+        );
+      }
+      const pluginName = typeof flags.name === "string" ? flags.name : `rpc-${primitiveKind}`;
+      const rpcOpts = {
+        name: pluginName,
+        command: targetPlugin,
+        env: {},
+      };
+      pluginObj =
+        primitiveKind === "backlog"
+          ? new RpcBacklogPlugin(rpcOpts)
+          : primitiveKind === "repo"
+            ? new RpcRepoPlugin(rpcOpts)
+            : primitiveKind === "worker"
+              ? new RpcWorkerPlugin(rpcOpts)
+              : primitiveKind === "gate"
+                ? new RpcGatePlugin(rpcOpts)
+                : primitiveKind === "target"
+                  ? new RpcTargetPlugin(rpcOpts)
+                  : primitiveKind === "probe"
+                    ? new RpcProbePlugin(rpcOpts)
+                    : new RpcTwinPlugin(rpcOpts);
+    } else if (
+      targetPlugin.startsWith(".") ||
+      targetPlugin.startsWith("/") ||
+      /\.(?:mjs|js|cjs)$/i.test(targetPlugin)
+    ) {
+      if (!trustConfig) {
+        throw new Error(
+          `Security violation: refusing to import external plugin module "${targetPlugin}" without --trust-config.`
+        );
+      }
+      const extReg = createDefaultPluginRegistry();
+      const loaded = await loadExternalPlugins(
+        {
+          plugins: [
+            {
+              module: targetPlugin,
+              kind: primitiveKind,
+              name: typeof flags.name === "string" ? flags.name : undefined,
+              env: {},
+            },
+          ],
+        } as unknown as FactoryConfig,
+        extReg,
+        process.cwd()
+      );
+      const pluginName =
+        typeof flags.name === "string"
+          ? flags.name
+          : loaded.find((l) => l.kind === primitiveKind)?.name;
+      if (!pluginName) {
+        throw new Error(`External module "${targetPlugin}" did not register a "${primitiveKind}" plugin.`);
+      }
+      pluginObj =
+        primitiveKind === "backlog"
+          ? extReg.getBacklog(pluginName)
+          : primitiveKind === "repo"
+            ? extReg.getRepo(pluginName)
+            : primitiveKind === "worker"
+              ? extReg.getWorker(pluginName)
+              : primitiveKind === "gate"
+                ? extReg.getGate(pluginName)
+                : primitiveKind === "target"
+                  ? extReg.getTarget(pluginName)
+                  : primitiveKind === "probe"
+                    ? extReg.getProbe(pluginName)
+                    : extReg.getTwin(pluginName);
+    } else {
+      pluginObj =
+        primitiveKind === "backlog"
+          ? defaultReg.getBacklog(targetPlugin)
+          : primitiveKind === "repo"
+            ? defaultReg.getRepo(targetPlugin)
+            : primitiveKind === "worker"
+              ? defaultReg.getWorker(targetPlugin)
+              : primitiveKind === "gate"
+                ? defaultReg.getGate(targetPlugin)
+                : primitiveKind === "target"
+                  ? defaultReg.getTarget(targetPlugin)
+                  : primitiveKind === "probe"
+                    ? defaultReg.getProbe(targetPlugin)
+                    : defaultReg.getTwin(targetPlugin);
+    }
+
+    const report = await runPluginConformance({
+      kind: primitiveKind,
+      plugin: pluginObj,
+      sampleConfig,
+    });
+    const format = typeof flags.format === "string" ? flags.format.toLowerCase() : "table";
+    if (format === "json") {
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    } else if (format === "markdown" || format === "md") {
+      process.stdout.write(formatConformanceMarkdown(report));
+    } else {
+      console.log(
+        `\n${C.bold}Plugin Conformance:${C.reset} ${C.cyan}${report.pluginName}${C.reset} (${report.kind}) — ${report.passed ? `${C.green}PASS` : `${C.red}FAIL`}${C.reset} (${report.passedCount}/${report.totalCount}, ${report.durationMs}ms)`
+      );
+      for (const ch of report.checks) {
+        const icon = ch.passed ? `${C.green}✓${C.reset}` : `${C.red}✗${C.reset}`;
+        const tag = ch.category === "security" ? `${C.yellow}[security]${C.reset}` : `${C.dim}[contract]${C.reset}`;
+        console.log(`  ${icon} ${tag} ${C.bold}${ch.id}${C.reset} — ${ch.detail}`);
+      }
+      console.log("");
+    }
+    if (!report.passed) process.exit(1);
+    return;
+  }
+
   if (cmd === "merge" && !positional[0]) {
     throw new Error(
       "Usage: ffimpl merge <pr-number|issue-id> [path] [--method squash|merge|rebase] [--no-post-merge] [--no-delete-branch] [--dry-run]"
     );
   }
 
+  if (cmd === "replay" && !positional[0]) {
+    throw new Error(
+      "Usage: ffimpl replay <cassette-path-or-id> [factory-path] [--re-evaluate-gates] [--issue ID] [--approve]"
+    );
+  }
+
   const trustConfig =
     Boolean(flags["trust-config"]) || process.env.FFIMPL_TRUST_CONFIG === "true";
-  const configPathArg = cmd === "merge" ? positional[1] : positional[0];
+  const configPathArg = cmd === "merge" || cmd === "replay" ? positional[1] : positional[0];
   const { config: rawConfig, filePath, baseDir, sourceFormat, ofsWarnings } =
     await loadFactoryConfig(configPathArg, { trustConfig });
   const { config, activeOverrides } = applyCliConfigOverrides(rawConfig, flags);
@@ -1626,6 +1809,90 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "export") {
+    const rawTarget = typeof flags.target === "string" ? flags.target.trim().toLowerCase() : "";
+    const validTargets: readonly ExportTarget[] = [
+      "github-actions",
+      "compose",
+      "temporal",
+      "cloudflare-workflows",
+    ];
+    if (!validTargets.includes(rawTarget as ExportTarget)) {
+      throw new Error(
+        `Usage: ffimpl export [path] --target <${validTargets.join("|")}> [--out file] [--cron "0 * * * *"] [--no-schedule] [--force]`
+      );
+    }
+    const relFactoryPath = path.relative(process.cwd(), filePath).replace(/\\/g, "/") || ".";
+    const exported = exportFactoryTarget(config, rawTarget as ExportTarget, {
+      factoryPath: relFactoryPath.startsWith("..") ? "." : relFactoryPath,
+      cron: typeof flags.cron === "string" ? flags.cron : undefined,
+      enableSchedule: !Boolean(flags["no-schedule"]),
+    });
+
+    if (typeof flags.out === "string") {
+      const outPath = path.resolve(process.cwd(), flags.out);
+      const exists = await fs.access(outPath).then(() => true).catch(() => false);
+      if (exists && !flags.force) {
+        throw new Error(`Refusing to overwrite existing "${outPath}" without --force.`);
+      }
+      await fs.mkdir(path.dirname(outPath), { recursive: true });
+      await fs.writeFile(outPath, exported.content, "utf8");
+      console.log(
+        `\n${C.green}✓ Exported ${exported.target}${C.reset} → ${C.cyan}${flags.out}${C.reset}`
+      );
+      for (const note of exported.notes) {
+        console.log(`  ${C.dim}· ${note}${C.reset}`);
+      }
+      console.log("");
+    } else {
+      process.stdout.write(exported.content);
+    }
+    return;
+  }
+
+  if (cmd === "replay") {
+    const cassetteArg = positional[0];
+    const directPath = path.resolve(process.cwd(), cassetteArg);
+    const fallbackPath = path.join(
+      baseDir,
+      ".factory",
+      "cassettes",
+      cassetteArg.endsWith(".json") ? cassetteArg : `${cassetteArg}.json`
+    );
+    const resolvedPath = (await fs.access(directPath).then(() => directPath).catch(() => null)) ?? fallbackPath;
+    const rawCassette = await fs.readFile(resolvedPath, "utf8");
+    const cassette = parseCassetteJson(rawCassette);
+    const reEvaluateGates = Boolean(flags["re-evaluate-gates"]);
+    const player = new CassettePlayer(cassette);
+    const replayRegistry = createCassettePluginRegistry(registry, {
+      mode: "replay",
+      player,
+      reEvaluateGates,
+      offlineBacklogAndTarget: true,
+    });
+    const replayEngine = new FactoryEngine(config, replayRegistry);
+
+    console.log(
+      `\n${C.bold}Cassette Replay:${C.reset} ${C.cyan}${cassette.id}${C.reset} ${C.dim}(factory=${cassette.factoryName}, reEvaluateGates=${reEvaluateGates}, issues=${cassette.issues.length}, entries=${cassette.entries.length})${C.reset}`
+    );
+
+    const report = await replayEngine.run({
+      baseDir,
+      issueIds,
+      stateStore: new MemoryStateStore(),
+      humanApproval: Boolean(flags.approve) ? async () => true : undefined,
+      onEvent: (ev) => {
+        const line = formatEventLine(ev);
+        if (line) console.log(line);
+      },
+    });
+
+    console.log(
+      `\n${C.green}✓ Replay complete:${C.reset} outcomes=${report.outcomes.length} · workerHits=${player.stats.workerHits} · gateHits=${player.stats.gateHits} · liveGateChecks=${player.stats.gateLiveReEvaluations} · $0.00 live API cost\n`
+    );
+    return;
+  }
+
   if (cmd === "status") {
     const backlogPlugin = registry.getBacklog(config.backlog.plugin);
     const issues = await backlogPlugin.list(config.backlog, {
@@ -1669,13 +1936,21 @@ async function main(): Promise<void> {
     const { store: stateStore } = createStateStore(config, baseDir);
     const autoApprove = Boolean(flags.approve);
     const maxIssues = cmd === "tick" ? 1 : flags["max-issues"] ? Number(flags["max-issues"]) : undefined;
+    const recordCassette = Boolean(flags["record-cassette"]);
 
     const runCycle = async () => {
       const recorder = createLiveRunRecorder(baseDir, config.name, cmd, { persistLive: true });
+      const cassetteRecorder = recordCassette ? new CassetteRecorder(config.name) : undefined;
+      const cycleEngine = cassetteRecorder
+        ? new FactoryEngine(
+            config,
+            createCassettePluginRegistry(registry, { mode: "record", recorder: cassetteRecorder })
+          )
+        : engine;
       let streamingStarted = cmd !== "watch";
       const idleBuffer: FactoryCloudEvent[] = [];
 
-      const report = await engine.run({
+      const report = await cycleEngine.run({
         baseDir,
         maxIssues,
         issueIds,
@@ -1705,6 +1980,16 @@ async function main(): Promise<void> {
       });
       if (report.outcomes.length > 0 || report.merges.length > 0 || Boolean(report.haltedReason) || cmd !== "watch") {
         const { logPath, exportedSpans } = await recorder.finalize(report.events, report.outcomes);
+        if (cassetteRecorder) {
+          const cassetteDoc = cassetteRecorder.toJSON();
+          const cassetteDir = path.join(baseDir, ".factory", "cassettes");
+          await fs.mkdir(cassetteDir, { recursive: true });
+          const cassettePath = path.join(cassetteDir, `${cassetteDoc.id}.json`);
+          await fs.writeFile(cassettePath, JSON.stringify(cassetteDoc, null, 2) + "\n", "utf8");
+          console.log(
+            `${C.cyan}📼 Recorded cassette${C.reset} → ${path.relative(process.cwd(), cassettePath)} (${cassetteDoc.entries.length} entries)`
+          );
+        }
         if (exportedSpans) {
           console.log(`${C.dim}Exported ${exportedSpans} OTel spans to ${process.env.OTEL_EXPORTER_OTLP_ENDPOINT}${C.reset}`);
         }

@@ -1,5 +1,29 @@
 import { ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { McpServerConfig, scrubHostEnv } from "@ffimpl/core";
+import { randomBytes } from "node:crypto";
+import { McpServerConfig, SandboxConfig, sanitizeInjectedEnv, scrubHostEnv } from "@ffimpl/core";
+import { buildDockerRunArgs, isContainerSandbox, resolveContainerBin } from "./docker-sandbox.js";
+
+/**
+ * Builds hardened `--network none` container run args for executing a stdio MCP server
+ * inside an isolated container instead of directly on the host.
+ */
+export function buildContainerizedMcpArgs(
+  workspaceDir: string,
+  config: McpServerConfig,
+  sandbox: SandboxConfig,
+  containerName?: string
+): { bin: string; args: string[]; safeEnv: Record<string, string> } {
+  const bin = resolveContainerBin(sandbox);
+  const safeEnv = sanitizeInjectedEnv(config.env ?? {});
+  const args = buildDockerRunArgs(workspaceDir, "", sandbox, safeEnv, {
+    image: sandbox.agent_image ?? sandbox.image,
+    network: "none",
+    interactiveStdin: true,
+    containerName,
+    argv: [config.command, ...(config.args ?? [])],
+  });
+  return { bin, args, safeEnv };
+}
 
 export interface McpToolDefinition {
   name: string;
@@ -31,23 +55,48 @@ export class McpStdioClient {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly scrubEnv: boolean;
+  private readonly sandbox?: SandboxConfig;
+  private containerName?: string;
 
   constructor(
     public readonly serverName: string,
     private readonly config: McpServerConfig,
     private readonly cwd: string,
-    options: { scrubEnv?: boolean } = {}
+    options: { scrubEnv?: boolean; sandbox?: SandboxConfig } = {}
   ) {
     this.scrubEnv = options.scrubEnv !== false;
+    this.sandbox = options.sandbox;
+  }
+
+  private shouldContainerize(): boolean {
+    if (!this.sandbox || !isContainerSandbox(this.sandbox)) return false;
+    const cfgRec = this.config as Record<string, unknown>;
+    if (cfgRec.containerized === false) return false;
+    return cfgRec.containerized === true || Boolean(this.sandbox.agent_image);
   }
 
   async connect(timeoutMs = 15_000): Promise<void> {
-    const baseEnv = this.scrubEnv ? scrubHostEnv(process.env) : { ...process.env };
-    this.child = spawn(this.config.command, this.config.args ?? [], {
-      cwd: this.cwd,
-      env: { ...baseEnv, ...(this.config.env ?? {}) },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    if (this.shouldContainerize() && this.sandbox) {
+      this.containerName = `ffimpl-mcp-${randomBytes(5).toString("hex")}`;
+      const { bin, args, safeEnv } = buildContainerizedMcpArgs(
+        this.cwd,
+        this.config,
+        this.sandbox,
+        this.containerName
+      );
+      this.child = spawn(bin, args, {
+        cwd: this.cwd,
+        env: { ...process.env, HOME: "/tmp", ...safeEnv },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } else {
+      const baseEnv = this.scrubEnv ? scrubHostEnv(process.env) : { ...process.env };
+      this.child = spawn(this.config.command, this.config.args ?? [], {
+        cwd: this.cwd,
+        env: { ...baseEnv, ...sanitizeInjectedEnv(this.config.env ?? {}) },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    }
 
     this.child.stdin.on("error", () => {
       // Prevent unhandled EPIPE if MCP server exits before write completes
@@ -150,6 +199,17 @@ export class McpStdioClient {
         killTimer.unref?.();
       } catch {
         // already exited
+      }
+    }
+    if (this.containerName && this.sandbox && isContainerSandbox(this.sandbox)) {
+      const bin = resolveContainerBin(this.sandbox);
+      const name = this.containerName;
+      this.containerName = undefined;
+      try {
+        const rm = spawn(bin, ["rm", "-f", name], { stdio: "ignore" });
+        rm.on("error", () => undefined);
+      } catch {
+        // ignore
       }
     }
   }

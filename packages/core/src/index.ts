@@ -9,4 +9,6 @@ export * from "./state.js";
 export * from "./telemetry.js";
 export * from "./engine.js";
 export * from "./security.js";
+export * from "./cassette.js";
+export * from "./exporter.js";
 export * from "./virtual-plugins.js";

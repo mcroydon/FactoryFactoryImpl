@@ -298,6 +298,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
   const runsDir = path.join(factoryDir, "runs");
   const artifactsDir = path.join(factoryDir, "artifacts");
   const benchDir = path.join(factoryDir, "bench");
+  const cassettesDir = path.join(factoryDir, "cassettes");
   const uiAssetsDir = options.uiAssetsDir ?? path.resolve(__dirname, "ui-assets");
   const graph = buildFactoryGraph(options.config);
 
@@ -1244,6 +1245,32 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       if (!(await requireReadAuth(req, res))) return;
       try {
         json(res, 200, { benchmarks: await listBenchmarks() });
+      } catch (err) {
+        json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/cassettes") {
+      if (!(await requireReadAuth(req, res))) return;
+      try {
+        const files = (await fs.readdir(cassettesDir).catch(() => []))
+          .filter((f) => f.endsWith(".json"))
+          .sort()
+          .reverse()
+          .slice(0, 30);
+        const cassettes: Array<{ id: string; size: number; updatedAt: string }> = [];
+        for (const f of files) {
+          const st = await fs.stat(path.join(cassettesDir, f)).catch(() => null);
+          if (st?.isFile()) {
+            cassettes.push({
+              id: f.replace(/\.json$/, ""),
+              size: st.size,
+              updatedAt: st.mtime.toISOString(),
+            });
+          }
+        }
+        json(res, 200, { cassettes });
       } catch (err) {
         json(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }

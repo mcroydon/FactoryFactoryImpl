@@ -30,7 +30,10 @@ npm install -D @ffimpl/cli
 npx ffimpl init --template github   # or `npx ffimpl init` for local-only mode
 npx ffimpl doctor                   # verify git, Docker, credentials, and CLI tools
 npx ffimpl plan                     # preview claimable & dependency-deferred issues
-npx ffimpl tick                     # claim 1 issue → sandbox → gates → Draft PR
+npx ffimpl tick --record-cassette   # claim 1 issue → sandbox → gates → Draft PR (+ save replay cassette)
+npx ffimpl replay .factory/cassettes/<id>.json --re-evaluate-gates  # offline deterministic replay & $0 gate regression check
+npx ffimpl export --target github-actions --out .github/workflows/factory.yml  # transpile to GHA / compose / temporal / cloudflare-workflows
+npx ffimpl conformance local-git --kind repo --format markdown      # verify contract & security invariants for any built-in/ESM/RPC plugin
 npx ffimpl merge <pr|issue>         # ready & merge PR, then run post_merge checks on main
 npx ffimpl probe                    # run outer-loop probes on main & auto-file regressions
 npx ffimpl scout --dry-run          # read-only discovery: propose next issues from ROADMAP/code/traces
@@ -92,12 +95,13 @@ npm run ffimpl -- plan examples/cdk-example --trust-config
 | **Bonus 10** | `examples/10-dark-factory-twins` | `twins:`, `llm-judge`, async `ffimpl approve`, OTLP traces | StrongDM Dark Factory: Digital Twins + probabilistic satisfaction |
 | **Bonus 11** | `examples/11-external-plugins` | `plugins:` (`module:` ESM/npm + `command:` Python JSON-RPC 2.0) | Extending any of the 7 primitives without modifying core |
 | **Bonus CDK** | `examples/cdk-example` | `factory.ts` (`defineFactory(...)`) | CDK-style TypeScript authoring compiling to the same IR |
+| **Self-Host** | `examples/self-host` | Docker sandbox, `authorized_actors`, Draft PRs, cassette capture | Dogfooding `ffimpl` on `FactoryFactoryImpl` itself (`.github/workflows/factory-dogfood.yml`) |
 
 ## Monorepo Layout
 
 - `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
 - `packages/plugins` — Real local `git` / `git worktree` / container-native shallow `clone`, hardened `docker` / rootless `podman` / macOS `apple-container` sandboxes, `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `serve`, `schema`).
+- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `plan`, `run`, `tick`, `watch`, `replay`, `export`, `conformance`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `serve`, `schema`).
 - `apps/ui` — React/Vite Control Plane UI (Kanban board, Approval Inbox, Git Diff Viewer, Stage Waterfall Replay, Blueprint, Benchmarks, Doctor & Config) compiled directly into `@ffimpl/cli`.
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `docker/` — Hardened `agent.Dockerfile` (containerized CLI workers) and `server.Dockerfile` + `compose.server.yml` (non-root deployable `ffimpl serve` server with `/data` volume and `/healthz`).
@@ -133,7 +137,7 @@ merge_policy:
 
 Additional built-in hardening (see [SECURITY.md](./SECURITY.md) for full threat model & reporting policy):
 - **Ephemeral env-based git auth & redaction:** `GitHubRepoPlugin` passes HTTPS tokens via `GIT_CONFIG_COUNT` environment variables (never CLI `argv` or `.git/config`) and redacts tokens, auth headers, and URL credentials from errors, telemetry, `/api/doctor`, and GitHub comments.
-- **Allowlist host credential scrubbing & hardened container sandboxes:** Non-container workers, gates, MCP servers, ACP workers, and twins receive only a minimal OS allowlist of host env vars by default. `sandbox: docker | podman | apple-container` runs gates, holdouts, and probes non-root (`--user`), offline (`--network none`), read-only (`--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g`), with secret-free `-e KEY` argv and `.git` metadata stored outside the container mount (`worktree` or `--separate-git-dir` `clone`) and masked read-only. Containerized CLI workers (`sandbox.agent_image`) authenticate exclusively through an ephemeral bearer-protected host LLM egress proxy.
+- **Allowlist host credential scrubbing & hardened zero-network container sandboxes:** Non-container workers, gates, MCP servers, ACP workers, and twins receive only a minimal OS allowlist of host env vars by default. `sandbox: docker | podman | apple-container` runs gates, holdouts, probes, and containerized stdio MCP tool loops non-root (`--user`), offline (`--network none`), read-only (`--read-only --cap-drop=ALL --security-opt=no-new-privileges --pids-limit 128 --memory 1g`), with secret-free `-e KEY` argv and `.git` metadata stored outside the container mount (`worktree` or `--separate-git-dir` `clone`) and masked read-only. Containerized CLI workers (`sandbox.agent_image`) on `docker`/`podman` stay on `--network none` and reach allowlisted LLM APIs exclusively via a bind-mounted host Unix domain socket (`/run/ffimpl-llm.sock`) + ephemeral bearer-protected LLM egress proxy (with scoped TCP bridge fallback for `apple-container`).
 - **Fail-closed Control Plane & config execution:** `ffimpl serve` refuses non-loopback binds without auth (`--auth-token`, pinned `--trust-proxy <cloudflare|tailscale|oauth2-proxy|header:<name>>` + `--trusted-proxies`, or GitHub OAuth; optional Cloudflare Access RS256 JWKS verification via `CF_ACCESS_TEAM_DOMAIN` + `CF_ACCESS_AUD`), enforces per-session CSRF + security headers + login/webhook rate limits + persistent session revocation, and gates dangerous operations behind explicit opt-in flags (`--trust-config` for JS/TS configs & external plugins, `--allow-host-bench`, `--allow-autonomy-override`, `--allow-anonymous-read`).
 - **Safe outputs backstop & supervised overrides:** Keep `target.draft: true`, `auto_merge: false`, `scout.mode: propose`, a fine-grained token without `workflows: write`, and GitHub branch protection on `main`. When supervising locally, tune runtime behavior without editing `factory.yml` via `--auto-merge` / `--no-auto-merge`, `--draft` / `--no-draft`, `--reconcile-merges` / `--no-reconcile-merges`, `--scout-mode`, `--no-scout-on-idle`, `--scout-cooldown`, `--max-cost`, `--max-daily-cost`, `--concurrency`, `--issue`, `--model` / `--worker-model`, and `--keep-sandbox` (CLI overrides never relax `trust.*`).
 
@@ -146,7 +150,7 @@ Additional built-in hardening (see [SECURITY.md](./SECURITY.md) for full threat 
 
 ## Roadmap & Known Shortcomings
 
-See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries) alongside remaining planned work on strict egress firewalls, deterministic cassette replay (`ffimpl replay`), and CI transpilers.
+See [ROADMAP.md](./ROADMAP.md) for honest current limitations (including host vs. containerized worker boundaries) alongside completed `v0.4.0` capabilities (Unix-socket `--network none` LLM egress proxy, containerized MCP, `ffimpl replay`, `ffimpl export`, `ffimpl conformance`, and self-hosting dogfooding) and next steps.
 
 ## License
 

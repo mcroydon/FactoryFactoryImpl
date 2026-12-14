@@ -1,0 +1,101 @@
+# Self-hosting dogfood factory for FactoryFactoryImpl (`ffimpl`)
+#
+# Strict public-repo safety posture:
+#   - `authorized_actors: [mcroydon]` + `issue_policy: authorized-only`
+#   - `sandbox: docker` (`workspace_mode: clone` with `--separate-git-dir`, `--network none`, non-root UID)
+#   - `draft: true`, `auto_merge: false`, `scout.mode: propose`
+#   - Protected `deny_paths` including `.github/workflows/**`, `factory.yml`, `AGENTS.md`, `SECURITY.md`
+apiVersion: ffimpl/v1alpha1
+name: factoryfactory-dogfood
+description: Self-hosting software factory dogfooding FactoryFactoryImpl with hardened Draft PR guardrails
+
+state:
+  backend: sqlite
+  path: .factory/state.db
+
+trust:
+  authorized_actors: [mcroydon]
+  allowed_associations: [OWNER, MEMBER, COLLABORATOR]
+  issue_policy: authorized-only
+  require_approver_match: true
+  deny_paths:
+    - ".github/workflows/**"
+    - "factory.yml"
+    - "examples/self-host/**"
+    - "AGENTS.md"
+    - "SECURITY.md"
+    - ".git/**"
+  scrub_host_env: true
+
+budgets:
+  max_tokens_per_run: 120000
+  max_cost_usd_per_run: 3.00
+  max_cost_usd_per_day: 10.00
+  max_consecutive_failures: 2
+  max_wall_time_ms: 900000
+  max_files_changed: 20
+
+backlog:
+  plugin: github-issues
+  repo: mcroydon/FactoryFactoryImpl
+  labels: [factory:ready]
+
+repo:
+  plugin: github
+  repo: mcroydon/FactoryFactoryImpl
+  default_branch: main
+  push_branch: true
+
+sandbox:
+  plugin: docker
+  workspace_mode: clone
+  image: node:26-alpine
+  network: none
+  read_only: true
+  cleanup: true
+
+workers:
+  coder:
+    plugin: claude-code
+    model: claude-sonnet-4-5
+
+gates:
+  build-and-test:
+    plugin: shell
+    command: npm run build && npm test
+  guardrails:
+    plugin: policy
+    max_diff_lines: 600
+    protected_paths:
+      - ".github/workflows/**"
+      - "factory.yml"
+      - "SECURITY.md"
+      - "AGENTS.md"
+
+target:
+  plugin: github-pr
+  repo: mcroydon/FactoryFactoryImpl
+  base: main
+  draft: true
+  auto_merge: false
+  environment: github
+
+scout:
+  worker: coder
+  sources: [ROADMAP.md, README.md, SECURITY.md]
+  mode: propose
+  proposal_labels: [factory:proposed]
+  max_open_proposals: 3
+  cooldown_minutes: 120
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [build-and-test, guardrails]
+    on_fail:
+      goto: code
+      max_retries: 2
+      feedback: true
+  - stage: open-pr
+    target: default

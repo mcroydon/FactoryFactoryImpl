@@ -674,4 +674,50 @@ pipeline:
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("v0.4.0 CLI: runs --record-cassette + ffimpl replay, ffimpl export across targets, and ffimpl conformance", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-v04-cli-"));
+    try {
+      await runCli(["init", tmpDir, "--template", "local", "--worker", "coding-agent"]);
+      await execFileAsync("git", ["init", "-b", "main"], { cwd: tmpDir });
+      await execFileAsync("git", ["config", "user.email", "v04@ffimpl.local"], { cwd: tmpDir });
+      await execFileAsync("git", ["config", "user.name", "FFImpl Test"], { cwd: tmpDir });
+      await fs.writeFile(
+        path.join(tmpDir, "package.json"),
+        JSON.stringify({ name: "v04-cli-demo", version: "1.0.0", scripts: { test: "node -e \"process.exit(0)\"" } }, null, 2) + "\n",
+        "utf8"
+      );
+      await execFileAsync("git", ["add", "."], { cwd: tmpDir });
+      await execFileAsync("git", ["commit", "-m", "initial factory repo"], { cwd: tmpDir });
+
+      // 1) Record cassette during tick, then replay offline at $0 cost
+      await runCli(["tick", tmpDir, "--record-cassette", "--approve"]);
+      const casDir = path.join(tmpDir, ".factory", "cassettes");
+      const files = (await fs.readdir(casDir)).filter((f) => f.endsWith(".json"));
+      assert.equal(files.length, 1, "expected 1 recorded cassette file");
+
+      const replayOut = await runCli(["replay", path.join(casDir, files[0]), tmpDir, "--re-evaluate-gates", "--approve"]);
+      assert.match(replayOut.stdout, /Replay complete/);
+      assert.match(replayOut.stdout, /workerHits=1/);
+
+      // 2) Export to GitHub Actions, Docker Compose, Temporal, and Cloudflare Workflows
+      const ghaOut = await runCli(["export", tmpDir, "--target", "github-actions"]);
+      assert.match(ghaOut.stdout, /actions\/checkout@/);
+      const composeOut = await runCli(["export", tmpDir, "--target", "compose"]);
+      assert.match(composeOut.stdout, /ffimpl-server:/);
+      const tempOut = await runCli(["export", tmpDir, "--target", "temporal"]);
+      assert.match(tempOut.stdout, /proxyActivities/);
+      const cfOut = await runCli(["export", tmpDir, "--target", "cloudflare-workflows"]);
+      assert.match(cfOut.stdout, /WorkflowEntrypoint/);
+
+      // 3) Plugin conformance CLI for built-in repo plugin (JSON output)
+      const confOut = await runCli(["conformance", "local-git", "--kind", "repo", "--format", "json"]);
+      const confReport = JSON.parse(confOut.stdout) as { passed: boolean; kind: string; checks: unknown[] };
+      assert.equal(confReport.passed, true);
+      assert.equal(confReport.kind, "repo");
+      assert.ok(confReport.checks.length >= 5);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

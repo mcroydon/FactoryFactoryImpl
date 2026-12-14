@@ -171,6 +171,7 @@ export async function runAgentToolLoop(
       }
       const client = new McpStdioClient(serverName, serverCfg, input.workspace.path, {
         scrubEnv: ctx.trust?.scrub_host_env !== false,
+        sandbox: input.workspace.sandbox,
       });
       await client.connect();
       mcpClients.push(client);

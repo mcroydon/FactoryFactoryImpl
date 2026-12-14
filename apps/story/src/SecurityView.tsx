@@ -140,15 +140,15 @@ const SECURITY_CASES: SecurityCase[] = [
     whyPromptsFail:
       "Even an uncompromised agent running `env` or a noisy test harness can accidentally dump inherited host variables into logs or telemetry.",
     mechanicalDefense:
-      "`scrubHostEnv()` switches to a strict minimal OS allowlist (`PATH`, `HOME`, `LANG`, etc.) across shell workers, gates, CLI workers, MCP servers, ACP workers, and process twins. OCI containers pass `-e KEY` without values in `argv`; the host LLM egress proxy requires a single-use bearer token and strict provider path allowlist; ACP permission callbacks fail closed by default.",
+      "`scrubHostEnv()` switches to a strict minimal OS allowlist (`PATH`, `HOME`, `LANG`, etc.) across shell workers, gates, CLI workers, MCP servers, ACP workers, and process twins. OCI containers (`docker`/`podman`) pass `-e KEY` without values in `argv`, auto-containerize stdio MCP servers (`--network none --read-only --cap-drop=ALL`), and keep CLI workers on `--network none` by tunneling allowlisted LLM calls through a bind-mounted host Unix domain socket (`/run/ffimpl-llm.sock`) + single-use bearer token proxy. ACP permission callbacks fail closed by default.",
     controls: [
       "scrubHostEnv() strict OS allowlist + sanitizeInjectedEnv()",
-      "llm-proxy.ts single-use bearer token + path allowlist",
+      "llm-proxy.ts Unix-socket --network none bridge + bearer token",
+      "mcp-client.ts containerized --network none stdio MCP loops",
       "acp-worker.ts default-deny evaluateAcpPermission()",
-      "docker-sandbox.ts secret-free -e KEY argv + timeout rm -f",
     ],
     verification:
-      "Unit tests verify `DATABASE_URL`/`GITHUB_TOKEN` are stripped from MCP/shell/ACP children, unauthorized proxy requests return 401/403, and secrets never appear in Docker argv.",
+      "Unit tests verify `DATABASE_URL`/`GITHUB_TOKEN` are stripped from MCP/shell/ACP children, OCI workers mount `/run/ffimpl-llm.sock` on `--network none`, unauthorized proxy requests return 401/403, and secrets never appear in Docker argv.",
   },
   {
     id: "fork-pr-hijack",
@@ -391,7 +391,7 @@ export function SecurityView({ onGoToBridge, onSelectChapter }: SecurityViewProp
     <article className="doc-page">
       <div className="doc-shell">
         <header className="doc-header">
-          <div className="doc-meta">SECURITY &amp; TRUST MODEL · V0.3.6 HARDENED</div>
+          <div className="doc-meta">SECURITY &amp; TRUST MODEL · V0.4.0 HARDENED</div>
           <h2>Designing an Autonomous Factory for Hostile Inputs</h2>
           <p className="doc-intro">
             Running an LLM coding agent on a private toy repo is easy. Running an autonomous software
@@ -410,7 +410,7 @@ export function SecurityView({ onGoToBridge, onSelectChapter }: SecurityViewProp
               <span className="sec-stat-lbl">Audit Findings Remediated</span>
             </div>
             <div className="sec-stat-card">
-              <span className="sec-stat-val">72+</span>
+              <span className="sec-stat-val">75+</span>
               <span className="sec-stat-lbl">Automated Security &amp; Engine Tests</span>
             </div>
             <div className="sec-stat-card">
@@ -602,7 +602,9 @@ export function SecurityView({ onGoToBridge, onSelectChapter }: SecurityViewProp
               <p>
                 Use <code>sandbox: docker | podman | apple-container</code> with{" "}
                 <code>network: none</code>, <code>read_only: true</code>, and{" "}
-                <code>sandbox.agent_image</code> so CLI agents only talk to your host LLM egress proxy.
+                <code>sandbox.agent_image</code> so CLI agents and stdio MCP servers stay on{" "}
+                <code>--network none</code> and reach allowlisted LLMs exclusively via the host
+                Unix-socket egress proxy.
               </p>
             </div>
             <div className="doc-card">

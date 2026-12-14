@@ -1,0 +1,50 @@
+# Self-hosting dogfood workflow generated from examples/self-host/factory.yml
+# Triggered manually via workflow_dispatch (never unattended until explicitly scheduled).
+name: "Factory Dogfood (Manual)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Optional specific GitHub issue ID (e.g. GH-42)"
+        required: false
+        type: string
+      dry_run_scout:
+        description: "Run read-only scout preview instead of tick"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: ffimpl-factoryfactory-dogfood
+  cancel-in-progress: false
+
+jobs:
+  dogfood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run ffimpl dogfood (Draft PRs only)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ "${{ inputs.dry_run_scout }}" = "true" ]; then
+            node packages/cli/dist/cli.js scout examples/self-host/factory.yml --dry-run
+          elif [ -n "${{ inputs.issue }}" ]; then
+            node packages/cli/dist/cli.js tick examples/self-host/factory.yml --issue "${{ inputs.issue }}" --record-cassette
+          else
+            node packages/cli/dist/cli.js tick examples/self-host/factory.yml --record-cassette
+          fi

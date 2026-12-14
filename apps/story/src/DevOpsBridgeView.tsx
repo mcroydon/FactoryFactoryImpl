@@ -235,6 +235,10 @@ npx ffimpl scout --dry-run          # read-only scout: propose next issues from 
 npx ffimpl watch --interval 60 --probe-interval 300 --scout-on-idle   # full closed-loop daemon
 npx ffimpl watch --no-draft --auto-merge --scout-mode auto            # supervised runtime overrides (never weakens trust.*)
 npx ffimpl tick  --issue 42 --model claude-sonnet-4-5 --keep-sandbox  # target one issue & keep worktree for debugging
+npx ffimpl tick  --record-cassette                                    # save secret-redacted replay cassette to .factory/cassettes/
+npx ffimpl replay .factory/cassettes/<id>.json --re-evaluate-gates    # offline deterministic replay & $0 gate regression checks
+npx ffimpl export --target github-actions --out .github/workflows/factory.yml  # transpile to GHA / compose / temporal / cloudflare-workflows
+npx ffimpl conformance local-git --kind repo --format markdown        # verify contract & security invariants on any built-in/ESM/RPC plugin
 npx ffimpl import <ofs-dir> --out factory.yml                         # compile an Open Factory Spec repo to factory.yml
 npx ffimpl bench --compare claude-code,opencode --format markdown     # benchmark harnesses/models on SHA-pinned OFS suites
 npx ffimpl ui                       # open Control Plane UI (Kanban, Diffs, Approvals, Replay, Bench) at 127.0.0.1:4310
@@ -270,11 +274,12 @@ npm run ffimpl -- graph  examples/06-closed-loop --format dot`}</pre>
             <div className="doc-card">
               <h4>Mechanical Sandbox &amp; Git Isolation</h4>
               <p>
-                Non-root containers (<code>--network none --read-only --cap-drop=ALL</code>),{" "}
-                <code>--separate-git-dir</code> with read-only <code>.git</code> masking, allowlist{" "}
-                <code>scrubHostEnv()</code>, symlink-safe <code>realpath</code>/<code>lstat</code>{" "}
-                checks, and immutable <code>baseCommitSha</code> diffs so worker-created commits can
-                never bypass <code>deny_paths</code>.
+                Non-root containers (<code>--network none --read-only --cap-drop=ALL</code>) with
+                Unix-socket LLM egress proxying (<code>/run/ffimpl-llm.sock</code>) and containerized
+                stdio MCP servers, <code>--separate-git-dir</code> read-only <code>.git</code>{" "}
+                masking, allowlist <code>scrubHostEnv()</code>, symlink-safe <code>realpath</code>/
+                <code>lstat</code> checks, and immutable <code>baseCommitSha</code> diffs so
+                worker-created commits can never bypass <code>deny_paths</code>.
               </p>
             </div>
             <div className="doc-card">

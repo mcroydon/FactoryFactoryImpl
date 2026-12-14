@@ -324,12 +324,12 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     primitives: {
       backlog: { level: "native", note: "Pluggable ledger with dependency queues (JSONL, GitHub `Depends on #N`, Linear `blocks`) + read-only `ffimpl scout`." },
       repo: { level: "native", note: "Auto-loads AGENTS.md, SKILL.md, ROADMAP.md, and Backstage catalog-info.yaml." },
-      sandbox: { level: "native", note: "Per-issue git worktree or self-contained shallow clone (`workspace_mode: clone`) + Docker, rootless Podman, or macOS `apple-container`." },
+      sandbox: { level: "native", note: "Per-issue git worktree or `--separate-git-dir` clone + Docker/Podman (`--network none` + Unix-socket LLM proxy & containerized MCP), `apple-container`, or remote microVMs." },
       workers: { level: "native", note: "Shell, LLM + stdio MCP loops, CLI harnesses (Claude/Codex/Gemini/Pi with exact USD cost), ACP (OpenCode/Goose/Copilot/Cursor/Gemini), and Teams." },
-      pipeline: { level: "native", note: "Implicit DAG with bounded on_fail cycles, post_merge stages, SQLite/JSON state, and DOT / Mermaid export." },
-      gates: { level: "native", note: "Shell CI, containerized hidden holdout suites, policy & blast-radius caps, LLM rubric judge, async human gates, and SHA-pinned `ffimpl bench`." },
+      pipeline: { level: "native", note: "Implicit DAG with bounded on_fail cycles, post_merge stages, SQLite/Postgres/HTTP state, DOT/Mermaid graphs, and `ffimpl export` (GHA/Compose/Temporal/CF Workflows)." },
+      gates: { level: "native", note: "Shell CI, containerized hidden holdout suites, policy & blast-radius caps, LLM rubric judge, async human gates, SHA-pinned `ffimpl bench`, and 7-primitive `ffimpl conformance`." },
       target: { level: "native", note: "Local releases, GitHub Draft/Ready PRs (`ffimpl merge`, L4 `merge_policy`, L5 `auto_merge`), or JSON-RPC targets." },
-      probes: { level: "native", note: "Outer & post-merge probes (`ffimpl probe`), CloudEvents/OTLP + live ACP step streaming, 24h circuit breakers, and `ffimpl ui` Live Inspector & Scorecards." },
+      probes: { level: "native", note: "Outer & post-merge probes (`ffimpl probe`), deterministic `ffimpl replay` cassettes, CloudEvents/OTLP + ACP streaming, 24h circuit breakers, and `ffimpl ui`/`serve`." },
     },
   },
 ];

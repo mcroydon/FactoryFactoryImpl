@@ -13,7 +13,12 @@ import {
   wrapUntrustedIssueInput,
 } from "@ffimpl/core";
 import { isContainerSandbox, runInWorkspaceSandbox } from "./docker-sandbox.js";
-import { LlmProxyHandle, ProxyProvider, startHostLlmProxy } from "./llm-proxy.js";
+import {
+  buildUnixSocketBridgeArgv,
+  LlmProxyHandle,
+  ProxyProvider,
+  startHostLlmProxy,
+} from "./llm-proxy.js";
 import { AcpPresetName, AcpWorkerPlugin } from "./acp-worker.js";
 import { collectAuthoritativeGitChanges } from "./workspace-security.js";
 
@@ -674,31 +679,63 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
           FACTORY_ATTEMPT: String(input.attempt),
         };
 
+        const sandboxRec = input.workspace.sandbox as Record<string, unknown>;
+        const requestedNetwork = input.workspace.sandbox.network ?? "none";
+        const isOci = input.workspace.sandbox.plugin !== "apple-container";
+        const requestedTransport =
+          sandboxRec.proxy_transport === "tcp" || sandboxRec.proxy_transport === "unix"
+            ? (sandboxRec.proxy_transport as "tcp" | "unix")
+            : isOci && requestedNetwork === "none"
+              ? "unix"
+              : "tcp";
+        const useUnixProxy = Boolean(provider && isOci && requestedTransport === "unix");
+
         if (provider) {
-          proxy = await startHostLlmProxy({ allowedProviders: [provider] });
+          proxy = await startHostLlmProxy({
+            allowedProviders: [provider],
+            transport: useUnixProxy ? "unix" : "tcp",
+          });
           Object.assign(containerEnv, proxy.getContainerEnv(provider));
         }
 
-        const requestedNetwork = input.workspace.sandbox.network ?? "none";
         if (
           provider &&
+          !useUnixProxy &&
           requestedNetwork === "none" &&
-          (input.workspace.sandbox as Record<string, unknown>).allow_egress_proxy_bridge !== true
+          sandboxRec.allow_egress_proxy_bridge !== true
         ) {
           throw new Error(
-            `Security violation: containerized LLM worker "${this.name}" cannot reach the host LLM egress proxy while sandbox.network is "none". Explicitly set \`sandbox.network: bridge\` (or \`sandbox.allow_egress_proxy_bridge: true\`) to opt into bridge networking.`
+            `Security violation: containerized LLM worker "${this.name}" cannot reach TCP host LLM egress proxy while sandbox.network is "none". Use default Unix-socket egress (OCI docker/podman) or explicitly set \`sandbox.network: bridge\` (or \`sandbox.allow_egress_proxy_bridge: true\`).`
           );
         }
 
-        const network = provider
-          ? requestedNetwork === "host"
-            ? "host"
-            : "bridge"
-          : requestedNetwork;
+        const network = useUnixProxy
+          ? "none"
+          : provider
+            ? requestedNetwork === "host"
+              ? "host"
+              : "bridge"
+            : requestedNetwork;
+
+        const baseArgv = cmdSpec.shell ? ["sh", "-c", cmdSpec.bin] : [cmdSpec.bin, ...cmdSpec.args];
+        const finalArgv =
+          useUnixProxy && proxy?.containerSocketPath && proxy?.containerLoopbackPort
+            ? buildUnixSocketBridgeArgv(
+                proxy.containerSocketPath,
+                proxy.containerLoopbackPort,
+                baseArgv
+              )
+            : cmdSpec.shell
+              ? undefined
+              : baseArgv;
+        const extraMounts =
+          useUnixProxy && proxy?.socketPath && proxy?.containerSocketPath
+            ? [`${proxy.socketPath}:${proxy.containerSocketPath}`]
+            : undefined;
 
         const dockerRes = await runInWorkspaceSandbox(
           input.workspace,
-          cmdSpec.shell ? cmdSpec.bin : "",
+          cmdSpec.shell && !useUnixProxy ? cmdSpec.bin : "",
           containerEnv,
           timeoutMs,
           true,
@@ -706,8 +743,9 @@ export class CliAgentWorkerPlugin implements WorkerPlugin {
             image,
             network,
             workspaceReadOnly: Boolean(input.readOnly),
-            allowHostGateway: Boolean(provider),
-            argv: cmdSpec.shell ? undefined : [cmdSpec.bin, ...cmdSpec.args],
+            allowHostGateway: Boolean(provider && !useUnixProxy),
+            extraMounts,
+            argv: finalArgv,
             stdin: cmdSpec.stdin,
             interactiveStdin: cmdSpec.stdin !== undefined,
           }
