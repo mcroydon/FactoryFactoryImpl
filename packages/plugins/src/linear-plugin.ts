@@ -1,10 +1,12 @@
 import {
   BacklogConfig,
   BacklogPlugin,
+  FactoryCloudEvent,
   Issue,
   IssueStatus,
   parseIssueDependencies,
   PluginContext,
+  redactSecrets,
 } from "@ffimpl/core";
 
 /**
@@ -377,4 +379,363 @@ export class LinearBacklogPlugin implements BacklogPlugin {
       metadata: { linearId: created.id },
     };
   }
+}
+
+// ─── Linear Agent Interaction SDK (`AgentSession` & `AgentActivity`) ──────────
+
+export type LinearAgentActivityType = "thought" | "action" | "elicitation" | "response" | "error";
+
+export type LinearAgentActivityContent =
+  | { type: "thought"; body: string }
+  | { type: "elicitation"; body: string }
+  | { type: "response"; body: string }
+  | { type: "error"; body: string }
+  | { type: "action"; action: string; parameter?: string; result?: string; body?: string };
+
+export interface LinearAgentSessionPlanStep {
+  content: string;
+  status: "pending" | "inProgress" | "completed" | "canceled";
+}
+
+export interface LinearAgentSessionClientOptions {
+  /** Linear `actor=app` OAuth token (`LINEAR_APP_TOKEN`) or API key fallback (`LINEAR_API_KEY`). */
+  token?: string;
+  /** Optional custom GraphQL endpoint (defaults to `LINEAR_API_URL` or `https://api.linear.app/graphql`). */
+  apiUrl?: string;
+  /** Optional custom fetch implementation for unit testing. */
+  fetchImpl?: typeof fetch;
+}
+
+export interface LinearAgentActivityOptions {
+  ephemeral?: boolean;
+  signal?: "continue" | "stop" | "auth";
+}
+
+/**
+ * Lightweight zero-dependency client for Linear's Agent Interaction SDK
+ * (`agentActivityCreate`, `agentSessionUpdate`, `agentSessionCreateOnIssue`).
+ *
+ * Allows a self-hosted `ffimpl serve` instance to behave as a native assignable
+ * Linear Agent, streaming live `thought`/`action`/`elicitation`/`response`/`error`
+ * activities straight into Linear's AgentSession UI with automatic secret redaction.
+ */
+export class LinearAgentSessionClient {
+  private readonly token: string;
+  private readonly endpoint: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(opts: LinearAgentSessionClientOptions = {}) {
+    const token = (opts.token ?? process.env.LINEAR_APP_TOKEN ?? process.env.LINEAR_API_KEY ?? "").trim();
+    if (!token) {
+      throw new Error(
+        "LinearAgentSessionClient requires LINEAR_APP_TOKEN (OAuth actor=app token) or LINEAR_API_KEY."
+      );
+    }
+    this.token = token;
+    this.endpoint = (opts.apiUrl ?? process.env.LINEAR_API_URL ?? "https://api.linear.app/graphql").trim();
+    this.fetchImpl = opts.fetchImpl ?? fetch;
+  }
+
+  private authHeader(): string {
+    // Personal/team API keys use raw `lin_api_...`; OAuth `actor=app` tokens use `Bearer <token>`.
+    if (this.token.startsWith("lin_api_") || this.token.toLowerCase().startsWith("bearer ")) {
+      return this.token;
+    }
+    return `Bearer ${this.token}`;
+  }
+
+  private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+    const res = await this.fetchImpl(this.endpoint, {
+      method: "POST",
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        "content-type": "application/json",
+        authorization: this.authHeader(),
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!res.ok) {
+      const text = redactSecrets(await res.text().catch(() => ""));
+      throw new Error(`Linear Agent API HTTP ${res.status}: ${text}`);
+    }
+    const json = (await res.json()) as { data?: T; errors?: Array<{ message: string }> };
+    if (json.errors?.length) {
+      throw new Error(
+        `Linear Agent API GraphQL error: ${redactSecrets(json.errors.map((e) => e.message).join("; "))}`
+      );
+    }
+    return json.data as T;
+  }
+
+  private sanitizeContent(content: LinearAgentActivityContent): Record<string, unknown> {
+    if (content.type === "action") {
+      return {
+        type: "action",
+        action: redactSecrets(content.action).slice(0, 120),
+        ...(content.parameter !== undefined ? { parameter: redactSecrets(content.parameter).slice(0, 500) } : {}),
+        ...(content.result !== undefined ? { result: redactSecrets(content.result).slice(0, 1500) } : {}),
+        ...(content.body !== undefined ? { body: redactSecrets(content.body).slice(0, 4000) } : {}),
+      };
+    }
+    return {
+      type: content.type,
+      body: redactSecrets(content.body).slice(0, 4000),
+    };
+  }
+
+  async createActivity(
+    agentSessionId: string,
+    content: LinearAgentActivityContent,
+    opts: LinearAgentActivityOptions = {}
+  ): Promise<{ id?: string; success: boolean }> {
+    const input: Record<string, unknown> = {
+      agentSessionId,
+      content: this.sanitizeContent(content),
+      ...(opts.ephemeral ? { ephemeral: true } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    };
+    const data = await this.graphql<{
+      agentActivityCreate: { success: boolean; agentActivity?: { id: string } };
+    }>(
+      `mutation AgentActivityCreate($input: AgentActivityCreateInput!) {
+        agentActivityCreate(input: $input) {
+          success
+          agentActivity { id }
+        }
+      }`,
+      { input }
+    );
+    return {
+      success: Boolean(data?.agentActivityCreate?.success),
+      id: data?.agentActivityCreate?.agentActivity?.id,
+    };
+  }
+
+  async updateSession(
+    agentSessionId: string,
+    input: {
+      externalUrls?: Array<{ label: string; url: string }>;
+      plan?: LinearAgentSessionPlanStep[];
+    }
+  ): Promise<{ success: boolean }> {
+    const cleanInput: Record<string, unknown> = {};
+    if (input.externalUrls?.length) {
+      cleanInput.externalUrls = input.externalUrls.map((u) => ({
+        label: redactSecrets(u.label).slice(0, 80),
+        url: u.url,
+      }));
+    }
+    if (input.plan?.length) {
+      cleanInput.plan = input.plan.map((s) => ({
+        content: redactSecrets(s.content).slice(0, 200),
+        status: s.status,
+      }));
+    }
+    const data = await this.graphql<{ agentSessionUpdate: { success: boolean } }>(
+      `mutation AgentSessionUpdate($id: String!, $input: AgentSessionUpdateInput!) {
+        agentSessionUpdate(id: $id, input: $input) {
+          success
+        }
+      }`,
+      { id: agentSessionId, input: cleanInput }
+    );
+    return { success: Boolean(data?.agentSessionUpdate?.success) };
+  }
+
+  async createSessionOnIssue(issueId: string): Promise<{ id?: string; success: boolean }> {
+    const data = await this.graphql<{
+      agentSessionCreateOnIssue: { success: boolean; agentSession?: { id: string } };
+    }>(
+      `mutation AgentSessionCreateOnIssue($input: AgentSessionCreateOnIssue!) {
+        agentSessionCreateOnIssue(input: $input) {
+          success
+          agentSession { id }
+        }
+      }`,
+      { input: { issueId } }
+    );
+    return {
+      success: Boolean(data?.agentSessionCreateOnIssue?.success),
+      id: data?.agentSessionCreateOnIssue?.agentSession?.id,
+    };
+  }
+}
+
+/**
+ * Pure mapper translating an `ffimpl` CloudEvent into a Linear AgentActivity payload.
+ * Returns `null` for low-signal lifecycle events that should not spam Linear.
+ */
+export function mapFactoryEventToLinearActivity(
+  ev: FactoryCloudEvent
+): { content: LinearAgentActivityContent; ephemeral?: boolean } | null {
+  const d = (ev.data ?? {}) as Record<string, unknown>;
+  switch (ev.type) {
+    case "factory.issue.claimed":
+      return {
+        content: {
+          type: "thought",
+          body: `Claimed **${String(d.issueId ?? ev.subject ?? "")}**: ${String(d.title ?? "")}`,
+        },
+        ephemeral: true,
+      };
+    case "factory.sandbox.created":
+      return {
+        content: {
+          type: "action",
+          action: "Prepare sandbox",
+          parameter: `${String(d.plugin ?? "sandbox")} · branch \`${String(d.branch ?? "")}\``,
+          result: d.isolated ? "Isolated workspace ready" : "Workspace ready",
+        },
+        ephemeral: true,
+      };
+    case "factory.worker.invoked":
+      return {
+        content: {
+          type: "thought",
+          body: `Running worker **${String(d.workerId ?? "worker")}** (\`${String(
+            d["gen_ai.request.model"] ?? d.plugin ?? "worker"
+          )}\`) — attempt ${String(d.attempt ?? 1)}`,
+        },
+        ephemeral: true,
+      };
+    case "factory.worker.progress": {
+      const tool = typeof d.tool === "string" && d.tool ? d.tool : String(d.kind ?? "step");
+      const param =
+        typeof d.path === "string" && d.path
+          ? d.path
+          : typeof d.message === "string"
+            ? d.message.slice(0, 140)
+            : undefined;
+      return {
+        content: {
+          type: "action",
+          action: tool,
+          ...(param ? { parameter: param } : {}),
+        },
+        ephemeral: true,
+      };
+    }
+    case "factory.gate.evaluated": {
+      const gateId = String(d.gateId ?? "gate");
+      const reason = String(d.reason ?? "");
+      if (d.needsHuman === true) {
+        return {
+          content: {
+            type: "elicitation",
+            body: `Human approval required at gate **${gateId}**: ${reason}\n\nReply \`/approve\` in this session or approve in the \`ffimpl\` Control Plane to continue.`,
+          },
+        };
+      }
+      return {
+        content: {
+          type: "action",
+          action: `Gate: ${gateId}`,
+          result: `${d.passed ? "PASSED" : "FAILED"} — ${reason}`,
+        },
+      };
+    }
+    case "factory.retry.triggered":
+      return {
+        content: {
+          type: "thought",
+          body: `Self-healing retry ${String(d.retryNumber ?? 1)}/${String(d.maxRetries ?? 1)}: \`${String(
+            d.fromStage ?? ""
+          )}\` → \`${String(d.toStage ?? "")}\``,
+        },
+        ephemeral: true,
+      };
+    case "factory.deploy.completed":
+      return {
+        content: {
+          type: "action",
+          action: `Deploy (${String(d.environment ?? "target")})`,
+          parameter: String(d.releaseId ?? ""),
+          result: String(d.location ?? d.summary ?? "Deployed"),
+        },
+      };
+    case "factory.issue.completed": {
+      const issueId = String(d.issueId ?? ev.subject ?? "");
+      const attempts = String(d.attempts ?? 1);
+      const reason = typeof d.reason === "string" && d.reason ? ` — ${d.reason}` : "";
+      const loc = typeof d.releaseLocation === "string" && d.releaseLocation ? `\n\nArtifact/PR: ${d.releaseLocation}` : "";
+      return {
+        content: {
+          type: "response",
+          body: `Completed **${issueId}** in ${attempts} attempt(s)${reason}.${loc}`,
+        },
+      };
+    }
+    case "factory.issue.blocked": {
+      const issueId = String(d.issueId ?? ev.subject ?? "");
+      const status = String(d.finalStatus ?? "blocked");
+      const reason = String(d.reason ?? "Paused by factory gate");
+      if (status === "in_review") {
+        return {
+          content: {
+            type: "elicitation",
+            body: `**${issueId}** is paused in review: ${reason}\n\nReply \`/approve\` here or provide requested changes to iterate.`,
+          },
+        };
+      }
+      return {
+        content: {
+          type: "error",
+          body: `Halted **${issueId}** (\`${status}\`): ${reason}`,
+        },
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+export interface LinearAgentEventBridge {
+  onEvent: (ev: FactoryCloudEvent) => void;
+  flush: () => Promise<void>;
+  readonly stats: { sent: number; failed: number; droppedProgress: number };
+}
+
+/**
+ * Streams `ffimpl` CloudEvents sequentially into an active Linear `AgentSession`,
+ * throttling high-frequency `factory.worker.progress` events and swallowing
+ * transient network failures so engine execution is never interrupted.
+ */
+export function createLinearAgentEventBridge(
+  client: Pick<LinearAgentSessionClient, "createActivity">,
+  agentSessionId: string,
+  opts: { progressThrottleMs?: number } = {}
+): LinearAgentEventBridge {
+  const progressThrottleMs = Math.max(0, opts.progressThrottleMs ?? 1500);
+  let lastProgressAt = 0;
+  let chain: Promise<void> = Promise.resolve();
+  const stats = { sent: 0, failed: 0, droppedProgress: 0 };
+
+  return {
+    stats,
+    onEvent(ev: FactoryCloudEvent) {
+      if (ev.type === "factory.worker.progress" && progressThrottleMs > 0) {
+        const now = Date.now();
+        if (now - lastProgressAt < progressThrottleMs) {
+          stats.droppedProgress += 1;
+          return;
+        }
+        lastProgressAt = now;
+      }
+      const mapped = mapFactoryEventToLinearActivity(ev);
+      if (!mapped) return;
+      chain = chain.then(async () => {
+        try {
+          await client.createActivity(agentSessionId, mapped.content, {
+            ephemeral: mapped.ephemeral,
+          });
+          stats.sent += 1;
+        } catch {
+          stats.failed += 1;
+        }
+      });
+    },
+    async flush() {
+      await chain;
+    },
+  };
 }

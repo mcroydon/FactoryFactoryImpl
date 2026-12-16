@@ -313,6 +313,25 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     },
   },
   {
+    id: "linear-code",
+    name: "Linear (Code, Loops & Reviews)",
+    shortName: "Linear Code",
+    autonomy: "Level 3 → 4",
+    access: { kind: "hosted", label: "Hosted · Agent API" },
+    category: "fleet",
+    summary: "The issue tracker absorbs the factory: plain-language Loops, cloud Coding Sessions, open AgentSession SDK, and native Diffs + Review Agent.",
+    primitives: {
+      backlog: { level: "native", note: "Native issues, projects, customer signals, Sentry/Datadog MCP context, and scheduled/event Loops (Automations)." },
+      repo: { level: "native", note: "Connected GitHub/GitLab repos, codebase intelligence, workspace guidance rules, and linked issue/PR history." },
+      sandbox: { level: "native", note: "Managed cloud sandboxes with auto-detected toolchains, custom setup scripts, live previews, and browser screenshot testing." },
+      workers: { level: "native", note: "Native Linear Code (Claude Code / Codex with BYOK) plus open AgentSession API for Cursor, Devin, Droid, or ffimpl." },
+      pipeline: { level: "partial", note: "Plain-language Loops and AgentSession state machine (`pending`/`active`/`awaitingInput`/`complete`) rather than a git-versioned DAG IR." },
+      gates: { level: "native", note: "CI status checks, browser visual verification screenshots, noise-reduced Linear Diffs, and AI Review Agent pre-screening." },
+      target: { level: "native", note: "Draft/ready GitHub & GitLab PRs with stacked PR awareness and check-aware auto-merge / merge-queue coordination." },
+      probes: { level: "partial", note: "Live AgentActivity streaming & MCP bug signals (Sentry/Datadog), but no native post-merge prod probes or offline cassette replay." },
+    },
+  },
+  {
     id: "ffimpl",
     name: "FactoryFactoryImpl (ffimpl)",
     shortName: "ffimpl (this repo)",
@@ -322,7 +341,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     isReference: true,
     summary: "Unified declarative IR (`factory.yml`, `factory.ts`, or Open Factory Spec import) spanning all 8 primitives locally or in CI.",
     primitives: {
-      backlog: { level: "native", note: "Pluggable ledger with dependency queues (JSONL, GitHub `Depends on #N`, Linear `blocks`) + read-only `ffimpl scout`." },
+      backlog: { level: "native", note: "Pluggable ledger with dependency queues (JSONL, GitHub `Depends on #N`, Linear `blocks` + `AgentSession` streaming) + read-only `ffimpl scout`." },
       repo: { level: "native", note: "Auto-loads AGENTS.md, SKILL.md, ROADMAP.md, and Backstage catalog-info.yaml." },
       sandbox: { level: "native", note: "Per-issue git worktree or `--separate-git-dir` clone + Docker/Podman (`--network none` + Unix-socket LLM proxy & containerized MCP), `apple-container`, or remote microVMs." },
       workers: { level: "native", note: "Shell, LLM + stdio MCP loops, CLI harnesses (Claude/Codex/Gemini/Pi with exact USD cost), ACP (OpenCode/Goose/Copilot/Cursor/Gemini), and Teams." },
@@ -338,12 +357,13 @@ const COMPARE_PRESETS: Array<{ label: string; ids: string[] }> = [
   { label: "StrongDM vs. Stripe", ids: ["strongdm", "stripe"] },
   { label: "Cloudflare Flue vs. Vercel eve", ids: ["cloudflare-astro", "vercel-eve"] },
   { label: "Uber vs. Shopify River", ids: ["uber-factory", "shopify-river"] },
+  { label: "Linear Code vs. ffimpl", ids: ["linear-code", "ffimpl"] },
   { label: "Warp OFS vs. ffimpl", ids: ["warp-ofs", "ffimpl"] },
   { label: "Claude Ship vs. Symphony", ids: ["claude-ship", "openai-symphony"] },
 ];
 
 const CATEGORY_FILTERS: Array<{ id: "all" | SystemCategory; label: string }> = [
-  { id: "all", label: "All systems (15)" },
+  { id: "all", label: "All systems (16)" },
   { id: "autonomous", label: "Autonomous L4–L5" },
   { id: "ci-pr", label: "CI & PR Native" },
   { id: "fleet", label: "Multi-Repo / Fleet" },

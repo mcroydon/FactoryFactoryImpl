@@ -18,7 +18,12 @@ import {
   resolveUnmetDependencies,
   StateStore,
 } from "@ffimpl/core";
-import { isContainerSandbox, resolveContainerBin } from "@ffimpl/plugins";
+import {
+  createLinearAgentEventBridge,
+  isContainerSandbox,
+  LinearAgentSessionClient,
+  resolveContainerBin,
+} from "@ffimpl/plugins";
 import { runBenchmarkSuite } from "./bench-runner.js";
 import { resolveIssueDiff } from "./git-diff.js";
 import { createLiveRunRecorder, sanitizeArtifactId, SavedIssueArtifact } from "./observability.js";
@@ -96,6 +101,8 @@ export interface FactoryUiServerOptions {
   loginRateLimit?: RateLimitConfig;
   /** Optional per-IP sliding-window rate limit for `POST /webhooks/*` (default: 60 req / 60s) */
   webhookRateLimit?: RateLimitConfig;
+  /** Optional custom Linear AgentSession client (defaults to LINEAR_APP_TOKEN / LINEAR_API_KEY) */
+  linearAgentClient?: Pick<LinearAgentSessionClient, "createActivity" | "updateSession">;
 }
 
 export interface FactoryUiServerHandle {
@@ -532,6 +539,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     feedback?: string;
     reopen?: boolean;
     sourceLabel?: string;
+    onExtraEvent?: (ev: FactoryCloudEvent) => void;
   }) => {
     if (activeOperation) {
       throw new Error(`Another operation is already running (${activeOperation.kind}).`);
@@ -583,6 +591,7 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           initialFeedback,
           onEvent: (ev) => {
             recorder.onEvent(ev);
+            opts.onExtraEvent?.(ev);
             void pushSseSnapshot();
           },
         });
@@ -1146,7 +1155,9 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
             .trim()
             .toLowerCase();
           const dataObj = payload.data as Record<string, unknown> | undefined;
-          const teamObj = dataObj?.team as Record<string, unknown> | undefined;
+          const sessionObj = payload.agentSession as Record<string, unknown> | undefined;
+          const sessionIssueObj = sessionObj?.issue as Record<string, unknown> | undefined;
+          const teamObj = (dataObj?.team ?? sessionIssueObj?.team) as Record<string, unknown> | undefined;
           const payloadTeam = typeof teamObj?.key === "string" ? teamObj.key.trim().toLowerCase() : "";
           if (expectedTeam && payloadTeam && payloadTeam !== expectedTeam) {
             json(res, 403, {
@@ -1162,10 +1173,117 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           ? parseGitHubWebhookEvent(ghEvent, payload)
           : parseLinearWebhookEvent(payload);
 
+        // Fail-closed actor verification on Linear AgentSessionEvent when trust.authorized_actors is configured
+        if (!isGithub && parsed.agentSession) {
+          const authorizedActors = options.config.trust?.authorized_actors ?? [];
+          if (authorizedActors.length > 0) {
+            const candidates = [parsed.agentSession.actorEmail, parsed.agentSession.actorName].filter(
+              (v): v is string => typeof v === "string" && v.trim().length > 0
+            );
+            const actorAllowed = candidates.some((c) => isActorAuthorized(c, authorizedActors));
+            if (!actorAllowed) {
+              json(res, 403, {
+                error: "Linear AgentSession actor is not in trust.authorized_actors.",
+              });
+              return;
+            }
+          }
+        }
+
         webhookHits += 1;
         lastWebhookSummary = `${new Date().toISOString()} — ${parsed.summary}`;
 
-        if (parsed.trigger === "tick" && !schedulerPaused) {
+        if (!isGithub && parsed.agentSession && (parsed.trigger === "tick" || parsed.trigger === "approve")) {
+          const session = parsed.agentSession;
+          let linearClient = options.linearAgentClient;
+          if (!linearClient && (process.env.LINEAR_APP_TOKEN || process.env.LINEAR_API_KEY)) {
+            try {
+              linearClient = new LinearAgentSessionClient({
+                apiUrl:
+                  typeof options.config.backlog.api_url === "string"
+                    ? options.config.backlog.api_url
+                    : undefined,
+              });
+            } catch {
+              linearClient = undefined;
+            }
+          }
+
+          if (parsed.trigger === "approve" && parsed.issueId) {
+            const approver = session.actorEmail || session.actorName || "linear-agent-actor";
+            await options.stateStore.recordApproval(options.config.name, {
+              issueId: parsed.issueId,
+              gateId: "*",
+              approvedBy: approver,
+              approvedAt: new Date().toISOString(),
+              note: "Approved via Linear AgentSession /approve",
+            });
+          }
+
+          if (!schedulerPaused) {
+            void (async () => {
+              const bridge = linearClient
+                ? createLinearAgentEventBridge(linearClient, session.id)
+                : undefined;
+              try {
+                if (linearClient) {
+                  await linearClient
+                    .createActivity(
+                      session.id,
+                      {
+                        type: "thought",
+                        body:
+                          parsed.trigger === "approve"
+                            ? `Approval recorded for **${parsed.issueId ?? "issue"}** — resuming factory pipeline...`
+                            : session.action === "prompted"
+                              ? `Received follow-up prompt for **${parsed.issueId ?? "issue"}** — re-running factory...`
+                              : `Accepted by \`ffimpl\` factory **${options.config.name}**${parsed.issueId ? ` for **${parsed.issueId}**` : ""}...`,
+                      },
+                      { ephemeral: true }
+                    )
+                    .catch(() => undefined);
+                  const pubOrigin = auth.getPublicOrigin(req);
+                  if (pubOrigin) {
+                    await linearClient
+                      .updateSession(session.id, {
+                        externalUrls: [{ label: `ffimpl (${options.config.name})`, url: pubOrigin }],
+                      })
+                      .catch(() => undefined);
+                  }
+                }
+                const report = await runTickOperation({
+                  issueId: parsed.issueId,
+                  maxIssues: 1,
+                  feedback: parsed.trigger === "tick" && session.action === "prompted" ? session.promptBody : undefined,
+                  reopen: parsed.trigger === "tick" && session.action === "prompted" && Boolean(parsed.issueId),
+                  sourceLabel: "linear-agent-session",
+                  onExtraEvent: bridge?.onEvent,
+                });
+                await bridge?.flush();
+                if (linearClient && report.outcomes.length === 0) {
+                  await linearClient
+                    .createActivity(session.id, {
+                      type: "response",
+                      body:
+                        report.haltedReason ??
+                        `No claimable work found${parsed.issueId ? ` for **${parsed.issueId}**` : ""} in factory **${options.config.name}**.`,
+                    })
+                    .catch(() => undefined);
+                }
+              } catch (err) {
+                await bridge?.flush();
+                if (linearClient) {
+                  await linearClient
+                    .createActivity(session.id, {
+                      type: "error",
+                      body: `Factory run failed: ${err instanceof Error ? err.message : String(err)}`,
+                    })
+                    .catch(() => undefined);
+                }
+              }
+            })();
+          }
+        } else if (parsed.trigger === "tick" && !schedulerPaused) {
           void runSchedulerCycle("webhook", parsed.issueId);
         } else if (
           parsed.trigger === "probe" &&

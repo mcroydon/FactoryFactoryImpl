@@ -123,11 +123,22 @@ export interface AuthSession {
   jti?: string;
 }
 
+export interface LinearAgentSessionWebhookInfo {
+  id: string;
+  action: "created" | "prompted";
+  promptBody?: string;
+  promptContext?: string;
+  actorEmail?: string;
+  actorName?: string;
+  teamKey?: string;
+}
+
 export interface WebhookTriggerResult {
   accepted: boolean;
-  trigger: "tick" | "probe" | "none";
+  trigger: "tick" | "probe" | "approve" | "none";
   summary: string;
   issueId?: string;
+  agentSession?: LinearAgentSessionWebhookInfo;
 }
 
 export function isLoopbackHost(host: string): boolean {
@@ -952,9 +963,81 @@ export function parseGitHubWebhookEvent(
   return { accepted: true, trigger: "none", summary: `Ignored GitHub event ${ev || "unknown"}:${action}` };
 }
 
+function hasStandaloneApproveCommand(text: string): boolean {
+  // Strip fenced code blocks, inline code, and Markdown blockquotes before matching `/approve`
+  const stripped = text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`]*`/g, "")
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith(">"))
+    .join("\n");
+  return /(?:^|\s)\/approve(?:\s|$)/i.test(stripped);
+}
+
 export function parseLinearWebhookEvent(payload: Record<string, unknown>): WebhookTriggerResult {
   const type = typeof payload.type === "string" ? payload.type : "";
   const action = typeof payload.action === "string" ? payload.action : "";
+
+  if (type === "AgentSessionEvent" && (action === "created" || action === "prompted")) {
+    const session = (payload.agentSession ?? payload.data) as Record<string, unknown> | undefined;
+    const sessionId = typeof session?.id === "string" ? session.id.trim() : "";
+    const issueObj = session?.issue as Record<string, unknown> | undefined;
+    const identifier = typeof issueObj?.identifier === "string" ? issueObj.identifier.trim() : undefined;
+    const teamObj = issueObj?.team as Record<string, unknown> | undefined;
+    const teamKey = typeof teamObj?.key === "string" ? teamObj.key.trim() : undefined;
+    const activity = payload.agentActivity as Record<string, unknown> | undefined;
+    const activityContent = activity?.content as Record<string, unknown> | undefined;
+    const rawBody =
+      typeof activity?.body === "string"
+        ? activity.body
+        : typeof activityContent?.body === "string"
+          ? activityContent.body
+          : undefined;
+    const promptBody = rawBody?.trim() || undefined;
+    const promptContext = typeof payload.promptContext === "string" ? payload.promptContext : undefined;
+
+    const actorObj = (activity?.user ?? session?.creator) as Record<string, unknown> | undefined;
+    const actorEmail = typeof actorObj?.email === "string" ? actorObj.email.trim() : undefined;
+    const actorName =
+      typeof actorObj?.displayName === "string"
+        ? actorObj.displayName.trim()
+        : typeof actorObj?.name === "string"
+          ? actorObj.name.trim()
+          : undefined;
+
+    if (!sessionId) {
+      return { accepted: true, trigger: "none", summary: "Ignored AgentSessionEvent without session id" };
+    }
+
+    const agentSession: LinearAgentSessionWebhookInfo = {
+      id: sessionId,
+      action,
+      ...(promptBody ? { promptBody } : {}),
+      ...(promptContext ? { promptContext } : {}),
+      ...(actorEmail ? { actorEmail } : {}),
+      ...(actorName ? { actorName } : {}),
+      ...(teamKey ? { teamKey } : {}),
+    };
+
+    if (action === "prompted" && promptBody && hasStandaloneApproveCommand(promptBody)) {
+      return {
+        accepted: true,
+        trigger: "approve",
+        issueId: identifier,
+        agentSession,
+        summary: `Linear AgentSession /approve${identifier ? ` (${identifier})` : ""}`,
+      };
+    }
+
+    return {
+      accepted: true,
+      trigger: "tick",
+      issueId: identifier,
+      agentSession,
+      summary: `Linear AgentSession ${action}${identifier ? ` (${identifier})` : ""}`,
+    };
+  }
+
   const data = payload.data as Record<string, unknown> | undefined;
   const identifier = typeof data?.identifier === "string" ? data.identifier : undefined;
   if (type === "Issue" && ["create", "update"].includes(action)) {

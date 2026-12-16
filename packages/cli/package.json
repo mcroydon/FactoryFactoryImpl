@@ -1,6 +1,6 @@
 {
   "name": "@ffimpl/cli",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Command-line interface (`ffimpl`) for FactoryFactoryImpl: init, import, doctor, plan, run, tick, watch, replay, export, conformance, probe, scout, bench, merge, approve, graph, status, ui, serve, and schema.",
   "license": "MIT",
   "type": "module",
@@ -50,7 +50,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@ffimpl/core": "^0.4.0",
-    "@ffimpl/plugins": "^0.4.0"
+    "@ffimpl/core": "^0.4.1",
+    "@ffimpl/plugins": "^0.4.1"
   }
 }

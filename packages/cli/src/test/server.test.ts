@@ -14,6 +14,7 @@ import {
   createServerAuthenticator,
   isActorAuthorized,
   parseGitHubWebhookEvent,
+  parseLinearWebhookEvent,
   verifyCloudflareAccessJwt,
   verifyGitHubWebhookSignature,
   verifyLinearWebhookSignature,
@@ -1241,6 +1242,209 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
       } finally {
         await replicaA.dispose();
         await replicaB.dispose();
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("handles Linear AgentSessionEvent webhooks with team/actor checks, live AgentActivity streaming, and /approve", async () => {
+    // 1. Unit tests for parseLinearWebhookEvent on AgentSessionEvent
+    const createdParsed = parseLinearWebhookEvent({
+      type: "AgentSessionEvent",
+      action: "created",
+      agentSession: {
+        id: "sess-abc",
+        creator: { email: "alice@acme.dev", displayName: "Alice" },
+        issue: { identifier: "ENG-1", team: { key: "ENG" } },
+      },
+    });
+    assert.equal(createdParsed.trigger, "tick");
+    assert.equal(createdParsed.issueId, "ENG-1");
+    assert.equal(createdParsed.agentSession?.id, "sess-abc");
+
+    // Fenced `/approve` in code block must NOT trigger approve
+    const fencedParsed = parseLinearWebhookEvent({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSession: { id: "sess-abc", issue: { identifier: "ENG-1", team: { key: "ENG" } } },
+      agentActivity: { body: "Do not run ```\n/approve\n``` yet", user: { email: "alice@acme.dev" } },
+    });
+    assert.equal(fencedParsed.trigger, "tick");
+
+    const approveParsed = parseLinearWebhookEvent({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSession: { id: "sess-abc", issue: { identifier: "ENG-1", team: { key: "ENG" } } },
+      agentActivity: { body: "Looks good! /approve", user: { email: "alice@acme.dev" } },
+    });
+    assert.equal(approveParsed.trigger, "approve");
+    assert.equal(approveParsed.issueId, "ENG-1");
+
+    // 2. Full webhook handler test against createFactoryUiApp with mocked LinearAgentSessionClient
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-linear-agent-"));
+    try {
+      await fs.writeFile(
+        path.join(tmp, "backlog.jsonl"),
+        JSON.stringify({ id: "ENG-1", title: "Add widget", description: "Build it", status: "todo" }) + "\n",
+        "utf8"
+      );
+      const repoDir = path.join(tmp, "repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "t@ffimpl.local"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "T"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "README.md"), "# Demo\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+      const config = defineFactory({
+        name: "linear-agent-demo",
+        trust: { authorized_actors: ["alice@acme.dev"] },
+        backlog: { plugin: "local-jsonl", path: "./backlog.jsonl", team: "ENG" },
+        repo: { plugin: "local-git", path: "./repo", default_branch: "main" },
+        sandbox: { plugin: "git-worktree", cleanup: true },
+        workers: { coder: { plugin: "coding-agent", model: "mock-sonnet" } },
+        gates: {},
+        target: { plugin: "local-release", path: "./releases" },
+        pipeline: [
+          { stage: "code", worker: "coder" },
+          { stage: "release", target: "default" },
+        ],
+      });
+
+      const recordedActivities: Array<{ sessionId: string; type: string; body?: string }> = [];
+      const recordedUrls: string[] = [];
+      const store = new MemoryStateStore();
+      const secret = "lin-wh-secret";
+      const sign = (body: string) => createHmac("sha256", secret).update(body).digest("hex");
+
+      const app = createFactoryUiApp({
+        config,
+        baseDir: tmp,
+        registry: createDefaultPluginRegistry(),
+        stateStore: store,
+        stateBackend: "file",
+        stateLocation: path.join(tmp, "state.json"),
+        webhookSecret: secret,
+        linearAgentClient: {
+          async createActivity(sessionId, content) {
+            recordedActivities.push({
+              sessionId,
+              type: content.type,
+              body: "body" in content ? content.body : content.action,
+            });
+            return { success: true, id: `act-${recordedActivities.length}` };
+          },
+          async updateSession(_sessionId, input) {
+            for (const u of input.externalUrls ?? []) recordedUrls.push(u.url);
+            return { success: true };
+          },
+        },
+      });
+
+      try {
+        // Cross-team AgentSessionEvent rejected with 403
+        const wrongTeamBody = JSON.stringify({
+          type: "AgentSessionEvent",
+          action: "created",
+          agentSession: {
+            id: "sess-wrong-team",
+            creator: { email: "alice@acme.dev" },
+            issue: { identifier: "OPS-1", team: { key: "OPS" } },
+          },
+        });
+        const rWrongTeam = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/linear",
+            headers: { "linear-signature": sign(wrongTeamBody), "linear-delivery": "d-wrong-team" },
+            body: wrongTeamBody,
+          }),
+          rWrongTeam.res
+        );
+        assert.equal(rWrongTeam.getStatus(), 403);
+
+        // Unauthorized actor rejected with 403
+        const unauthBody = JSON.stringify({
+          type: "AgentSessionEvent",
+          action: "created",
+          agentSession: {
+            id: "sess-unauth",
+            creator: { email: "mallory@evil.test" },
+            issue: { identifier: "ENG-1", team: { key: "ENG" } },
+          },
+        });
+        const rUnauth = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/linear",
+            headers: { "linear-signature": sign(unauthBody), "linear-delivery": "d-unauth" },
+            body: unauthBody,
+          }),
+          rUnauth.res
+        );
+        assert.equal(rUnauth.getStatus(), 403);
+
+        // Authorized AgentSessionEvent streams thought -> actions -> final response
+        const okBody = JSON.stringify({
+          type: "AgentSessionEvent",
+          action: "created",
+          agentSession: {
+            id: "sess-ok-1",
+            creator: { email: "alice@acme.dev", displayName: "Alice" },
+            issue: { identifier: "ENG-1", team: { key: "ENG" } },
+          },
+        });
+        const rOk = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/linear",
+            headers: { "linear-signature": sign(okBody), "linear-delivery": "d-ok-1" },
+            body: okBody,
+          }),
+          rOk.res
+        );
+        assert.equal(rOk.getStatus(), 202);
+        assert.equal(rOk.getJson().trigger, "tick");
+
+        // Wait briefly for the async tick + Linear activity bridge to finish
+        for (let i = 0; i < 40; i += 1) {
+          if (recordedActivities.some((a) => a.type === "response")) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.ok(recordedActivities.some((a) => a.sessionId === "sess-ok-1" && a.type === "thought"));
+        assert.ok(recordedActivities.some((a) => a.sessionId === "sess-ok-1" && a.type === "response"));
+
+        // Authorized prompted `/approve` records approval in StateStore bound to alice@acme.dev
+        const appBody = JSON.stringify({
+          type: "AgentSessionEvent",
+          action: "prompted",
+          agentSession: {
+            id: "sess-ok-1",
+            issue: { identifier: "ENG-2", team: { key: "ENG" } },
+          },
+          agentActivity: { body: "/approve", user: { email: "alice@acme.dev" } },
+        });
+        const rApp = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/webhooks/linear",
+            headers: { "linear-signature": sign(appBody), "linear-delivery": "d-app-1" },
+            body: appBody,
+          }),
+          rApp.res
+        );
+        assert.equal(rApp.getStatus(), 202);
+        const stateAfter = await store.load("linear-agent-demo");
+        const approval = stateAfter.approvals.find((a) => a.issueId === "ENG-2");
+        assert.equal(approval?.approvedBy, "alice@acme.dev");
+      } finally {
+        await app.dispose();
       }
     } finally {
       await fs.rm(tmp, { recursive: true, force: true });

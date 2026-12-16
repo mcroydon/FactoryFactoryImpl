@@ -4,7 +4,14 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { defineFactory, FactoryEngine } from "@ffimpl/core";
-import { buildDockerRunArgs, McpStdioClient, resolveDefaultContainerUser } from "../index.js";
+import {
+  buildDockerRunArgs,
+  createLinearAgentEventBridge,
+  LinearAgentSessionClient,
+  mapFactoryEventToLinearActivity,
+  McpStdioClient,
+  resolveDefaultContainerUser,
+} from "../index.js";
 import { createDefaultPluginRegistry } from "../registry.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -354,5 +361,83 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("streams redacted CloudEvents via LinearAgentSessionClient & createLinearAgentEventBridge", async () => {
+    const requests: Array<{ auth: string; query: string; variables: Record<string, unknown> }> = [];
+    const fakeFetch: typeof fetch = async (_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        query: string;
+        variables: Record<string, unknown>;
+      };
+      requests.push({ auth: headers.authorization ?? "", query: body.query, variables: body.variables });
+      if (body.query.includes("AgentActivityCreate")) {
+        return jsonResponse({ data: { agentActivityCreate: { success: true, agentActivity: { id: "act-1" } } } });
+      }
+      if (body.query.includes("AgentSessionUpdate")) {
+        return jsonResponse({ data: { agentSessionUpdate: { success: true } } });
+      }
+      return jsonResponse({ data: { agentSessionCreateOnIssue: { success: true, agentSession: { id: "sess-1" } } } });
+    };
+
+    const client = new LinearAgentSessionClient({
+      token: "lin_oauth_app_token_123",
+      apiUrl: "https://api.linear.app/graphql",
+      fetchImpl: fakeFetch,
+    });
+
+    // Verify Bearer header for OAuth actor=app tokens + secret redaction in activity body
+    const act = await client.createActivity("sess-42", {
+      type: "thought",
+      body: "Checking token ghp_1234567890abcdefghijklmnopqrstuvwxyz before run",
+    });
+    assert.equal(act.success, true);
+    assert.equal(requests[0].auth, "Bearer lin_oauth_app_token_123");
+    const sentBody = ((requests[0].variables.input as Record<string, unknown>).content as { body: string }).body;
+    assert.doesNotMatch(sentBody, /ghp_1234567890/);
+    assert.match(sentBody, /REDACTED/);
+
+    // Verify session update & raw lin_api_ key formatting
+    await client.updateSession("sess-42", {
+      externalUrls: [{ label: "Control Plane", url: "https://factory.example.com" }],
+    });
+    assert.ok(requests[1].query.includes("AgentSessionUpdate"));
+
+    const apiKeyClient = new LinearAgentSessionClient({
+      token: "lin_api_personal_key",
+      fetchImpl: fakeFetch,
+    });
+    await apiKeyClient.createSessionOnIssue("issue-uuid-1");
+    assert.equal(requests[2].auth, "lin_api_personal_key");
+
+    // Verify CloudEvents -> Linear AgentActivity mapping & bridge throttling
+    const humanGateMapped = mapFactoryEventToLinearActivity({
+      specversion: "1.0",
+      datacontenttype: "application/json",
+      id: "ev-h",
+      source: "factory://demo",
+      type: "factory.gate.evaluated",
+      time: new Date().toISOString(),
+      data: { gateId: "approval", passed: false, needsHuman: true, reason: "Awaiting maintainer" },
+    });
+    assert.equal(humanGateMapped?.content.type, "elicitation");
+
+    const bridge = createLinearAgentEventBridge(client, "sess-42", { progressThrottleMs: 60_000 });
+    const baseEv = {
+      specversion: "1.0" as const,
+      datacontenttype: "application/json" as const,
+      source: "factory://demo",
+      time: new Date().toISOString(),
+    };
+    bridge.onEvent({ ...baseEv, id: "e1", type: "factory.issue.claimed", data: { issueId: "ENG-9", title: "Fix auth" } });
+    bridge.onEvent({ ...baseEv, id: "e2", type: "factory.worker.progress", data: { tool: "edit", path: "src/a.ts" } });
+    bridge.onEvent({ ...baseEv, id: "e3", type: "factory.worker.progress", data: { tool: "edit", path: "src/b.ts" } });
+    bridge.onEvent({ ...baseEv, id: "e4", type: "factory.issue.completed", data: { issueId: "ENG-9", attempts: 1 } });
+    await bridge.flush();
+
+    assert.equal(bridge.stats.sent, 3);
+    assert.equal(bridge.stats.droppedProgress, 1);
+    assert.equal(bridge.stats.failed, 0);
   });
 });

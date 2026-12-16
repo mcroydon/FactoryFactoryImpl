@@ -192,6 +192,19 @@ const SOTA_SYSTEMS: SotaSystem[] = [
       "Existing platform metadata doubles as an accurate map of service boundaries for coding agents.",
   },
   {
+    name: "Linear (Code, Loops & Reviews)",
+    access: { kind: "hosted", label: "Hosted · Agent API" },
+    links: [
+      { label: "Linear Agents", href: "https://linear.app/agents" },
+      { label: "Linear Changelog", href: "https://linear.app/changelog" },
+    ],
+    model: "The issue tracker absorbs the factory: native cloud Coding Sessions, plain-language Loops, and unified Diffs + Review Agent inside Linear.",
+    mechanisms:
+      "Managed cloud sandboxes (running Claude Code or Codex with BYOK) with live preview browser screenshots, scheduled/event Loops, noise-reduced Linear Diffs + Review Agent, and an open AgentSession/AgentActivity SDK for external agents.",
+    takeaway:
+      "Putting cloud sandboxes, visual diffs, and a standardized AgentSession lifecycle directly inside the tracker removes context-switching—and turns the tracker into a universal control plane for external factories like `ffimpl` too.",
+  },
+  {
     name: "Warp Factories & Open Factory Spec (OFS)",
     access: { kind: "spec", label: "Open Spec · Hosted" },
     links: [
@@ -385,7 +398,7 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         <section className="doc-section">
           <h3>1. State of the art</h3>
           <p className="doc-sub">
-            Fourteen real-world software factories shaping the field today—labeled by whether you can
+            Fifteen real-world software factories shaping the field today—labeled by whether you can
             run them yourself (open source, open spec, or commercial) versus internal-only company
             systems documented via engineering blogs.
           </p>
@@ -434,7 +447,7 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
         <section className="doc-section">
           <h3>2. Interactive architecture comparator</h3>
           <p className="doc-sub">
-            Map all fourteen systems—plus <code>ffimpl</code>—onto the eight factory primitives.
+            Map all fifteen systems—plus <code>ffimpl</code>—onto the eight factory primitives.
             Filter by scope, availability (usable today vs. internal-only), or required native
             primitives, inspect individual cells, or compare architectures side-by-side to see where
             they converge and where they intentionally diverge.
