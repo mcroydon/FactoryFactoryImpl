@@ -1443,6 +1443,203 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
         const stateAfter = await store.load("linear-agent-demo");
         const approval = stateAfter.approvals.find((a) => a.issueId === "ENG-2");
         assert.equal(approval?.approvedBy, "alice@acme.dev");
+        await new Promise((r) => setTimeout(r, 150));
+      } finally {
+        await app.dispose();
+      }
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
+  it("v0.5.0: replays cassettes via POST /api/cassettes/:id/replay with gate regression matrix and serves confined visual artifacts", async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-v05-server-"));
+    try {
+      const repoDir = path.join(tmp, "repo");
+      await fs.mkdir(repoDir, { recursive: true });
+      execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.email", "t@ffimpl.local"], { cwd: repoDir });
+      execFileSync("git", ["config", "user.name", "T"], { cwd: repoDir });
+      await fs.writeFile(path.join(repoDir, "README.md"), "# Demo\n", "utf8");
+      execFileSync("git", ["add", "."], { cwd: repoDir });
+      execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+      // Configure a strict policy gate (max_diff_lines: 1) so live replay detects a regression against a recorded passing cassette!
+      const config = defineFactory({
+        name: "v05-demo",
+        backlog: { plugin: "local-jsonl", path: "./backlog.jsonl" },
+        repo: { plugin: "local-git", path: "./repo", default_branch: "main" },
+        sandbox: { plugin: "git-worktree", cleanup: true },
+        workers: { coder: { plugin: "coding-agent", model: "mock-sonnet" } },
+        gates: {
+          policy: { plugin: "policy", max_diff_lines: 1 },
+        },
+        target: { plugin: "local-release", path: "./releases" },
+        pipeline: [
+          { stage: "code", worker: "coder" },
+          { stage: "verify", gate: "policy" },
+          { stage: "release", target: "default" },
+        ],
+      });
+
+      // Seed a recorded cassette where worker wrote 5 lines and recorded policy passed
+      const cassettesDir = path.join(tmp, ".factory", "cassettes");
+      await fs.mkdir(cassettesDir, { recursive: true });
+      await fs.writeFile(
+        path.join(cassettesDir, "cas-1.json"),
+        JSON.stringify(
+          {
+            version: 1,
+            id: "cas-1",
+            factoryName: "v05-demo",
+            recordedAt: "2026-12-15T10:00:00.000Z",
+            issues: [{ id: "ISS-1", title: "Add helper", description: "Write helper", status: "todo" }],
+            entries: [
+              {
+                kind: "worker",
+                recordedAt: "2026-12-15T10:00:01.000Z",
+                workerId: "coder",
+                plugin: "coding-agent",
+                issueId: "ISS-1",
+                attempt: 1,
+                result: {
+                  summary: "Added src/helper.js",
+                  changes: [
+                    {
+                      path: "src/helper.js",
+                      content: "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n",
+                      linesAdded: 3,
+                      linesRemoved: 0,
+                    },
+                  ],
+                  tokensUsed: { input: 100, output: 50 },
+                  costUsd: 0.012,
+                },
+              },
+              {
+                kind: "gate",
+                recordedAt: "2026-12-15T10:00:02.000Z",
+                gateId: "policy",
+                plugin: "policy",
+                issueId: "ISS-1",
+                attempt: 1,
+                result: { passed: true, reason: "Previously within old cap of 10 lines" },
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+
+      // Seed visual verification manifest + PNG + forbidden symlink + forbidden .js file
+      const visDir = path.join(tmp, ".factory", "artifacts", "ISS-1", "browser-verify");
+      await fs.mkdir(visDir, { recursive: true });
+      const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+      await fs.writeFile(path.join(visDir, "home.png"), pngBytes);
+      await fs.writeFile(path.join(visDir, "evil.js"), "alert(1)", "utf8");
+      await fs.symlink("/etc/hosts", path.join(visDir, "leak.png")).catch(() => undefined);
+      await fs.writeFile(
+        path.join(visDir, "manifest.json"),
+        JSON.stringify({
+          issueId: "ISS-1",
+          gateId: "visual",
+          attempt: 1,
+          baseUrl: "http://127.0.0.1:4173",
+          viewport: "1280x800",
+          engine: "playwright",
+          passed: true,
+          summary: "Verified 1 route(s)",
+          capturedAt: "2026-12-15T10:00:03.000Z",
+          artifacts: [
+            { kind: "screenshot", label: "/ (1280x800)", path: "home.png", mimeType: "image/png", route: "/", httpStatus: 200, consoleErrors: 0 },
+          ],
+        }),
+        "utf8"
+      );
+
+      const app = createFactoryUiApp({
+        config,
+        baseDir: tmp,
+        registry: createDefaultPluginRegistry(),
+        stateStore: new MemoryStateStore(),
+        stateBackend: "file",
+        stateLocation: path.join(tmp, "state.json"),
+      });
+
+      try {
+        // 1. GET /api/cassettes lists enriched cassette summary
+        const listRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/cassettes" }), listRes.res);
+        assert.equal(listRes.getStatus(), 200);
+        const listData = listRes.getJson() as { cassettes: Array<{ id: string; workerEntries: number; gateEntries: number }> };
+        assert.equal(listData.cassettes.length, 1);
+        assert.equal(listData.cassettes[0].id, "cas-1");
+        assert.equal(listData.cassettes[0].workerEntries, 1);
+
+        // 2. POST /api/cassettes/cas-1/replay enforces CSRF, then re-evaluates stricter policy gate live at $0
+        const meRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/auth/me" }), meRes.res);
+        const csrfToken = String(meRes.getJson().csrfToken ?? "");
+
+        const noCsrfRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/cassettes/cas-1/replay",
+            body: JSON.stringify({ reEvaluateGates: true }),
+          }),
+          noCsrfRes.res
+        );
+        assert.equal(noCsrfRes.getStatus(), 403);
+
+        const repRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/cassettes/cas-1/replay",
+            headers: { "x-ffimpl-csrf": csrfToken },
+            body: JSON.stringify({ reEvaluateGates: true }),
+          }),
+          repRes.res
+        );
+        assert.equal(repRes.getStatus(), 200);
+        const repData = repRes.getJson() as {
+          ok: boolean;
+          replay: { liveCostUsd: number; comparison: { regressions: number; rows: Array<{ gateId: string; status: string }> } };
+        };
+        assert.equal(repData.ok, true);
+        assert.equal(repData.replay.liveCostUsd, 0);
+        assert.equal(repData.replay.comparison.regressions, 1);
+        assert.equal(repData.replay.comparison.rows[0].status, "regression");
+
+        // 3. GET /api/issue/ISS-1/visuals returns manifest & artifact URLs
+        const visRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/issue/ISS-1/visuals" }), visRes.res);
+        assert.equal(visRes.getStatus(), 200);
+        const visData = visRes.getJson() as { artifacts: Array<{ url: string; path: string }> };
+        assert.equal(visData.artifacts.length, 1);
+        assert.equal(visData.artifacts[0].url, "/api/artifacts/ISS-1/home.png");
+
+        // 4. GET /api/artifacts/ISS-1/home.png serves image/png with sandbox CSP; blocks .js, .., and symlinks
+        const imgRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/artifacts/ISS-1/home.png" }), imgRes.res);
+        assert.equal(imgRes.getStatus(), 200);
+        assert.equal(imgRes.getHeaders()["content-type"], "image/png");
+        assert.match(imgRes.getHeaders()["content-security-policy"] ?? "", /sandbox/);
+
+        const jsRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/artifacts/ISS-1/evil.js" }), jsRes.res);
+        assert.equal(jsRes.getStatus(), 403);
+
+        const symRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/artifacts/ISS-1/leak.png" }), symRes.res);
+        assert.equal(symRes.getStatus(), 403);
+
+        const travRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/artifacts/ISS-1/..%2Fmanifest.json" }), travRes.res);
+        assert.equal(travRes.getStatus(), 400);
       } finally {
         await app.dispose();
       }

@@ -7,12 +7,17 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   buildFactoryGraph,
+  CassettePlayer,
+  compareCassetteReplayGates,
   computeRollingSpendUsd,
   countRecentConsecutiveFailures,
+  createCassettePluginRegistry,
   FactoryCloudEvent,
   FactoryConfig,
   FactoryEngine,
+  MemoryStateStore,
   parseBenchmarkVariants,
+  parseCassetteJson,
   PluginRegistry,
   redactFactoryConfigYaml,
   resolveUnmetDependencies,
@@ -1373,24 +1378,150 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       if (!(await requireReadAuth(req, res))) return;
       try {
         const files = (await fs.readdir(cassettesDir).catch(() => []))
-          .filter((f) => f.endsWith(".json"))
+          .filter((f) => f.endsWith(".json") && !f.endsWith(".replay.json"))
           .sort()
           .reverse()
           .slice(0, 30);
-        const cassettes: Array<{ id: string; size: number; updatedAt: string }> = [];
+        const cassettes: Array<Record<string, unknown>> = [];
         for (const f of files) {
-          const st = await fs.stat(path.join(cassettesDir, f)).catch(() => null);
-          if (st?.isFile()) {
-            cassettes.push({
-              id: f.replace(/\.json$/, ""),
+          const full = path.join(cassettesDir, f);
+          const st = await fs.stat(full).catch(() => null);
+          if (!st?.isFile()) continue;
+          const id = f.replace(/\.json$/, "");
+          let summary: Record<string, unknown> = {
+            id,
+            size: st.size,
+            updatedAt: st.mtime.toISOString(),
+          };
+          try {
+            const parsed = parseCassetteJson(await fs.readFile(full, "utf8"));
+            let workerEntries = 0;
+            let gateEntries = 0;
+            let totalTokens = 0;
+            let totalCostUsd = 0;
+            for (const entry of parsed.entries) {
+              if (entry.kind === "worker") {
+                workerEntries += 1;
+                totalTokens += (entry.result.tokensUsed?.input ?? 0) + (entry.result.tokensUsed?.output ?? 0);
+                totalCostUsd += entry.result.costUsd ?? 0;
+              } else if (entry.kind === "gate") {
+                gateEntries += 1;
+              }
+            }
+            const replayRaw = await fs
+              .readFile(path.join(cassettesDir, `${id}.replay.json`), "utf8")
+              .catch(() => null);
+            const lastReplay = replayRaw ? JSON.parse(replayRaw) : null;
+            summary = {
+              id,
+              factoryName: parsed.factoryName,
+              recordedAt: parsed.recordedAt,
+              issueIds: parsed.issues.map((i) => i.id),
+              issueCount: parsed.issues.length,
+              workerEntries,
+              gateEntries,
+              totalTokens,
+              totalCostUsd: Number(totalCostUsd.toFixed(4)),
               size: st.size,
               updatedAt: st.mtime.toISOString(),
-            });
+              lastReplay,
+            };
+          } catch {
+            // keep basic metadata if unreadable
           }
+          cassettes.push(summary);
         }
         json(res, 200, { cassettes });
       } catch (err) {
         json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (method === "GET" && pathname.startsWith("/api/cassettes/")) {
+      if (!(await requireReadAuth(req, res))) return;
+      const cassetteId = safeDecodeUriComponent(pathname.slice("/api/cassettes/".length));
+      if (!cassetteId || !/^[a-zA-Z0-9._-]+$/.test(cassetteId)) {
+        json(res, 400, { error: "Invalid cassette ID" });
+        return;
+      }
+      try {
+        const full = path.join(cassettesDir, `${cassetteId}.json`);
+        const raw = await fs.readFile(full, "utf8");
+        const cassette = parseCassetteJson(raw);
+        const replayRaw = await fs
+          .readFile(path.join(cassettesDir, `${cassetteId}.replay.json`), "utf8")
+          .catch(() => null);
+        const lastReplay = replayRaw ? JSON.parse(replayRaw) : null;
+        json(res, 200, { id: cassetteId, cassette, lastReplay });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        json(res, code === "ENOENT" ? 404 : 500, {
+          error: code === "ENOENT" ? `Cassette "${cassetteId}" not found` : err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname.startsWith("/api/cassettes/") && pathname.endsWith("/replay")) {
+      if (!(await requireMutateAuth(req, res))) return;
+      const cassetteId = safeDecodeUriComponent(
+        pathname.slice("/api/cassettes/".length, pathname.length - "/replay".length)
+      );
+      if (!cassetteId || !/^[a-zA-Z0-9._-]+$/.test(cassetteId)) {
+        json(res, 400, { error: "Invalid cassette ID" });
+        return;
+      }
+      try {
+        const body = await readJsonBody(req);
+        const reEvaluateGates = body.reEvaluateGates !== false;
+        const autoApprove = body.approve !== false;
+        const issueId = typeof body.issueId === "string" && body.issueId.trim() ? body.issueId.trim() : undefined;
+
+        const full = path.join(cassettesDir, `${cassetteId}.json`);
+        const cassette = parseCassetteJson(await fs.readFile(full, "utf8"));
+        const player = new CassettePlayer(cassette);
+        const replayRegistry = createCassettePluginRegistry(options.registry, {
+          mode: "replay",
+          player,
+          reEvaluateGates,
+          offlineBacklogAndTarget: true,
+        });
+        const replayStore = new MemoryStateStore();
+        const engine = new FactoryEngine(options.config, replayRegistry);
+        const report = await engine.run({
+          baseDir: options.baseDir,
+          stateStore: replayStore,
+          humanApproval: autoApprove ? async () => true : undefined,
+          issueIds: issueId ? [issueId] : undefined,
+        });
+        const comparison = compareCassetteReplayGates(cassette, report.events);
+        const replayRecord = {
+          cassetteId,
+          replayedAt: new Date().toISOString(),
+          reEvaluateGates,
+          liveCostUsd: 0,
+          stats: { ...player.stats },
+          outcomes: report.outcomes.map((o) => ({
+            issueId: o.issueId,
+            finalStatus: o.finalStatus,
+            attempts: o.attempts,
+            reason: o.reason,
+          })),
+          comparison,
+        };
+        await fs.mkdir(cassettesDir, { recursive: true });
+        await fs.writeFile(
+          path.join(cassettesDir, `${cassetteId}.replay.json`),
+          JSON.stringify(replayRecord, null, 2) + "\n",
+          "utf8"
+        );
+        json(res, 200, { ok: true, replay: replayRecord });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        json(res, code === "ENOENT" ? 404 : 500, {
+          error: code === "ENOENT" ? `Cassette "${cassetteId}" not found` : err instanceof Error ? err.message : String(err),
+        });
       }
       return;
     }
@@ -1422,6 +1553,119 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       const target = path.join(runsDir, `${runId}.jsonl`);
       const events = await readEventsJsonl(target, 1000);
       json(res, 200, { runId, events });
+      return;
+    }
+
+    // Issue visual verification manifest: GET /api/issue/:id/visuals
+    if (method === "GET" && pathname.startsWith("/api/issue/") && pathname.endsWith("/visuals")) {
+      if (!(await requireReadAuth(req, res))) return;
+      const issueId = safeDecodeUriComponent(
+        pathname.slice("/api/issue/".length, pathname.length - "/visuals".length)
+      );
+      if (!issueId) {
+        json(res, 400, { error: "Missing or malformed issue ID" });
+        return;
+      }
+      try {
+        const slug = sanitizeArtifactId(issueId);
+        const manifestPath = path.join(artifactsDir, slug, "browser-verify", "manifest.json");
+        const rawManifest = await fs.readFile(manifestPath, "utf8").catch(() => null);
+        if (rawManifest) {
+          const manifest = JSON.parse(rawManifest) as {
+            artifacts?: Array<{ path: string; [k: string]: unknown }>;
+            [k: string]: unknown;
+          };
+          const artifacts = (manifest.artifacts ?? []).map((a) => ({
+            ...a,
+            url: `/api/artifacts/${encodeURIComponent(issueId)}/${encodeURIComponent(a.path)}`,
+          }));
+          json(res, 200, { issueId, manifest: { ...manifest, artifacts }, artifacts });
+          return;
+        }
+        // Fallback: check saved issue artifact events for gate artifacts
+        const artPath = path.join(artifactsDir, `${slug}.json`);
+        const rawArt = await fs.readFile(artPath, "utf8").catch(() => null);
+        const saved = rawArt ? (JSON.parse(rawArt) as SavedIssueArtifact) : null;
+        const fromEvents: Array<Record<string, unknown>> = [];
+        for (const ev of saved?.events ?? []) {
+          if (ev.type === "factory.gate.evaluated") {
+            const arts = (ev.data as { artifacts?: Array<{ path: string; [k: string]: unknown }> })?.artifacts;
+            if (Array.isArray(arts)) {
+              for (const a of arts) {
+                fromEvents.push({
+                  ...a,
+                  url: `/api/artifacts/${encodeURIComponent(issueId)}/${encodeURIComponent(a.path)}`,
+                });
+              }
+            }
+          }
+        }
+        json(res, 200, { issueId, manifest: null, artifacts: fromEvents });
+      } catch (err) {
+        json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    // Serve strictly confined visual artifact files: GET /api/artifacts/:issueId/:file
+    if (method === "GET" && pathname.startsWith("/api/artifacts/")) {
+      if (!(await requireReadAuth(req, res))) return;
+      const rest = pathname.slice("/api/artifacts/".length);
+      const slashIdx = rest.indexOf("/");
+      if (slashIdx <= 0) {
+        json(res, 400, { error: "Expected /api/artifacts/:issueId/:file" });
+        return;
+      }
+      const issueId = safeDecodeUriComponent(rest.slice(0, slashIdx));
+      const relFile = safeDecodeUriComponent(rest.slice(slashIdx + 1));
+      if (!issueId || !relFile || relFile.includes("..") || relFile.includes("\\")) {
+        json(res, 400, { error: "Invalid artifact path" });
+        return;
+      }
+      const ext = path.extname(relFile).toLowerCase();
+      const allowedMime: Record<string, string> = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".svg": "image/svg+xml",
+        ".json": "application/json; charset=utf-8",
+      };
+      const mime = allowedMime[ext];
+      if (!mime) {
+        json(res, 403, { error: "Disallowed artifact file type" });
+        return;
+      }
+      try {
+        const slug = sanitizeArtifactId(issueId);
+        const visualDir = path.join(artifactsDir, slug, "browser-verify");
+        const rootReal = await fs.realpath(visualDir);
+        const targetPath = path.resolve(visualDir, relFile);
+        const st = await fs.lstat(targetPath);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          json(res, 403, { error: "Forbidden artifact target" });
+          return;
+        }
+        const targetReal = await fs.realpath(targetPath);
+        const rel = path.relative(rootReal, targetReal);
+        if (rel.startsWith("..") || path.isAbsolute(rel)) {
+          json(res, 403, { error: "Artifact path escapes directory" });
+          return;
+        }
+        const data = await fs.readFile(targetReal);
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "content-type": mime,
+          "content-security-policy": "sandbox; default-src 'none'",
+          "cache-control": "private, max-age=60",
+        });
+        res.end(data);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        json(res, code === "ENOENT" ? 404 : 500, {
+          error: code === "ENOENT" ? "Artifact not found" : err instanceof Error ? err.message : String(err),
+        });
+      }
       return;
     }
 

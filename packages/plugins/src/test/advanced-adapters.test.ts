@@ -6,11 +6,14 @@ import path from "node:path";
 import { defineFactory, FactoryEngine } from "@ffimpl/core";
 import {
   buildDockerRunArgs,
+  computeBufferDiffRatio,
   createLinearAgentEventBridge,
   LinearAgentSessionClient,
   mapFactoryEventToLinearActivity,
   McpStdioClient,
   resolveDefaultContainerUser,
+  sanitizeVisualRoute,
+  validateBrowserVerifyUrl,
 } from "../index.js";
 import { createDefaultPluginRegistry } from "../registry.js";
 
@@ -439,5 +442,101 @@ describe("@ffimpl/plugins (Linear + Docker sandbox + real stdio MCP multi-turn t
     assert.equal(bridge.stats.sent, 3);
     assert.equal(bridge.stats.droppedProgress, 1);
     assert.equal(bridge.stats.failed, 0);
+  });
+
+  it("v0.5.0: enforces SSRF/path safety and captures visual artifacts in BrowserVerifyGatePlugin", async () => {
+    // 1. SSRF & route safety guards
+    assert.throws(() => validateBrowserVerifyUrl("http://169.254.169.254/latest/meta-data"), /SSRF protection/i);
+    assert.throws(() => validateBrowserVerifyUrl("file:///etc/passwd"), /http:\/\/ or https:\/\//i);
+    assert.throws(() => validateBrowserVerifyUrl("http://user:pass@127.0.0.1:4173"), /credentials/i);
+    assert.equal(validateBrowserVerifyUrl("http://127.0.0.1:4173").hostname, "127.0.0.1");
+    assert.equal(validateBrowserVerifyUrl("https://staging.example.com", true).hostname, "staging.example.com");
+    assert.throws(() => sanitizeVisualRoute("https://evil.example/"), /relative path/i);
+    assert.equal(sanitizeVisualRoute("pricing"), "/pricing");
+
+    assert.equal(computeBufferDiffRatio(Buffer.from("abcd"), Buffer.from("abcd")), 0);
+    assert.equal(computeBufferDiffRatio(Buffer.from("abcd"), Buffer.from("abXX")), 0.5);
+
+    // 2. End-to-end capture_command run producing PNG screenshot + manifest.json + failure threshold checks
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-browser-verify-"));
+    try {
+      const captureScript = path.join(tmpDir, "capture.mjs");
+      await fs.writeFile(
+        captureScript,
+        `import fs from "node:fs";
+import path from "node:path";
+const outDir = process.env.FFIMPL_ARTIFACTS_DIR;
+// Minimal valid 1x1 PNG header bytes
+const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex");
+fs.writeFileSync(path.join(outDir, "home.png"), png);
+const failConsole = process.env.SIM_CONSOLE_ERR === "1" ? 2 : 0;
+console.log(JSON.stringify({
+  captures: [{
+    route: "/",
+    file: "home.png",
+    httpStatus: 200,
+    consoleErrors: failConsole,
+    errorMessages: failConsole ? ["TypeError: undefined is not a function"] : [],
+    pixelDiffRatio: 0.02
+  }]
+}));
+`,
+        "utf8"
+      );
+
+      const registry = createDefaultPluginRegistry();
+      const gate = registry.getGate("browser-verify");
+      const baseInput = {
+        gateId: "visual",
+        issue: { id: "GH-55", title: "Polish header", description: "", status: "in_progress" as const },
+        workspace: { id: "ws-v", branch: "factory/gh-55", path: tmpDir, isolated: true, changes: [] },
+        attempt: 1,
+        tokensSpentOnIssue: 0,
+      };
+
+      const passRes = await gate.evaluate(
+        {
+          ...baseInput,
+          config: {
+            plugin: "browser-verify",
+            hidden_from_workers: false,
+            url: "http://127.0.0.1:4173",
+            routes: ["/"],
+            capture_command: `node ${JSON.stringify(captureScript)}`,
+            max_pixel_diff_ratio: 0.05,
+          },
+        },
+        { baseDir: tmpDir, factoryName: "visual-demo" }
+      );
+      assert.equal(passRes.passed, true);
+      assert.equal(passRes.artifacts?.length, 1);
+      assert.equal(passRes.artifacts?.[0].kind, "screenshot");
+      assert.equal(passRes.artifacts?.[0].path, "home.png");
+      const manifestRaw = await fs.readFile(
+        path.join(tmpDir, ".factory", "artifacts", "GH-55", "browser-verify", "manifest.json"),
+        "utf8"
+      );
+      assert.match(manifestRaw, /"engine": "capture-command"/);
+
+      // Exceeding max_pixel_diff_ratio fails gate cleanly
+      const failDiffRes = await gate.evaluate(
+        {
+          ...baseInput,
+          config: {
+            plugin: "browser-verify",
+            hidden_from_workers: false,
+            url: "http://127.0.0.1:4173",
+            routes: ["/"],
+            capture_command: `node ${JSON.stringify(captureScript)}`,
+            max_pixel_diff_ratio: 0.01,
+          },
+        },
+        { baseDir: tmpDir, factoryName: "visual-demo" }
+      );
+      assert.equal(failDiffRes.passed, false);
+      assert.match(failDiffRes.reason, /visual diff 2\.0% exceeded max 1\.0%/i);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

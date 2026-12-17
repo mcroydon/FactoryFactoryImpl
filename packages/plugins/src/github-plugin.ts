@@ -753,6 +753,23 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
         ? workspace.changes.map((c) => `- \`${c.path}\` (+${c.linesAdded}/-${c.linesRemoved})`).join("\n")
         : "- (changes committed on branch)";
 
+    const visualsSection =
+      workspace.visualArtifacts && workspace.visualArtifacts.length > 0
+        ? [
+            "",
+            "### Visual Verification (`browser-verify`)",
+            "| Route | Viewport | HTTP | Console Errors | Diff | Artifact |",
+            "| :--- | :--- | ---: | ---: | ---: | :--- |",
+            ...workspace.visualArtifacts.map((a) => {
+              const diffStr =
+                typeof a.pixelDiffRatio === "number" ? `${(a.pixelDiffRatio * 100).toFixed(1)}%` : "—";
+              return `| \`${a.route ?? a.label}\` | ${a.viewport ?? "—"} | ${a.httpStatus ?? "—"} | ${
+                a.consoleErrors ?? 0
+              } | ${diffStr} | \`${a.path}\` |`;
+            }),
+          ].join("\n")
+        : "";
+
     const body = [
       `Automated Pull Request created by **${ctx.factoryName}** (\`FactoryFactoryImpl\`).`,
       "",
@@ -760,6 +777,7 @@ export class GitHubPullRequestTargetPlugin implements TargetPlugin {
       "",
       "### Changed Files",
       filesSummary,
+      visualsSection,
       "",
       commitSha ? `Commit: \`${commitSha}\`` : "",
     ]

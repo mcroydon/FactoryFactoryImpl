@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-type PreviewScreen = "board" | "approvals" | "runs" | "benchmarks";
+type PreviewScreen = "board" | "approvals" | "runs" | "cassettes" | "benchmarks";
 type DemoFactoryId = "linkrot-patrol" | "factory-factory-impl";
 
 interface DemoIssue {
@@ -132,6 +132,19 @@ const ECON_BARS = [
   { id: "GH-44", cost: 0.0412, ok: true },
 ];
 
+const DEMO_VISUAL_CHECKS = [
+  { route: "/", viewport: "1280x800", http: 200, consoleErrors: 0, diffPct: "0.4%", status: "ok" as const },
+  { route: "/reports/sitemap", viewport: "1280x800", http: 200, consoleErrors: 0, diffPct: "1.8%", status: "ok" as const },
+  { route: "/mobile-preview", viewport: "390x844", http: 200, consoleErrors: 0, diffPct: "0.0%", status: "ok" as const },
+];
+
+const DEMO_CASSETTE_MATRIX = [
+  { issue: "GH-44", gate: "unit-tests", recorded: true, liveStrict: true, delta: "PASS (SAME)", tone: "ok" as const, detail: "48/48 tests passed" },
+  { issue: "GH-44", gate: "holdouts", recorded: true, liveStrict: true, delta: "PASS (SAME)", tone: "ok" as const, detail: "4/4 hidden scenarios passed" },
+  { issue: "GH-44", gate: "browser-verify", recorded: true, liveStrict: true, delta: "NEW GATE", tone: "info" as const, detail: "3 routes verified (0 console errors, 1280x800)" },
+  { issue: "GH-44", gate: "policy (max_diff_lines: 12)", recorded: true, liveStrict: false, delta: "REGRESSION", tone: "fail" as const, detail: "15 changed lines exceeded tightened cap of 12" },
+];
+
 export function ControlPlanePreview() {
   const [factoryId, setFactoryId] = useState<DemoFactoryId>("linkrot-patrol");
   const [screen, setScreen] = useState<PreviewScreen>("board");
@@ -139,6 +152,7 @@ export function ControlPlanePreview() {
   const [expandedSpan, setExpandedSpan] = useState<string>("w3");
   const [reviewNote, setReviewNote] = useState("");
   const [simToast, setSimToast] = useState<string | null>(null);
+  const [cassetteLiveMode, setCassetteLiveMode] = useState<boolean>(true);
 
   const issues = DEMO_ISSUES[factoryId];
   const activeDiff = DEMO_DIFF_FILES.find((f) => f.path === selectedDiffFile) ?? DEMO_DIFF_FILES[0];
@@ -153,15 +167,16 @@ export function ControlPlanePreview() {
         <div>
           <strong>Interactive Control Plane Preview (`ffimpl ui` / `ffimpl serve`)</strong>
           <span className="cp-intro-sub">
-            Click through all four views below—Kanban Board, Approvals + Git Diff Viewer, Stage Waterfall + Economics, and OFS Benchmarks.
+            Click through all five views below—Kanban Board, Approvals + Diff &amp; Visual Verification, Stage Waterfall + Economics, Cassettes Regression Matrix, and OFS Benchmarks.
           </span>
         </div>
         <div className="cp-screen-pills">
           {([
             ["board", "1. Kanban Board"],
-            ["approvals", "2. Approvals & Diff"],
+            ["approvals", "2. Approvals, Diff & Visuals"],
             ["runs", "3. Waterfall & Economics"],
-            ["benchmarks", "4. Benchmarks"],
+            ["cassettes", "4. Cassettes Matrix"],
+            ["benchmarks", "5. Benchmarks"],
           ] as Array<[PreviewScreen, string]>).map(([id, label]) => (
             <button
               key={id}
@@ -215,6 +230,7 @@ export function ControlPlanePreview() {
                 ["board", "Board", String(issues.length)],
                 ["approvals", "Approvals", "1"],
                 ["runs", "Runs & Replay", "9"],
+                ["cassettes", "Cassettes", "2"],
                 ["benchmarks", "Benchmarks", "3"],
               ] as Array<[PreviewScreen, string, string]>).map(([id, label, count]) => (
                 <button
@@ -364,6 +380,35 @@ export function ControlPlanePreview() {
                   </button>
                 </div>
 
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+                    gap: 8,
+                    marginBottom: 10,
+                  }}
+                >
+                  {DEMO_VISUAL_CHECKS.map((v) => (
+                    <div
+                      key={v.route}
+                      style={{
+                        border: "1px solid #1e293b",
+                        borderRadius: 6,
+                        padding: "7px 9px",
+                        background: "#0d1424",
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11 }}>
+                        <code style={{ color: "#7dd3fc" }}>{v.route}</code>
+                        <span style={{ color: "#4ade80", fontWeight: 600 }}>HTTP {v.http}</span>
+                      </div>
+                      <div style={{ fontSize: 10.5, color: "#94a3b8", marginTop: 4 }}>
+                        browser-verify · {v.viewport} · {v.consoleErrors} err · Δ {v.diffPct}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
                 <div className="cp-diff-box">
                   <div className="cp-diff-tree">
                     {DEMO_DIFF_FILES.map((f) => (
@@ -466,7 +511,85 @@ export function ControlPlanePreview() {
               </div>
             )}
 
-            {/* Screen 4: OFS Benchmarks Scorecard */}
+            {/* Screen 4: Cassettes & Gate Regression Matrix */}
+            {screen === "cassettes" && (
+              <div className="cp-bench">
+                <div className="cp-approval-head" style={{ marginBottom: 10 }}>
+                  <div>
+                    <div className="cp-id">cassette-2026-12-15T20-12-00Z · recorded $0.0412 · replay cost $0.0000</div>
+                    <h4>Deterministic Cassette Replay &amp; Gate Regression Matrix</h4>
+                  </div>
+                  <div className="cp-btn-row">
+                    <button
+                      type="button"
+                      className={`cp-btn ${cassetteLiveMode ? "primary" : ""}`}
+                      onClick={() => {
+                        setCassetteLiveMode(true);
+                        notify("Re-evaluated current factory.yml gates against cached worker edits ($0.00 LLM) — caught 1 regression");
+                      }}
+                    >
+                      ▶ Re-Evaluate Gates Live ($0)
+                    </button>
+                    <button
+                      type="button"
+                      className={`cp-btn ${!cassetteLiveMode ? "primary" : ""}`}
+                      onClick={() => {
+                        setCassetteLiveMode(false);
+                        notify("Replayed exact cached cassette boundaries (0 regressions)");
+                      }}
+                    >
+                      Replay Cached
+                    </button>
+                  </div>
+                </div>
+
+                <div className="cp-econ-strip" style={{ marginBottom: 10 }}>
+                  <div className="cp-kpi"><span>Live LLM Cost</span><strong className="ok">$0.0000</strong></div>
+                  <div className="cp-kpi"><span>Worker Hits</span><strong>2 / 2</strong></div>
+                  <div className="cp-kpi"><span>Regressions</span><strong style={{ color: cassetteLiveMode ? "#f87171" : "#4ade80" }}>{cassetteLiveMode ? "1" : "0"}</strong></div>
+                  <div className="cp-kpi"><span>New Gates</span><strong>{cassetteLiveMode ? "+1" : "0"}</strong></div>
+                </div>
+
+                <table className="cp-table">
+                  <thead>
+                    <tr>
+                      <th>Issue</th>
+                      <th>Gate</th>
+                      <th>Recorded</th>
+                      <th>Replay</th>
+                      <th>Delta</th>
+                      <th>Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {DEMO_CASSETTE_MATRIX.filter((r) => cassetteLiveMode || r.delta !== "NEW GATE").map((row) => {
+                      const livePass = cassetteLiveMode ? row.liveStrict : row.recorded;
+                      const deltaLabel = cassetteLiveMode ? row.delta : "PASS (SAME)";
+                      const deltaColor =
+                        !cassetteLiveMode
+                          ? "#4ade80"
+                          : row.tone === "fail"
+                            ? "#f87171"
+                            : row.tone === "info"
+                              ? "#38bdf8"
+                              : "#4ade80";
+                      return (
+                        <tr key={row.gate}>
+                          <td className="cp-mono">{row.issue}</td>
+                          <td className="cp-mono">{row.gate}</td>
+                          <td><span style={{ color: "#4ade80" }}>PASS</span></td>
+                          <td><span style={{ color: livePass ? "#4ade80" : "#f87171" }}>{livePass ? "PASS" : "FAIL"}</span></td>
+                          <td><strong style={{ color: deltaColor, fontSize: 11 }}>{deltaLabel}</strong></td>
+                          <td className="cp-mono">{row.detail}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Screen 5: OFS Benchmarks Scorecard */}
             {screen === "benchmarks" && (
               <div className="cp-bench">
                 <div className="cp-approval-head">

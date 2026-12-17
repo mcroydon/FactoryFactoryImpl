@@ -153,7 +153,7 @@ export const GateConfigSchema = z
     plugin: z
       .string()
       .min(1)
-      .describe("Gate provider (e.g. shell, holdout-suite, policy, human, reviewer-agent, llm-judge, github-checks, rpc)"),
+      .describe("Gate provider (e.g. shell, holdout-suite, policy, human, reviewer-agent, llm-judge, browser-verify, github-checks, rpc)"),
     command: z.string().optional().describe("Command for shell-based CI/lint/test gates"),
     path: z.string().optional().describe("Directory containing holdout scenarios"),
     hidden_from_workers: z
@@ -171,6 +171,24 @@ export const GateConfigSchema = z
     rubric: z.string().optional().describe("Natural-language rubric for llm-judge"),
     criteria: z.array(z.string()).optional().describe("Explicit behavioral acceptance criteria scored by llm-judge"),
     min_score: z.number().min(0).max(1).default(0.85).optional().describe("Minimum satisfaction score (0.0-1.0) for llm-judge"),
+    url: z.string().optional().describe("browser-verify gate: target base URL (defaults to loopback-only unless allow_external_url: true)"),
+    start_command: z.string().optional().describe("browser-verify gate: optional dev server command started inside workspace and stopped after verification"),
+    ready_url: z.string().optional().describe("browser-verify gate: readiness URL polled before capturing routes"),
+    startup_timeout_ms: z.number().int().positive().optional().describe("browser-verify gate: server readiness timeout in milliseconds"),
+    routes: z.array(z.string()).optional().describe("browser-verify gate: list of routes to visit and screenshot (e.g. ['/', '/pricing'])"),
+    viewport: z
+      .object({
+        width: z.number().int().min(320).max(3840).default(1280),
+        height: z.number().int().min(240).max(2160).default(800),
+      })
+      .optional()
+      .describe("browser-verify gate: viewport dimensions for headless screenshot capture"),
+    fail_on_console_error: z.boolean().optional().describe("browser-verify gate: fail gate when page console/runtime errors occur (default true)"),
+    fail_on_http_error: z.boolean().optional().describe("browser-verify gate: fail gate on HTTP >= 400 responses (default true)"),
+    max_pixel_diff_ratio: z.number().min(0).max(1).optional().describe("browser-verify gate: maximum allowed visual diff ratio against baseline screenshots"),
+    capture_command: z.string().optional().describe("browser-verify gate: optional custom capture command emitting JSON captures"),
+    require_browser: z.boolean().optional().describe("browser-verify gate: fail if neither Playwright nor Chromium is available (default false)"),
+    allow_external_url: z.boolean().optional().describe("browser-verify gate: explicitly allow non-loopback URLs (default false for SSRF protection)"),
   })
   .passthrough();
 

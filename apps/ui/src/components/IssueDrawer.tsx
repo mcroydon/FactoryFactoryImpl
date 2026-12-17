@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { BacklogIssue, IssueDetail, IssueDiffResult } from "../types";
+import type { BacklogIssue, IssueDetail, IssueDiffResult, IssueVisualsResponse } from "../types";
 import { DiffViewer } from "./DiffViewer";
+import { VisualGallery } from "./VisualGallery";
 import { WaterfallView } from "./WaterfallView";
 
 interface IssueDrawerProps {
@@ -22,6 +23,7 @@ export function IssueDrawer({
   const [tab, setTab] = useState<"timeline" | "diff" | "actions">("timeline");
   const [detail, setDetail] = useState<IssueDetail | null>(null);
   const [diff, setDiff] = useState<IssueDiffResult | null>(null);
+  const [visuals, setVisuals] = useState<IssueVisualsResponse | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -40,7 +42,9 @@ export function IssueDrawer({
     setFeedback(null);
     setDetail(null);
     setDiff(null);
+    setVisuals(null);
     void api.getIssueDetail(issueId).then(setDetail).catch(() => undefined);
+    void api.getIssueVisuals(issueId).then(setVisuals).catch(() => setVisuals(null));
     setLoadingDiff(true);
     void api
       .getIssueDiff(issueId)
@@ -133,7 +137,8 @@ export function IssueDrawer({
             className={`tab ${tab === "diff" ? "active" : ""}`}
             onClick={() => setTab("diff")}
           >
-            Diff Viewer ({diff?.files.length ?? 0})
+            Diff &amp; Visuals ({diff?.files.length ?? 0}
+            {(visuals?.artifacts.length ?? 0) > 0 ? ` · ${visuals!.artifacts.length} img` : ""})
           </button>
           <button
             type="button"
@@ -156,7 +161,12 @@ export function IssueDrawer({
             />
           )}
 
-          {tab === "diff" && <DiffViewer diff={diff} loading={loadingDiff} />}
+          {tab === "diff" && (
+            <div className="stack">
+              <VisualGallery visuals={visuals} />
+              <DiffViewer diff={diff} loading={loadingDiff} />
+            </div>
+          )}
 
           {tab === "actions" && (
             <div className="actions-grid">

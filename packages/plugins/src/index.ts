@@ -24,3 +24,4 @@ export * from "./plugin-loader.js";
 export * from "./registry.js";
 export * from "./workspace-security.js";
 export * from "./conformance.js";
+export * from "./browser-verify.js";

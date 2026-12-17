@@ -2,11 +2,14 @@ import type {
   AuthMe,
   BacklogIssue,
   BenchmarkReport,
+  CassetteListItem,
+  CassetteReplayRecord,
   DoctorPayload,
   FactoryEvent,
   FactorySnapshot,
   IssueDetail,
   IssueDiffResult,
+  IssueVisualsResponse,
   SchedulerStatus,
 } from "./types";
 
@@ -29,6 +32,11 @@ function scoped(subpath: string): string {
   return activeFactoryId
     ? `/api/f/${encodeURIComponent(activeFactoryId)}${subpath}`
     : `/api${subpath}`;
+}
+
+export function scopeAssetUrl(apiUrl: string): string {
+  if (!activeFactoryId || !apiUrl.startsWith("/api/")) return apiUrl;
+  return `/api/f/${encodeURIComponent(activeFactoryId)}${apiUrl.slice("/api".length)}`;
 }
 
 async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -78,6 +86,18 @@ export const api = {
     requestJson<IssueDetail>(scoped(`/issue/${encodeURIComponent(issueId)}`)),
   getIssueDiff: (issueId: string) =>
     requestJson<IssueDiffResult>(scoped(`/issue/${encodeURIComponent(issueId)}/diff`)),
+  getIssueVisuals: (issueId: string) =>
+    requestJson<IssueVisualsResponse>(scoped(`/issue/${encodeURIComponent(issueId)}/visuals`)),
+  getCassettes: () =>
+    requestJson<{ cassettes: CassetteListItem[] }>(scoped("/cassettes")),
+  replayCassette: (
+    cassetteId: string,
+    payload: { reEvaluateGates?: boolean; approve?: boolean; issueId?: string } = {}
+  ) =>
+    requestJson<{ ok: boolean; replay: CassetteReplayRecord }>(
+      scoped(`/cassettes/${encodeURIComponent(cassetteId)}/replay`),
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
   getRunEvents: (runId: string) =>
     requestJson<{ runId: string; events: FactoryEvent[] }>(scoped(`/runs/${encodeURIComponent(runId)}`)),
   getDoctor: () => requestJson<DoctorPayload>(scoped("/doctor")),

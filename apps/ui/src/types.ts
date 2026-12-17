@@ -207,3 +207,99 @@ export interface DoctorPayload {
   webhooks: { configured: boolean; githubPath: string; linearPath: string };
   configYaml: string | null;
 }
+
+export interface VisualArtifactItem {
+  kind: "screenshot" | "report" | "diff";
+  label: string;
+  path: string;
+  mimeType: string;
+  url: string;
+  route?: string;
+  viewport?: string;
+  consoleErrors?: number;
+  httpStatus?: number;
+  pixelDiffRatio?: number;
+  capturedAt?: string;
+}
+
+export interface IssueVisualsResponse {
+  issueId: string;
+  manifest: {
+    issueId: string;
+    gateId: string;
+    attempt: number;
+    baseUrl: string;
+    viewport: string;
+    engine: string;
+    passed: boolean;
+    summary: string;
+    capturedAt: string;
+    artifacts: VisualArtifactItem[];
+  } | null;
+  artifacts: VisualArtifactItem[];
+}
+
+export type GateRegressionStatus =
+  | "unchanged_pass"
+  | "unchanged_fail"
+  | "regression"
+  | "fixed"
+  | "new_gate"
+  | "removed_gate";
+
+export interface CassetteGateComparisonRow {
+  issueId: string;
+  gateId: string;
+  attempt: number;
+  recordedPassed: boolean | null;
+  recordedReason?: string;
+  livePassed: boolean | null;
+  liveReason?: string;
+  status: GateRegressionStatus;
+}
+
+export interface CassetteRegressionSummary {
+  total: number;
+  unchangedPass: number;
+  unchangedFail: number;
+  regressions: number;
+  fixed: number;
+  newGates: number;
+  removedGates: number;
+  rows: CassetteGateComparisonRow[];
+}
+
+export interface CassetteReplayRecord {
+  cassetteId: string;
+  replayedAt: string;
+  reEvaluateGates: boolean;
+  liveCostUsd: number;
+  stats: {
+    workerHits: number;
+    workerMisses: number;
+    gateHits: number;
+    gateLiveReEvaluations: number;
+  };
+  outcomes: Array<{
+    issueId: string;
+    finalStatus: string;
+    attempts: number;
+    reason?: string;
+  }>;
+  comparison: CassetteRegressionSummary;
+}
+
+export interface CassetteListItem {
+  id: string;
+  factoryName?: string;
+  recordedAt?: string;
+  issueIds?: string[];
+  issueCount?: number;
+  workerEntries?: number;
+  gateEntries?: number;
+  totalTokens?: number;
+  totalCostUsd?: number;
+  size: number;
+  updatedAt: string;
+  lastReplay?: CassetteReplayRecord | null;
+}

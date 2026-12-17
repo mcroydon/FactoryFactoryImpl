@@ -18,6 +18,7 @@ import {
   WorkspaceHandle,
 } from "./plugins.js";
 import type { BacklogConfig, TargetConfig } from "./schema.js";
+import type { FactoryCloudEvent } from "./events.js";
 import { redactSecrets } from "./security.js";
 
 export interface CassetteWorkerEntry {
@@ -461,4 +462,147 @@ export function createCassettePluginRegistry(
   options: CassetteRegistryOptions
 ): PluginRegistry {
   return new CassettePluginRegistry(inner, options);
+}
+
+// ─── Gate Regression Matrix (Cassette vs. Live Re-Evaluation) ─────────────────
+
+export type GateRegressionStatus =
+  | "unchanged_pass"
+  | "unchanged_fail"
+  | "regression"
+  | "fixed"
+  | "new_gate"
+  | "removed_gate";
+
+export interface CassetteGateComparisonRow {
+  issueId: string;
+  gateId: string;
+  attempt: number;
+  recordedPassed: boolean | null;
+  recordedReason?: string;
+  livePassed: boolean | null;
+  liveReason?: string;
+  status: GateRegressionStatus;
+}
+
+export interface CassetteRegressionSummary {
+  total: number;
+  unchangedPass: number;
+  unchangedFail: number;
+  regressions: number;
+  fixed: number;
+  newGates: number;
+  removedGates: number;
+  rows: CassetteGateComparisonRow[];
+}
+
+/**
+ * Compares recorded gate evaluations in a `FactoryCassette` against the gate
+ * events emitted during a replay run (`ffimpl replay --re-evaluate-gates` or
+ * `POST /api/cassettes/:id/replay`), producing a deterministic regression matrix.
+ */
+export function compareCassetteReplayGates(
+  cassette: FactoryCassette,
+  replayEvents: readonly FactoryCloudEvent[]
+): CassetteRegressionSummary {
+  const recordedMap = new Map<string, { issueId: string; gateId: string; attempt: number; passed: boolean; reason: string }>();
+  for (const entry of cassette.entries) {
+    if (entry.kind !== "gate") continue;
+    const key = `${entry.issueId}::${entry.gateId}::${entry.attempt}`;
+    recordedMap.set(key, {
+      issueId: entry.issueId,
+      gateId: entry.gateId,
+      attempt: entry.attempt,
+      passed: entry.result.passed,
+      reason: entry.result.reason,
+    });
+  }
+
+  const liveAttempts = new Map<string, number>();
+  const liveMap = new Map<string, { issueId: string; gateId: string; attempt: number; passed: boolean; reason: string }>();
+  for (const ev of replayEvents) {
+    if (ev.type !== "factory.gate.evaluated") continue;
+    const d = (ev.data ?? {}) as Record<string, unknown>;
+    const issueId = String(ev.subject ?? d.issueId ?? "unknown");
+    const gateId = String(d.gateId ?? "gate");
+    const countKey = `${issueId}::${gateId}`;
+    const attempt = (liveAttempts.get(countKey) ?? 0) + 1;
+    liveAttempts.set(countKey, attempt);
+    const key = `${issueId}::${gateId}::${attempt}`;
+    liveMap.set(key, {
+      issueId,
+      gateId,
+      attempt,
+      passed: Boolean(d.passed),
+      reason: String(d.reason ?? ""),
+    });
+  }
+
+  const allKeys = new Set<string>([...recordedMap.keys(), ...liveMap.keys()]);
+  const rows: CassetteGateComparisonRow[] = [];
+  let unchangedPass = 0;
+  let unchangedFail = 0;
+  let regressions = 0;
+  let fixed = 0;
+  let newGates = 0;
+  let removedGates = 0;
+
+  for (const key of allKeys) {
+    const rec = recordedMap.get(key);
+    const live = liveMap.get(key);
+    const issueId = rec?.issueId ?? live!.issueId;
+    const gateId = rec?.gateId ?? live!.gateId;
+    const attempt = rec?.attempt ?? live!.attempt;
+
+    let status: GateRegressionStatus;
+    if (rec && live) {
+      if (rec.passed && live.passed) {
+        status = "unchanged_pass";
+        unchangedPass += 1;
+      } else if (!rec.passed && !live.passed) {
+        status = "unchanged_fail";
+        unchangedFail += 1;
+      } else if (rec.passed && !live.passed) {
+        status = "regression";
+        regressions += 1;
+      } else {
+        status = "fixed";
+        fixed += 1;
+      }
+    } else if (!rec && live) {
+      status = "new_gate";
+      newGates += 1;
+    } else {
+      status = "removed_gate";
+      removedGates += 1;
+    }
+
+    rows.push({
+      issueId,
+      gateId,
+      attempt,
+      recordedPassed: rec ? rec.passed : null,
+      recordedReason: rec?.reason,
+      livePassed: live ? live.passed : null,
+      liveReason: live?.reason,
+      status,
+    });
+  }
+
+  rows.sort((a, b) =>
+    a.issueId.localeCompare(b.issueId) ||
+    a.gateId.localeCompare(b.gateId) ||
+    a.attempt - b.attempt
+  );
+
+  return {
+    total: rows.length,
+    unchangedPass,
+    unchangedFail,
+    regressions,
+    fixed,
+    newGates,
+    removedGates,
+    rows,
+  };
 }

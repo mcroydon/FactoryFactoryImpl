@@ -63,6 +63,9 @@ Progress made:
 - [x] **Plugin conformance suite (`ffimpl conformance`):** Automated contract + security invariant harness (`runPluginConformance`, `table`/`markdown`/`json` output) verifying all 7 primitives (`backlog`, `repo`, `worker`, `gate`, `target`, `probe`, `twin`) across built-in, ESM, and JSON-RPC 2.0 external plugins.
 - [x] **Self-hosting CI dogfooding (`examples/self-host/` + `.github/workflows/factory-dogfood.yml`):** Manual `workflow_dispatch`-gated dogfood factory for `FactoryFactoryImpl` itself with Docker sandboxing, `authorized_actors`, Draft PRs only, and automatic cassette recording.
 
-Next up (post-`v0.4.0`):
+- [x] **Cassette diffing & regression matrix in Control Plane UI (`v0.5.0`):** `GET /api/cassettes`, `POST /api/cassettes/:id/replay`, and the new **Cassettes** view in `ffimpl ui` let operators re-evaluate current `factory.yml` gates against cached worker edits at $0 LLM cost with a side-by-side gate regression matrix (`PASS`, `REGRESSION`, `FIXED`, `NEW GATE`).
+- [x] **Visual / browser-preview verification gate (`plugin: browser-verify`, `v0.5.0`):** Starts an optional dev server (or Digital Twin), visits configured routes via Playwright, headless Chromium, or a custom `capture_command` (with loopback-only SSRF protection by default), checks HTTP status & console errors, computes optional baseline diff ratios, attaches PNG screenshots + manifests to `.factory/artifacts/<issueId>/browser-verify/`, renders thumbnails & lightbox previews in `ffimpl ui`, and appends a Visual Verification table to GitHub PRs.
+- [x] **Native Linear `AgentSession` & `AgentActivity` streaming (`v0.4.1`):** `LinearAgentSessionClient`, `createLinearAgentEventBridge()`, and `POST /webhooks/linear` `AgentSessionEvent` support allow `ffimpl serve` to operate as a first-class assignable Linear Agent with live `thought`/`action`/`elicitation`/`response` streaming and verified `/approve` handling.
+
+Next up (post-`v0.5.0`):
 - [ ] **Remote multi-region worker pools & distributed OTel correlation:** Cross-runner trace stitching and work-stealing queues for fleets spanning multiple CI/cloud regions.
-- [ ] **Cassette diffing & regression matrix in Control Plane UI:** Side-by-side gate/prompt regression comparison across recorded cassettes directly inside `ffimpl ui`.

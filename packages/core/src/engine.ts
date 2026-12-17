@@ -1222,6 +1222,13 @@ export class FactoryEngine {
               ctx
             );
 
+            if (result.artifacts && result.artifacts.length > 0) {
+              workspace.visualArtifacts = [
+                ...(workspace.visualArtifacts ?? []),
+                ...result.artifacts,
+              ];
+            }
+
             bus.emit(
               "factory.gate.evaluated",
               {
@@ -1234,6 +1241,7 @@ export class FactoryEngine {
                 reason: result.reason,
                 details: result.details,
                 metrics: result.metrics,
+                ...(result.artifacts && result.artifacts.length > 0 ? { artifacts: result.artifacts } : {}),
                 "gen_ai.operation.name": "evaluate",
               },
               issue.id

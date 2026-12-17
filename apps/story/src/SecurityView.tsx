@@ -391,7 +391,7 @@ export function SecurityView({ onGoToBridge, onSelectChapter }: SecurityViewProp
     <article className="doc-page">
       <div className="doc-shell">
         <header className="doc-header">
-          <div className="doc-meta">SECURITY &amp; TRUST MODEL · V0.4.0 HARDENED</div>
+          <div className="doc-meta">SECURITY &amp; TRUST MODEL · V0.5.0 HARDENED</div>
           <h2>Designing an Autonomous Factory for Hostile Inputs</h2>
           <p className="doc-intro">
             Running an LLM coding agent on a private toy repo is easy. Running an autonomous software
@@ -410,7 +410,7 @@ export function SecurityView({ onGoToBridge, onSelectChapter }: SecurityViewProp
               <span className="sec-stat-lbl">Audit Findings Remediated</span>
             </div>
             <div className="sec-stat-card">
-              <span className="sec-stat-val">75+</span>
+              <span className="sec-stat-val">80+</span>
               <span className="sec-stat-lbl">Automated Security &amp; Engine Tests</span>
             </div>
             <div className="sec-stat-card">

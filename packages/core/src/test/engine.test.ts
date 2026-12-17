@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   CassettePlayer,
   CassetteRecorder,
+  compareCassetteReplayGates,
   compileOpenFactorySpec,
   computeRollingSpendUsd,
   countRecentConsecutiveFailures,
@@ -1518,5 +1519,78 @@ scorers:
     const cf = exportFactoryTarget(fullCfg, "cloudflare-workflows");
     assert.match(cf.content, /extends WorkflowEntrypoint/);
     assert.match(cf.content, /step\.waitForEvent/);
+  });
+
+  it("v0.5.0: computes cassette gate regression matrices (unchanged_pass, regression, fixed, new_gate, removed_gate)", () => {
+    const cassette = {
+      version: 1 as const,
+      id: "cas-matrix",
+      factoryName: "matrix-demo",
+      recordedAt: "2026-12-15T00:00:00.000Z",
+      issues: [{ id: "ISS-1", title: "Demo", description: "", status: "todo" as const }],
+      entries: [
+        {
+          kind: "gate" as const,
+          recordedAt: "2026-12-15T00:00:01.000Z",
+          gateId: "unit-tests",
+          plugin: "shell",
+          issueId: "ISS-1",
+          attempt: 1,
+          result: { passed: true, reason: "all passed" },
+        },
+        {
+          kind: "gate" as const,
+          recordedAt: "2026-12-15T00:00:02.000Z",
+          gateId: "policy",
+          plugin: "policy",
+          issueId: "ISS-1",
+          attempt: 1,
+          result: { passed: true, reason: "within diff cap" },
+        },
+        {
+          kind: "gate" as const,
+          recordedAt: "2026-12-15T00:00:03.000Z",
+          gateId: "lint",
+          plugin: "shell",
+          issueId: "ISS-1",
+          attempt: 1,
+          result: { passed: false, reason: "1 warning" },
+        },
+        {
+          kind: "gate" as const,
+          recordedAt: "2026-12-15T00:00:04.000Z",
+          gateId: "old-gate",
+          plugin: "shell",
+          issueId: "ISS-1",
+          attempt: 1,
+          result: { passed: true, reason: "legacy" },
+        },
+      ],
+    };
+
+    const base = {
+      specversion: "1.0" as const,
+      datacontenttype: "application/json" as const,
+      source: "factory://matrix-demo",
+      time: "2026-12-15T00:01:00.000Z",
+      subject: "ISS-1",
+    };
+
+    const cmp = compareCassetteReplayGates(cassette, [
+      { ...base, id: "e1", type: "factory.gate.evaluated", data: { gateId: "unit-tests", passed: true, reason: "ok" } },
+      { ...base, id: "e2", type: "factory.gate.evaluated", data: { gateId: "policy", passed: false, reason: "tighter cap" } },
+      { ...base, id: "e3", type: "factory.gate.evaluated", data: { gateId: "lint", passed: true, reason: "fixed" } },
+      { ...base, id: "e4", type: "factory.gate.evaluated", data: { gateId: "browser-verify", passed: true, reason: "3 routes ok" } },
+    ]);
+
+    assert.equal(cmp.total, 5);
+    assert.equal(cmp.unchangedPass, 1);
+    assert.equal(cmp.regressions, 1);
+    assert.equal(cmp.fixed, 1);
+    assert.equal(cmp.newGates, 1);
+    assert.equal(cmp.removedGates, 1);
+    assert.equal(cmp.rows.find((r) => r.gateId === "policy")?.status, "regression");
+    assert.equal(cmp.rows.find((r) => r.gateId === "lint")?.status, "fixed");
+    assert.equal(cmp.rows.find((r) => r.gateId === "browser-verify")?.status, "new_gate");
   });
 });

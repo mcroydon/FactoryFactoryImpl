@@ -2,21 +2,25 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { api, getStreamUrl, setActiveFactoryId, setCsrfToken } from "./api";
 import { AuthGate } from "./components/AuthGate";
 import { BlueprintGraph } from "./components/BlueprintGraph";
+import { CassettePanel } from "./components/CassettePanel";
 import { DiffViewer } from "./components/DiffViewer";
 import { EconomicsCharts } from "./components/EconomicsCharts";
 import { IssueDrawer } from "./components/IssueDrawer";
+import { VisualGallery } from "./components/VisualGallery";
 import { WaterfallView } from "./components/WaterfallView";
 import type {
   AuthMe,
   BacklogIssue,
+  CassetteListItem,
   DoctorPayload,
   FactoryEvent,
   FactorySnapshot,
   IssueDetail,
   IssueDiffResult,
+  IssueVisualsResponse,
 } from "./types";
 
-type NavView = "board" | "approvals" | "runs" | "blueprint" | "benchmarks" | "config";
+type NavView = "board" | "approvals" | "runs" | "cassettes" | "blueprint" | "benchmarks" | "config";
 
 function summarizeEvent(ev: FactoryEvent): { badge: string; tone: string; text: string } {
   const d = ev.data ?? {};
@@ -95,8 +99,10 @@ export function App() {
   const [selectedApprovalId, setSelectedApprovalId] = useState<string | null>(null);
   const [approvalDetail, setApprovalDetail] = useState<IssueDetail | null>(null);
   const [approvalDiff, setApprovalDiff] = useState<IssueDiffResult | null>(null);
+  const [approvalVisuals, setApprovalVisuals] = useState<IssueVisualsResponse | null>(null);
   const [approvalLoadingDiff, setApprovalLoadingDiff] = useState(false);
   const [approvalFeedback, setApprovalFeedback] = useState("");
+  const [cassettes, setCassettes] = useState<CassetteListItem[]>([]);
 
   // Runs & Replay view
   const [selectedRunId, setSelectedRunId] = useState<string>("live");
@@ -132,12 +138,14 @@ export function App() {
           setCurrentFactoryId(nextId);
           setActiveFactoryId(facRes.factories.length > 1 ? nextId : null);
         }
-        const [snap, bl] = await Promise.all([
+        const [snap, bl, cas] = await Promise.all([
           api.getSnapshot(),
           api.getBacklog().catch(() => ({ issues: [] })),
+          api.getCassettes().catch(() => ({ cassettes: [] })),
         ]);
         setSnapshot(snap);
         setIssues(bl.issues);
+        setCassettes(cas.cassettes);
       }
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : String(err));
@@ -152,6 +160,15 @@ export function App() {
       setIssues(bl.issues);
     } catch {
       // ignore transient backlog error
+    }
+  }, []);
+
+  const refreshCassettes = useCallback(async () => {
+    try {
+      const res = await api.getCassettes();
+      setCassettes(res.cassettes);
+    } catch {
+      // ignore transient cassettes error
     }
   }, []);
 
@@ -186,12 +203,14 @@ export function App() {
     setRunEvents(null);
     setDoctor(null);
     try {
-      const [snap, bl] = await Promise.all([
+      const [snap, bl, cas] = await Promise.all([
         api.getSnapshot(),
         api.getBacklog().catch(() => ({ issues: [] })),
+        api.getCassettes().catch(() => ({ cassettes: [] })),
       ]);
       setSnapshot(snap);
       setIssues(bl.issues);
+      setCassettes(cas.cassettes);
     } catch (err) {
       showToast("err", err instanceof Error ? err.message : String(err));
     }
@@ -242,14 +261,16 @@ export function App() {
     setSelectedApprovalId(approvalQueue[0]?.issue.id ?? null);
   }, [view, approvalQueue, selectedApprovalId]);
 
-  // Load detail & diff for selected approval item
+  // Load detail, diff & visuals for selected approval item
   useEffect(() => {
     if (view !== "approvals" || !selectedApprovalId) {
       setApprovalDetail(null);
       setApprovalDiff(null);
+      setApprovalVisuals(null);
       return;
     }
     void api.getIssueDetail(selectedApprovalId).then(setApprovalDetail).catch(() => setApprovalDetail(null));
+    void api.getIssueVisuals(selectedApprovalId).then(setApprovalVisuals).catch(() => setApprovalVisuals(null));
     setApprovalLoadingDiff(true);
     void api
       .getIssueDiff(selectedApprovalId)
@@ -379,6 +400,17 @@ export function App() {
           <button type="button" className={`nav-item ${view === "runs" ? "active" : ""}`} onClick={() => setView("runs")}>
             <span>Runs & Replay</span>
             <span className="nav-count">{snapshot?.savedRuns.length ?? 0}</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-item ${view === "cassettes" ? "active" : ""}`}
+            onClick={() => {
+              setView("cassettes");
+              void refreshCassettes();
+            }}
+          >
+            <span>Cassettes</span>
+            <span className="nav-count">{cassettes.length}</span>
           </button>
           <button type="button" className={`nav-item ${view === "blueprint" ? "active" : ""}`} onClick={() => setView("blueprint")}>
             <span>Blueprint</span>
@@ -747,6 +779,13 @@ export function App() {
                           </div>
                         )}
 
+                        {(approvalVisuals?.artifacts.length ?? 0) > 0 && (
+                          <div className="sub-section">
+                            <h3>Visual Verification</h3>
+                            <VisualGallery visuals={approvalVisuals} />
+                          </div>
+                        )}
+
                         <div className="sub-section">
                           <h3>Code Diff</h3>
                           <DiffViewer diff={approvalDiff} loading={approvalLoadingDiff} />
@@ -992,6 +1031,16 @@ export function App() {
                 ))
               )}
             </div>
+          )}
+
+          {/* ─── CASSETTES & REGRESSION MATRIX VIEW ──────────────────────────── */}
+          {view === "cassettes" && (
+            <CassettePanel
+              cassettes={cassettes}
+              canMutate={canMutate}
+              onRefresh={refreshCassettes}
+              onNotify={showToast}
+            />
           )}
 
           {/* ─── DOCTOR & CONFIG VIEW ────────────────────────────────────────── */}

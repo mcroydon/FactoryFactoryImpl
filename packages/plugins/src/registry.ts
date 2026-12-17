@@ -29,6 +29,7 @@ import {
 } from "./github-plugin.js";
 import { LinearBacklogPlugin } from "./linear-plugin.js";
 import { LlmJudgeGatePlugin } from "./llm-judge.js";
+import { BrowserVerifyGatePlugin } from "./browser-verify.js";
 import { DockerTwinPlugin, MockTwinPlugin, ProcessTwinPlugin } from "./twin-plugin.js";
 import { RpcGatePlugin, RpcWorkerPlugin } from "./rpc-plugin.js";
 
@@ -78,6 +79,7 @@ export function createDefaultPluginRegistry(): PluginRegistry {
   registry.registerGate(new HumanGatePlugin());
   registry.registerGate(new ReviewerAgentGatePlugin());
   registry.registerGate(new LlmJudgeGatePlugin());
+  registry.registerGate(new BrowserVerifyGatePlugin());
   registry.registerGate(new GitHubChecksGatePlugin());
   registry.registerGate(new RpcGatePlugin());
 

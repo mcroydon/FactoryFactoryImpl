@@ -241,7 +241,7 @@ npx ffimpl export --target github-actions --out .github/workflows/factory.yml  #
 npx ffimpl conformance local-git --kind repo --format markdown        # verify contract & security invariants on any built-in/ESM/RPC plugin
 npx ffimpl import <ofs-dir> --out factory.yml                         # compile an Open Factory Spec repo to factory.yml
 npx ffimpl bench --compare claude-code,opencode --format markdown     # benchmark harnesses/models on SHA-pinned OFS suites
-npx ffimpl ui                       # open Control Plane UI (Kanban, Diffs, Approvals, Replay, Bench) at 127.0.0.1:4310
+npx ffimpl ui                       # open Control Plane UI (Kanban, Diffs + Visuals, Approvals, Cassettes Matrix, Bench) at 127.0.0.1:4310
 npx ffimpl serve --host 0.0.0.0 --data-dir /data --auth-token "$FFIMPL_UI_TOKEN"   # deployable server + webhooks + /healthz
 
 # Or explore the bundled chapter examples in this repo:

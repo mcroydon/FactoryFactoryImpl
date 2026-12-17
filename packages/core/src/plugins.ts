@@ -101,6 +101,8 @@ export interface WorkspaceHandle {
   gitDir?: string;
   /** Immutable base commit SHA captured when the workspace was created (for authoritative git diff checks). */
   baseCommitSha?: string;
+  /** Visual verification screenshots/reports captured during gate evaluation (surfaced in PRs & Control Plane UI). */
+  visualArtifacts?: GateArtifact[];
 }
 
 export interface SkillDocument {
@@ -241,12 +243,28 @@ export interface GateInput {
   invokeWorker?: (workerId: string) => Promise<WorkerResult>;
 }
 
+export interface GateArtifact {
+  kind: "screenshot" | "report" | "diff";
+  label: string;
+  /** Relative artifact path under `.factory/artifacts/<issueId>/...` or filename */
+  path: string;
+  mimeType: string;
+  route?: string;
+  viewport?: string;
+  consoleErrors?: number;
+  httpStatus?: number;
+  baselinePath?: string;
+  pixelDiffRatio?: number;
+  capturedAt?: string;
+}
+
 export interface GateResult {
   passed: boolean;
   reason: string;
   details?: string;
   needsHuman?: boolean;
   metrics?: Record<string, number | string | boolean>;
+  artifacts?: GateArtifact[];
 }
 
 export interface ReleaseArtifact {
