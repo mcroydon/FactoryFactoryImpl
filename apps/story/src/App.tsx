@@ -16,6 +16,7 @@ import { CHAPTERS } from "./chapters";
 import { ConfigDiffPane } from "./ConfigDiffPane";
 import { DevOpsBridgeView } from "./DevOpsBridgeView";
 import { FoundationsView } from "./FoundationsView";
+import { RoadmapView } from "./RoadmapView";
 import { SecurityView } from "./SecurityView";
 import { ToolsView } from "./ToolsView";
 import {
@@ -35,6 +36,7 @@ type StoryView =
   | { kind: "chapter"; index: number }
   | { kind: "bridge" }
   | { kind: "security" }
+  | { kind: "roadmap" }
   | { kind: "tools"; tab?: "converter" | "trace" | "preview" };
 
 function loadInitialState(): {
@@ -58,6 +60,9 @@ function loadInitialState(): {
   }
   if (decoded.view === "security") {
     return { view: { kind: "security" }, chaos: {}, hasCustomSpec: false };
+  }
+  if (decoded.view === "roadmap") {
+    return { view: { kind: "roadmap" }, chaos: {}, hasCustomSpec: false };
   }
   if (decoded.view === "tools") {
     return { view: { kind: "tools" }, chaos: {}, hasCustomSpec: false };
@@ -543,7 +548,6 @@ export function App() {
           }}
           title="Back to 00 Foundations"
         >
-          <span className="brand-mark">⚙</span>
           <div>
             <h1>FactoryFactoryImpl</h1>
             <p>A growing software factory from first principles — real engine live in-browser</p>
@@ -623,6 +627,18 @@ export function App() {
 
           <button
             type="button"
+            className={`chapter-tab ${view.kind === "roadmap" ? "active" : ""}`}
+            onClick={() => {
+              setView({ kind: "roadmap" });
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          >
+            <span className="ch-num">◷</span>
+            <span className="ch-name">Roadmap</span>
+          </button>
+
+          <button
+            type="button"
             className={`chapter-tab ${view.kind === "tools" ? "active" : ""}`}
             onClick={() => {
               setView({ kind: "tools" });
@@ -662,13 +678,16 @@ export function App() {
           FactoryFactoryImpl (<code>ffimpl</code>) is an experimental, pre-1.0 reference
           implementation built for learning and exploration —{" "}
           <strong>not suitable for production use</strong>.{" "}
-          <a
-            href="https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md"
-            target="_blank"
-            rel="noreferrer"
+          <button
+            type="button"
+            className="dev-disclaimer-link"
+            onClick={() => {
+              setView({ kind: "roadmap" });
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
           >
             Known limitations &amp; roadmap →
-          </a>
+          </button>
         </span>
       </div>
 
@@ -689,6 +708,23 @@ export function App() {
       {view.kind === "bridge" && (
         <DevOpsBridgeView
           onSelectChapter={selectChapter}
+          onGoToFoundations={() => {
+            setView({ kind: "foundations" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          onGoToSecurity={() => {
+            setView({ kind: "security" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          onGoToRoadmap={() => {
+            setView({ kind: "roadmap" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
+      )}
+
+      {view.kind === "roadmap" && (
+        <RoadmapView
           onGoToFoundations={() => {
             setView({ kind: "foundations" });
             window.scrollTo({ top: 0, behavior: "smooth" });

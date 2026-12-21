@@ -580,72 +580,10 @@ export function FoundationsView({
         </div>
 
         <section className="doc-section">
-          <h3>1. State of the art</h3>
+          <h3>1. Five universal properties</h3>
           <p className="doc-sub">
-            Before writing a line of <code>factory.yml</code>, here are fifteen real-world software
-            factories shaping the field today—labeled by whether you can run them yourself (open
-            source, open spec, or commercial) versus internal-only company systems documented via
-            engineering blogs.
-          </p>
-
-          <div className="doc-table-wrap">
-            <table className="doc-table">
-              <thead>
-                <tr>
-                  <th>System</th>
-                  <th>Operating model</th>
-                  <th>Core mechanisms</th>
-                  <th>Takeaway</th>
-                </tr>
-              </thead>
-              <tbody>
-                {SOTA_SYSTEMS.map((sys) => (
-                  <tr key={sys.name}>
-                    <td className="col-name">
-                      <div className="sys-title">{sys.name}</div>
-                      <div className="sys-badges">
-                        <span className={`access-badge access-${sys.access.kind}`}>
-                          {sys.access.label}
-                        </span>
-                      </div>
-                      <div className="doc-links">
-                        {sys.links.map((lnk, i) => (
-                          <span key={lnk.href}>
-                            {i > 0 && <span className="sep"> · </span>}
-                            <a href={lnk.href} target="_blank" rel="noopener noreferrer">
-                              {lnk.label} ↗
-                            </a>
-                          </span>
-                        ))}
-                      </div>
-                    </td>
-                    <td>{sys.model}</td>
-                    <td>{sys.mechanisms}</td>
-                    <td className="col-strong">{sys.takeaway}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-
-        <section className="doc-section">
-          <h3>2. Interactive architecture comparator</h3>
-          <p className="doc-sub">
-            Map all fifteen systems—plus <code>ffimpl</code>—onto the eight factory primitives.
-            Filter by scope, availability (usable today vs. internal-only), or required native
-            primitives, inspect individual cells, or compare architectures side-by-side to see where
-            they converge and where they intentionally diverge.
-          </p>
-
-          <ArchitectureComparator onSelectChapter={onSelectChapter} />
-        </section>
-
-        <section className="doc-section">
-          <h3>3. Five universal properties</h3>
-          <p className="doc-sub">
-            Across different languages, team sizes, and autonomy levels, the working factories converge
-            on the same five rules.
+            Across different languages, team sizes, and autonomy levels, working software factories
+            converge on the same five rules.
           </p>
 
           <ol className="spec-list">
@@ -662,7 +600,7 @@ export function FoundationsView({
         </section>
 
         <section className="doc-section">
-          <h3>4. Prompt, harness, loop, and graph engineering</h3>
+          <h3>2. Prompt, harness, loop, and graph engineering</h3>
           <p className="doc-sub">
             Building a software factory shifts engineering effort up four layers. Each layer wraps the
             one below it rather than replacing it.
@@ -707,7 +645,7 @@ export function FoundationsView({
         </section>
 
         <section className="doc-section">
-          <h3>5. Eight primitives in FactoryFactoryImpl</h3>
+          <h3>3. Eight primitives in FactoryFactoryImpl</h3>
           <p className="doc-sub">
             Every primitive is backed by a swappable plugin interface (borrowed from Terraform&apos;s
             provider model) and leans on existing lightweight formats where possible. Select a chapter to
@@ -748,6 +686,67 @@ export function FoundationsView({
               </tbody>
             </table>
           </div>
+        </section>
+
+        <section className="doc-section">
+          <h3>4. State of the art</h3>
+          <p className="doc-sub">
+            See how fifteen real-world software factories combine these properties and primitives in
+            practice—labeled by whether you can run them yourself (open source, open spec, or
+            commercial) versus internal-only company systems documented via engineering blogs.
+          </p>
+
+          <div className="doc-table-wrap">
+            <table className="doc-table">
+              <thead>
+                <tr>
+                  <th>System</th>
+                  <th>Operating model</th>
+                  <th>Core mechanisms</th>
+                  <th>Takeaway</th>
+                </tr>
+              </thead>
+              <tbody>
+                {SOTA_SYSTEMS.map((sys) => (
+                  <tr key={sys.name}>
+                    <td className="col-name">
+                      <div className="sys-title">{sys.name}</div>
+                      <div className="sys-badges">
+                        <span className={`access-badge access-${sys.access.kind}`}>
+                          {sys.access.label}
+                        </span>
+                      </div>
+                      <div className="doc-links">
+                        {sys.links.map((lnk, i) => (
+                          <span key={lnk.href}>
+                            {i > 0 && <span className="sep"> · </span>}
+                            <a href={lnk.href} target="_blank" rel="noopener noreferrer">
+                              {lnk.label} ↗
+                            </a>
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td>{sys.model}</td>
+                    <td>{sys.mechanisms}</td>
+                    <td className="col-strong">{sys.takeaway}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="doc-section">
+          <h3>5. Interactive architecture comparator</h3>
+          <p className="doc-sub">
+            Map all fifteen systems—plus <code>ffimpl</code>—onto the eight factory primitives above.
+            Filter by scope, availability (usable today vs. internal-only), or required native
+            primitives, inspect individual cells, or compare architectures side-by-side to see where
+            they converge and where they intentionally diverge.
+          </p>
+
+          <ArchitectureComparator onSelectChapter={onSelectChapter} />
         </section>
 
         <footer className="doc-footer">

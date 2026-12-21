@@ -345,7 +345,7 @@ function decodeBase64Url(encoded: string): string | null {
 }
 
 export interface ShareableState {
-  view: "foundations" | "bridge" | "security" | "tools" | "chapter";
+  view: "foundations" | "bridge" | "security" | "roadmap" | "tools" | "chapter";
   chapterId?: string;
   yaml?: string;
   chaos?: VirtualChaosConfig;
@@ -361,6 +361,8 @@ export function encodeShareHash(state: ShareableState, defaultYaml?: string): st
     params.set("view", "bridge");
   } else if (state.view === "security") {
     params.set("view", "security");
+  } else if (state.view === "roadmap") {
+    params.set("view", "roadmap");
   } else if (state.view === "tools") {
     params.set("view", "tools");
   } else if (state.chapterId) {
@@ -387,6 +389,7 @@ export function decodeShareHash(hash: string): ShareableState | null {
     if (view === "foundations") return { view: "foundations" };
     if (view === "bridge") return { view: "bridge" };
     if (view === "security") return { view: "security" };
+    if (view === "roadmap") return { view: "roadmap" };
     if (view === "tools") return { view: "tools" };
 
     const ch = params.get("ch");

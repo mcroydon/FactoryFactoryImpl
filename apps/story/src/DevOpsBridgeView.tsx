@@ -2,6 +2,7 @@ interface DevOpsBridgeViewProps {
   onSelectChapter: (chapterIndex: number) => void;
   onGoToFoundations: () => void;
   onGoToSecurity: () => void;
+  onGoToRoadmap?: () => void;
 }
 
 interface BridgeRow {
@@ -92,6 +93,7 @@ export function DevOpsBridgeView({
   onSelectChapter,
   onGoToFoundations,
   onGoToSecurity,
+  onGoToRoadmap,
 }: DevOpsBridgeViewProps) {
   return (
     <article className="doc-page">
@@ -205,14 +207,20 @@ export function DevOpsBridgeView({
               <strong>not suitable for production repositories or unattended production deploys</strong>.
               Test only on throwaway or isolated repos with strict <code>trust:</code> boundaries,
               Draft PRs, and low USD budgets. See{" "}
-              <a
-                href="https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md"
-                target="_blank"
-                rel="noreferrer"
-              >
-                ROADMAP.md
-              </a>{" "}
-              for known limitations.
+              {onGoToRoadmap ? (
+                <button type="button" className="doc-inline-link" onClick={onGoToRoadmap}>
+                  Known limitations &amp; roadmap
+                </button>
+              ) : (
+                <a
+                  href="https://github.com/mcroydon/FactoryFactoryImpl/blob/main/ROADMAP.md"
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  ROADMAP.md
+                </a>
+              )}{" "}
+              for details.
             </span>
           </aside>
 
