@@ -439,6 +439,74 @@ const EXEC_PRINCIPLES = [
   },
 ];
 
+const AUTONOMY_LEVELS: Array<{
+  level: string;
+  name: string;
+  aiRole: string;
+  humanRole: string;
+  examples: string;
+  chapterIdx: number | null;
+  chapterLabel: string;
+  sweetSpot?: boolean;
+}> = [
+  {
+    level: "L0",
+    name: "Classic DevOps",
+    aiRole: "None — deterministic build, test, and release scripts.",
+    humanRole: "Writes every change, reviews every diff, operates pipelines.",
+    examples: "Traditional CI/CD",
+    chapterIdx: 0,
+    chapterLabel: "Ch 01",
+  },
+  {
+    level: "L1",
+    name: "Individual Copilot",
+    aiRole: "Autocomplete and inline chat inside a developer's editor.",
+    humanRole: "Drives every edit, test run, and review manually.",
+    examples: "GitHub Copilot, Cursor Tab",
+    chapterIdx: null,
+    chapterLabel: "Baseline",
+  },
+  {
+    level: "L2",
+    name: "Scoped Apprentice",
+    aiRole: "Implements one well-defined ticket inside an isolated workspace.",
+    humanRole: "Writes the spec, inspects the diff, fixes test failures, merges.",
+    examples: "Single-turn background agents",
+    chapterIdx: 1,
+    chapterLabel: "Ch 02",
+  },
+  {
+    level: "L3",
+    name: "Self-Healing Loop",
+    aiRole: "Builds, runs automated checks, reads failures, and iterates before handoff.",
+    humanRole: "Reviews verified Draft changes and owns merge approval.",
+    examples: "Ralph Loop, Linear Code (draft)",
+    chapterIdx: 2,
+    chapterLabel: "Ch 03",
+    sweetSpot: true,
+  },
+  {
+    level: "L4",
+    name: "Governed Factory",
+    aiRole: "Runs multi-stage pipelines (triage → build → hidden checks → AI review) across a fleet.",
+    humanRole: "Sets policies, risk boundaries, and budgets; approves escalations and final merges.",
+    examples: "Stripe Minions, Uber, Shopify River, Vercel eve, Warp OFS",
+    chapterIdx: 3,
+    chapterLabel: "Ch 04–05",
+    sweetSpot: true,
+  },
+  {
+    level: "L5",
+    name: "Dark Factory",
+    aiRole: "Specs go in; independently verified software ships and self-heals from production signals.",
+    humanRole: "Designs specs, hidden evaluation suites, and guardrails (no line-by-line diff review).",
+    examples: "StrongDM Dark Factory, OpenAI Performance Factory",
+    chapterIdx: 5,
+    chapterLabel: "Ch 04 / 06",
+  },
+];
+
 export function FoundationsView({
   onSelectChapter,
   onGoToSecurity,
@@ -528,6 +596,60 @@ export function FoundationsView({
                       </td>
                       <td className="exec-col-old">{row.traditional}</td>
                       <td className="exec-col-new">{row.factory}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="exec-subsection">
+            <h4>Levels of Software Factory Autonomy (L0 → L5)</h4>
+            <p className="exec-subnote">
+              Like self-driving car levels, autonomy is a dial—not a binary switch. Most enterprises
+              sit at <strong>L0–L1</strong> today and target <strong>L3–L4</strong> (governed pipelines
+              with explicit human approval) long before considering L5.
+            </p>
+            <div className="doc-table-wrap">
+              <table className="doc-table compact exec-autonomy-table">
+                <thead>
+                  <tr>
+                    <th>Level</th>
+                    <th>Stage</th>
+                    <th>What AI does</th>
+                    <th>Human role</th>
+                    <th>Examples</th>
+                    <th>Walkthrough</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {AUTONOMY_LEVELS.map((row) => (
+                    <tr key={row.level} className={row.sweetSpot ? "exec-sweet-spot" : ""}>
+                      <td className="col-code">
+                        <span className={`exec-level-pill ${row.sweetSpot ? "target" : ""}`}>
+                          {row.level}
+                        </span>
+                      </td>
+                      <td className="col-nowrap">
+                        <div className="sys-title">{row.name}</div>
+                        {row.sweetSpot && <span className="exec-target-tag">Enterprise target</span>}
+                      </td>
+                      <td>{row.aiRole}</td>
+                      <td>{row.humanRole}</td>
+                      <td className="col-muted">{row.examples}</td>
+                      <td className="col-nowrap">
+                        {row.chapterIdx !== null ? (
+                          <button
+                            type="button"
+                            className="doc-inline-link"
+                            onClick={() => onSelectChapter(row.chapterIdx!)}
+                          >
+                            {row.chapterLabel} →
+                          </button>
+                        ) : (
+                          <span className="col-muted">{row.chapterLabel}</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

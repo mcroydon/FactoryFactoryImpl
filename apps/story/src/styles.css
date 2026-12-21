@@ -3018,6 +3018,49 @@ body,
   background: rgba(14, 116, 144, 0.08);
 }
 
+.exec-subnote {
+  margin: -4px 0 2px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #cbd5e1;
+}
+
+.exec-subnote strong {
+  color: #f8fafc;
+}
+
+.exec-autonomy-table tr.exec-sweet-spot td {
+  background: rgba(14, 116, 144, 0.09);
+}
+
+.exec-level-pill {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: #151e30;
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+}
+
+.exec-level-pill.target {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.exec-target-tag {
+  display: inline-block;
+  margin-top: 3px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #38bdf8;
+}
+
 .exec-principles-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
