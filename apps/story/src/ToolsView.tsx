@@ -346,8 +346,12 @@ function summarizeTraceEvent(ev: FactoryCloudEvent): { badge: string; tone: stri
   }
 }
 
-export function ToolsView() {
-  const [tab, setTab] = useState<ToolTab>("converter");
+export interface ToolsViewProps {
+  initialTab?: ToolTab;
+}
+
+export function ToolsView({ initialTab = "converter" }: ToolsViewProps) {
+  const [tab, setTab] = useState<ToolTab>(initialTab);
 
   // Converter, Validator & Multi-Target Exporter state
   const [yamlText, setYamlText] = useState<string>(SAMPLE_OFS_YAML);

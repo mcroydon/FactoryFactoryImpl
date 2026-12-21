@@ -899,6 +899,10 @@ body,
 
 .doc-actions {
   margin-top: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
 }
 
 .doc-primary-btn {
@@ -2915,11 +2919,222 @@ body,
   color: var(--accent);
 }
 
+/* ─── Executive Summary ("Board Brain" Brief in 00 / Foundations) ────────── */
+.exec-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 24px 26px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.14) 0%, rgba(15, 23, 42, 0.94) 36%, var(--surface) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+}
+
+.exec-brief-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.exec-eyebrow {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.exec-brief-head h3 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: #f8fafc;
+  line-height: 1.28;
+}
+
+.exec-prose {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 76ch;
+}
+
+.exec-prose p {
+  margin: 0;
+  font-size: 14.5px;
+  line-height: 1.68;
+  color: #dbeafe;
+}
+
+.exec-prose strong {
+  color: #f8fafc;
+}
+
+.exec-proof-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.exec-proof-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 13px 14px;
+  border-radius: 8px;
+  background: rgba(11, 17, 32, 0.78);
+  border: 1px solid var(--border);
+}
+
+.exec-proof-metric {
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--accent);
+  letter-spacing: -0.02em;
+}
+
+.exec-proof-org {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #f8fafc;
+}
+
+.exec-proof-detail {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+.exec-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.exec-subsection h4 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 650;
+  color: #f8fafc;
+  letter-spacing: -0.01em;
+}
+
+.exec-shift-table .exec-col-old {
+  color: var(--muted);
+}
+
+.exec-shift-table .exec-col-new {
+  color: #e2e8f0;
+  background: rgba(14, 116, 144, 0.08);
+}
+
+.exec-principles-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.exec-principle-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: rgba(11, 17, 32, 0.72);
+  border: 1px solid var(--border);
+}
+
+.exec-principle-num {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.exec-principle-card h5 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: #f8fafc;
+}
+
+.exec-principle-card p {
+  margin: 0;
+  font-size: 12.8px;
+  line-height: 1.55;
+  color: #cbd5e1;
+}
+
+.exec-signpost {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: rgba(11, 17, 32, 0.84);
+  border: 1px solid var(--border);
+}
+
+.exec-signpost-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 560px;
+}
+
+.exec-signpost-copy strong {
+  font-size: 13.5px;
+  color: #f8fafc;
+}
+
+.exec-signpost-copy span {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.exec-signpost-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.exec-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 8px 0 -8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.exec-divider::before,
+.exec-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
 @media (max-width: 900px) {
   .doc-grid,
   .sec-stat-strip,
   .sec-boundary-grid,
-  .sec-explorer-grid {
+  .sec-explorer-grid,
+  .exec-proof-grid,
+  .exec-principles-grid {
     grid-template-columns: 1fr;
+  }
+
+  .exec-brief {
+    padding: 18px 16px;
   }
 }

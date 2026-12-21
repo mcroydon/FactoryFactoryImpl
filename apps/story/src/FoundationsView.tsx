@@ -2,6 +2,8 @@ import { ArchitectureComparator } from "./ArchitectureComparator";
 
 interface FoundationsViewProps {
   onSelectChapter: (chapterIndex: number) => void;
+  onGoToSecurity?: () => void;
+  onGoToTools?: () => void;
 }
 
 type AccessKind = "open" | "spec" | "hosted" | "internal";
@@ -366,7 +368,87 @@ const DISCIPLINE_SHIFT = [
   },
 ];
 
-export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
+const EXEC_PROOF_POINTS = [
+  {
+    metric: "1,000+ / wk",
+    org: "Stripe (Minions)",
+    detail: "Unattended background changes merged weekly inside an existing enterprise codebase.",
+  },
+  {
+    metric: ">70% of PRs",
+    org: "Uber Software Factory",
+    detail: "Agent-attributed production changes with flat unit spend across 9.4× volume growth.",
+  },
+  {
+    metric: ">85% drop",
+    org: "Cloudflare + Astro",
+    detail: "Reduction in open issue backlog using structured triage-to-verified-fix pipelines.",
+  },
+  {
+    metric: "~1 in 8 PRs",
+    org: "Shopify (River)",
+    detail: "Production changes co-authored in public team channels with shared auditability.",
+  },
+];
+
+const EXEC_SHIFT_ROWS = [
+  {
+    dimension: "How work moves",
+    traditional: "Manual handoffs across intake, build, QA, security, and release; work stalls in ticket queues.",
+    factory: "Standardized, repeatable pipeline from business specification to verified release with automated handoffs.",
+  },
+  {
+    dimension: "Role of AI",
+    traditional: "Ad-hoc individual copilots (\"faster typing\") with inconsistent quality and no shared audit trail.",
+    factory: "Bounded specialist workers operating inside governed steps with full cost, activity, and decision logs.",
+  },
+  {
+    dimension: "Where humans spend time",
+    traditional: "Writing routine code, chasing broken builds, and manually reviewing every low-risk line.",
+    factory: "Clarifying intent and specs, setting policy/risk boundaries, resolving architecture tradeoffs, and owning release approval.",
+  },
+  {
+    dimension: "Quality & risk control",
+    traditional: "Late-stage manual QA and periodic security reviews that either slow delivery or miss edge cases.",
+    factory: "Mechanical guardrails on every change: isolated environments, independent automated checks, protected sensitive files, and hard spend caps.",
+  },
+  {
+    dimension: "Economics & backlog debt",
+    traditional: "High fixed overhead per change; maintenance and migrations crowd out strategic product work.",
+    factory: "Predictable unit cost per completed change; routine maintenance, upgrades, and fixes scale without linear headcount growth.",
+  },
+  {
+    dimension: "Vendor & lock-in risk",
+    traditional: "Multi-year lock-in to proprietary enterprise suites or a single AI vendor's opaque black box.",
+    factory: "Portable operating blueprint separated from any one AI model or tool—swap underlying models as capabilities and prices shift.",
+  },
+];
+
+const EXEC_PRINCIPLES = [
+  {
+    title: "Governance beats better prompts",
+    body: "Safety comes from mechanical rules—isolated sandboxes, independent automated checks, spend caps, and explicit human sign-off—never from hoping an AI model behaves.",
+  },
+  {
+    title: "Dial autonomy up gradually",
+    body: "This is not an all-or-nothing switch. Start with human-approved drafts on well-scoped maintenance work, measure pass rates and cost per change, and expand only where verification earns trust.",
+  },
+  {
+    title: "Own the factory, not the model",
+    body: "Models commoditize every quarter. The durable enterprise advantage is your specifications, automated verification suites, and governance rules.",
+  },
+];
+
+export function FoundationsView({
+  onSelectChapter,
+  onGoToSecurity,
+  onGoToTools,
+}: FoundationsViewProps) {
+  const scrollToTechnical = () => {
+    const el = document.getElementById("technical-foundations");
+    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
   return (
     <article className="doc-page">
       <div className="doc-shell">
@@ -374,33 +456,145 @@ export function FoundationsView({ onSelectChapter }: FoundationsViewProps) {
           <div className="doc-meta">00 / FOUNDATIONS</div>
           <h2>Software Factories from First Principles</h2>
           <p className="doc-intro">
-            A software factory turns backlog items or specifications into verified, deployed changes
-            without interactive hand-holding. Before writing a line of <code>factory.yml</code>, here is
-            what real-world systems actually do, the five properties they share, and the eight primitives
-            we will build with in Chapters 01–06.
+            Software delivery is shifting from handcrafted, ticket-by-ticket enterprise IT toward
+            governed, repeatable <strong>software factories</strong>—delivery systems that turn clear
+            specifications into tested, reviewable software with measurable quality and cost controls.
+            Start with the 2-minute Executive Summary below, or jump straight to the technical
+            architecture and interactive walkthrough.
           </p>
           <aside className="doc-disclaimer" role="note">
             <span className="dev-disclaimer-tag">STATUS: PRE-1.0</span>
             <span>
-              This interactive story and the accompanying <code>ffimpl</code> engine/CLI are in
-              early development and are <strong>not suitable for production use</strong>. Treat them
-              as an educational reference and isolated experimentation tool while schemas, sandboxing,
-              and guardrails evolve.
+              This interactive guide and its open-source reference engine (<code>ffimpl</code>) are an
+              educational reference and isolated experimentation tool—<strong>not a turnkey production
+              platform</strong>. Use them to understand the operating model, test governance patterns,
+              and evaluate build-vs-buy tradeoffs safely.
             </span>
           </aside>
           <div className="doc-actions">
             <button type="button" className="doc-primary-btn" onClick={() => onSelectChapter(0)}>
-              Start Chapter 01: The Workshop →
+              Start Interactive Walkthrough (Ch 01) →
+            </button>
+            <button type="button" className="secondary-btn" onClick={scrollToTechnical}>
+              Skip to Technical Deep Dive ↓
             </button>
           </div>
         </header>
 
+        <section className="exec-brief" aria-labelledby="exec-brief-heading">
+          <div className="exec-brief-head">
+            <span className="exec-eyebrow">EXECUTIVE SUMMARY · ~2 MIN READ · NON-TECHNICAL OVERVIEW</span>
+            <h3 id="exec-brief-heading">
+              Moving from Traditional Enterprise Software to a Software Factory Operating Model
+            </h3>
+          </div>
+
+          <div className="exec-prose">
+            <p>
+              <strong>The bottleneck is no longer writing code—it is safely verifying and shipping it.</strong>{" "}
+              Traditional enterprise software delivery was designed around human-speed handoffs: long
+              requirements cycles, manual QA queues, and bespoke project builds where maintenance
+              steadily crowds out new capabilities. Giving individual engineers AI copilots speeds up
+              typing, but leaves the surrounding delivery system untouched—often creating a backlog of
+              unreviewed code rather than faster business outcomes.
+            </p>
+            <p>
+              A <strong>software factory</strong> redesigns the delivery system itself. Clear
+              specifications enter at the front; isolated automated workers build and self-correct
+              against objective quality checks in the middle; independent verification gates enforce
+              security, budget, and compliance rules; and humans focus their attention on{" "}
+              <em>what matters most</em>: defining intent, managing risk boundaries, and approving what
+              ships.
+            </p>
+          </div>
+
+          <div className="exec-proof-grid" aria-label="Real-world enterprise proof points">
+            {EXEC_PROOF_POINTS.map((p) => (
+              <div key={p.org} className="exec-proof-card">
+                <span className="exec-proof-metric">{p.metric}</span>
+                <span className="exec-proof-org">{p.org}</span>
+                <p className="exec-proof-detail">{p.detail}</p>
+              </div>
+            ))}
+          </div>
+
+          <div className="exec-subsection">
+            <h4>Traditional Enterprise Software vs. Software Factory</h4>
+            <div className="doc-table-wrap">
+              <table className="doc-table exec-shift-table">
+                <thead>
+                  <tr>
+                    <th>Dimension</th>
+                    <th>Traditional Enterprise Software</th>
+                    <th>Software Factory Operating Model</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {EXEC_SHIFT_ROWS.map((row) => (
+                    <tr key={row.dimension}>
+                      <td className="col-name">
+                        <div className="sys-title">{row.dimension}</div>
+                      </td>
+                      <td className="exec-col-old">{row.traditional}</td>
+                      <td className="exec-col-new">{row.factory}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="exec-subsection">
+            <h4>Three Ground Rules for Transformation Leaders</h4>
+            <div className="exec-principles-grid">
+              {EXEC_PRINCIPLES.map((item, idx) => (
+                <div key={item.title} className="exec-principle-card">
+                  <span className="exec-principle-num">0{idx + 1}</span>
+                  <h5>{item.title}</h5>
+                  <p>{item.body}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="exec-signpost">
+            <div className="exec-signpost-copy">
+              <strong>How to explore this site without reading code</strong>
+              <span>
+                Inspect how risk and human oversight work in <strong>Security</strong>, click through a
+                live operator dashboard in <strong>Tools → Control Plane Preview</strong>, or continue
+                below into the technical comparison of 15 real-world systems.
+              </span>
+            </div>
+            <div className="exec-signpost-actions">
+              {onGoToSecurity && (
+                <button type="button" className="secondary-btn" onClick={onGoToSecurity}>
+                  Governance &amp; Security →
+                </button>
+              )}
+              {onGoToTools && (
+                <button type="button" className="secondary-btn" onClick={onGoToTools}>
+                  Operator UI Preview →
+                </button>
+              )}
+              <button type="button" className="doc-primary-btn" onClick={scrollToTechnical}>
+                Technical Deep Dive ↓
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <div id="technical-foundations" className="exec-divider">
+          <span>TECHNICAL DEEP DIVE · ARCHITECTURE, PRIMITIVES &amp; BENCHMARKS</span>
+        </div>
+
         <section className="doc-section">
           <h3>1. State of the art</h3>
           <p className="doc-sub">
-            Fifteen real-world software factories shaping the field today—labeled by whether you can
-            run them yourself (open source, open spec, or commercial) versus internal-only company
-            systems documented via engineering blogs.
+            Before writing a line of <code>factory.yml</code>, here are fifteen real-world software
+            factories shaping the field today—labeled by whether you can run them yourself (open
+            source, open spec, or commercial) versus internal-only company systems documented via
+            engineering blogs.
           </p>
 
           <div className="doc-table-wrap">

@@ -35,7 +35,7 @@ type StoryView =
   | { kind: "chapter"; index: number }
   | { kind: "bridge" }
   | { kind: "security" }
-  | { kind: "tools" };
+  | { kind: "tools"; tab?: "converter" | "trace" | "preview" };
 
 function loadInitialState(): {
   view: StoryView;
@@ -672,7 +672,19 @@ export function App() {
         </span>
       </div>
 
-      {view.kind === "foundations" && <FoundationsView onSelectChapter={selectChapter} />}
+      {view.kind === "foundations" && (
+        <FoundationsView
+          onSelectChapter={selectChapter}
+          onGoToSecurity={() => {
+            setView({ kind: "security" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          onGoToTools={() => {
+            setView({ kind: "tools", tab: "preview" });
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
+      )}
 
       {view.kind === "bridge" && (
         <DevOpsBridgeView
@@ -698,7 +710,7 @@ export function App() {
         />
       )}
 
-      {view.kind === "tools" && <ToolsView />}
+      {view.kind === "tools" && <ToolsView key={view.tab ?? "converter"} initialTab={view.tab} />}
 
       {view.kind === "chapter" && (
         <>
