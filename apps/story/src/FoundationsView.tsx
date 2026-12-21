@@ -462,15 +462,6 @@ export function FoundationsView({
             Start with the 2-minute Executive Summary below, or jump straight to the technical
             architecture and interactive walkthrough.
           </p>
-          <aside className="doc-disclaimer" role="note">
-            <span className="dev-disclaimer-tag">STATUS: PRE-1.0</span>
-            <span>
-              This interactive guide and its open-source reference engine (<code>ffimpl</code>) are an
-              educational reference and isolated experimentation tool—<strong>not a turnkey production
-              platform</strong>. Use them to understand the operating model, test governance patterns,
-              and evaluate build-vs-buy tradeoffs safely.
-            </span>
-          </aside>
           <div className="doc-actions">
             <button type="button" className="doc-primary-btn" onClick={() => onSelectChapter(0)}>
               Start Interactive Walkthrough (Ch 01) →
