@@ -1685,4 +1685,95 @@ scorers:
     assert.match(md, /100 \/ 100/);
     assert.match(md, /L5 — Autonomous Ready/);
   });
+
+  it("matches protected-path globs across nested directories, boundary prefixes, and Windows backslashes", () => {
+    // Nested `/**` patterns: .github/workflows/**, docker/**, examples/self-host/**
+    assert.equal(matchesProtectedPath(".github/workflows/ci.yml", ".github/workflows/**"), true);
+    assert.equal(
+      matchesProtectedPath(".github/workflows/nested/release.yml", ".github/workflows/**"),
+      true
+    );
+    assert.equal(matchesProtectedPath(".github/workflows", ".github/workflows/**"), true);
+    assert.equal(matchesProtectedPath("./.github/workflows/ci.yml", ".github/workflows/**"), true);
+    assert.equal(matchesProtectedPath(".GITHUB/WORKFLOWS/CI.YML", ".github/workflows/**"), true);
+    assert.equal(
+      matchesProtectedPath(".github/workflows-extra/ci.yml", ".github/workflows/**"),
+      false
+    );
+    assert.equal(matchesProtectedPath(".github/dependabot.yml", ".github/workflows/**"), false);
+    assert.equal(
+      matchesProtectedPath("sub/.github/workflows/ci.yml", ".github/workflows/**"),
+      false
+    );
+
+    assert.equal(matchesProtectedPath("docker/Dockerfile", "docker/**"), true);
+    assert.equal(matchesProtectedPath("docker/sandbox/entrypoint.sh", "docker/**"), true);
+    assert.equal(matchesProtectedPath("docker", "docker/**"), true);
+    assert.equal(matchesProtectedPath("docker-compose.yml", "docker/**"), false);
+    assert.equal(matchesProtectedPath("dockerfiles/app.Dockerfile", "docker/**"), false);
+    assert.equal(matchesProtectedPath("packages/docker/index.ts", "docker/**"), false);
+
+    assert.equal(
+      matchesProtectedPath("examples/self-host/factory.yml", "examples/self-host/**"),
+      true
+    );
+    assert.equal(
+      matchesProtectedPath("examples/self-host/scripts/run.sh", "examples/self-host/**"),
+      true
+    );
+    assert.equal(matchesProtectedPath("examples/self-host", "examples/self-host/**"), true);
+    assert.equal(
+      matchesProtectedPath("examples/self-host-v2/factory.yml", "examples/self-host/**"),
+      false
+    );
+    assert.equal(
+      matchesProtectedPath("examples/chapter-01/factory.yml", "examples/self-host/**"),
+      false
+    );
+
+    // Windows backslash path normalization in both candidate paths and patterns
+    assert.equal(matchesProtectedPath(".github\\workflows\\ci.yml", ".github/workflows/**"), true);
+    assert.equal(
+      matchesProtectedPath(".github\\workflows\\nested\\deploy.yml", ".github\\workflows\\**"),
+      true
+    );
+    assert.equal(matchesProtectedPath("docker\\sandbox\\Dockerfile", "docker/**"), true);
+    assert.equal(
+      matchesProtectedPath("examples\\self-host\\sub\\config.yml", "examples\\self-host\\**"),
+      true
+    );
+    assert.equal(
+      matchesProtectedPath(".\\examples\\self-host\\README.md", "./examples/self-host/**"),
+      true
+    );
+    assert.equal(
+      matchesProtectedPath("examples\\self-host-other\\file.txt", "examples\\self-host\\**"),
+      false
+    );
+    assert.equal(matchesProtectedPath("certs\\prod\\server.key", "**/*.key"), true);
+    assert.equal(matchesProtectedPath("certs\\prod\\server.txt", "**/*.key"), false);
+    assert.equal(matchesProtectedPath("src\\app.ts", "docker\\**"), false);
+
+    // Single-segment wildcards (* and ?), leading **/, exact paths, and empty patterns
+    assert.equal(matchesProtectedPath("docker/Dockerfile", "docker/*"), true);
+    assert.equal(matchesProtectedPath("docker/nested/Dockerfile", "docker/*"), false);
+    assert.equal(matchesProtectedPath("secrets/a.key", "secrets/?.key"), true);
+    assert.equal(matchesProtectedPath("secrets/ab.key", "secrets/?.key"), false);
+    assert.equal(matchesProtectedPath("server.key", "**/*.key"), true);
+    assert.equal(matchesProtectedPath("a/b/server.key.bak", "**/*.key"), false);
+    assert.equal(matchesProtectedPath("./FACTORY.YML", "./factory.yml"), true);
+    assert.equal(matchesProtectedPath("sub/factory.yml", "factory.yml"), false);
+    assert.equal(matchesProtectedPath("src/app.ts", ""), false);
+    assert.equal(matchesProtectedPath("src/app.ts", "   "), false);
+
+    // Traversal, absolute, Windows drive, empty, and null-byte paths always fail closed (true)
+    assert.equal(matchesProtectedPath("../etc/passwd", "docker/**"), true);
+    assert.equal(matchesProtectedPath("src/../../secret.txt", "docker/**"), true);
+    assert.equal(matchesProtectedPath("..\\..\\Windows\\System32\\cmd.exe", "docker/**"), true);
+    assert.equal(matchesProtectedPath("/etc/passwd", "docker/**"), true);
+    assert.equal(matchesProtectedPath("C:\\Users\\admin\\file.txt", "docker/**"), true);
+    assert.equal(matchesProtectedPath("C:relative.txt", "docker/**"), true);
+    assert.equal(matchesProtectedPath("src/app.ts\0.png", "docker/**"), true);
+    assert.equal(matchesProtectedPath("", "docker/**"), true);
+  });
 });
