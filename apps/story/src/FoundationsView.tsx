@@ -194,6 +194,19 @@ const SOTA_SYSTEMS: SotaSystem[] = [
       "Existing platform metadata doubles as an accurate map of service boundaries for coding agents.",
   },
   {
+    name: "Factory (Droids, Workstreams & OpenCompute)",
+    access: { kind: "hosted", label: "Commercial · BYO Compute" },
+    links: [
+      { label: "factory.com", href: "https://factory.com" },
+      { label: "Factory Docs", href: "https://docs.factory.ai" },
+    ],
+    model: "Commercial agent-native software factory combining multi-model Droids, long-horizon multiplayer Workstreams, and customer-VPC sandboxes (OpenCompute).",
+    mechanisms:
+      "Orchestrated Workstreams (evolved from Missions) spawning fresh scoped worker sessions over shared spec filesystems, Agent Readiness repository scoring (8 pillars × 5 maturity levels via /readiness-report & /readiness-fix), Droid Shield pre-commit secret scanning, headless droid exec, and outbound-only OpenCompute sandboxes inside customer K8s/EC2/on-prem.",
+    takeaway:
+      "Explicitly measuring and fixing 'Agent Readiness' before turning on autonomous fleets proves that repo hygiene—fast builds, reliable tests, clear docs, and observability—is the true prerequisite for Level 4 delivery, while BYO-compute sandboxes solve enterprise data residency.",
+  },
+  {
     name: "Linear (Code, Loops & Reviews)",
     access: { kind: "hosted", label: "Hosted · Agent API" },
     links: [
@@ -491,7 +504,7 @@ const AUTONOMY_LEVELS: Array<{
     name: "Governed Factory",
     aiRole: "Runs multi-stage pipelines (triage → build → hidden checks → AI review) across a fleet.",
     humanRole: "Sets policies, risk boundaries, and budgets; approves escalations and final merges.",
-    examples: "Stripe Minions, Uber, Shopify River, Vercel eve, Warp OFS",
+    examples: "Stripe Minions, Uber, Factory.com, Shopify River, Vercel eve, Warp OFS",
     chapterIdx: 3,
     chapterLabel: "Ch 04–05",
     sweetSpot: true,
@@ -676,7 +689,7 @@ export function FoundationsView({
               <span>
                 Inspect how risk and human oversight work in <strong>Security</strong>, click through a
                 live operator dashboard in <strong>Tools → Control Plane Preview</strong>, or continue
-                below into the technical comparison of 15 real-world systems.
+                below into the technical comparison of 16 real-world systems.
               </span>
             </div>
             <div className="exec-signpost-actions">
@@ -813,7 +826,7 @@ export function FoundationsView({
         <section className="doc-section">
           <h3>4. State of the art</h3>
           <p className="doc-sub">
-            See how fifteen real-world software factories combine these properties and primitives in
+            See how sixteen real-world software factories combine these properties and primitives in
             practice—labeled by whether you can run them yourself (open source, open spec, or
             commercial) versus internal-only company systems documented via engineering blogs.
           </p>
@@ -862,7 +875,7 @@ export function FoundationsView({
         <section className="doc-section">
           <h3>5. Interactive architecture comparator</h3>
           <p className="doc-sub">
-            Map all fifteen systems—plus <code>ffimpl</code>—onto the eight factory primitives above.
+            Map all sixteen systems—plus <code>ffimpl</code>—onto the eight factory primitives above.
             Filter by scope, availability (usable today vs. internal-only), or required native
             primitives, inspect individual cells, or compare architectures side-by-side to see where
             they converge and where they intentionally diverge.

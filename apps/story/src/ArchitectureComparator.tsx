@@ -313,6 +313,25 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     },
   },
   {
+    id: "factory-com",
+    name: "Factory (Droids, Workstreams & OpenCompute)",
+    shortName: "Factory.com",
+    autonomy: "Level 3 → 4",
+    access: { kind: "hosted", label: "Commercial · BYO Compute" },
+    category: "fleet",
+    summary: "Commercial agent-native factory: multi-model Droids, long-horizon multiplayer Workstreams, Agent Readiness scoring, and customer-VPC OpenCompute sandboxes.",
+    primitives: {
+      backlog: { level: "native", note: "Ingests Jira, Linear, GitHub, Slack, and incident alerts via scheduled/event Automations and goal-based Workstreams." },
+      repo: { level: "native", note: "Shared Workstream spec filesystems, automated wikis, and Agent Readiness audits (8 pillars × 5 maturity levels via `/readiness-report`)." },
+      sandbox: { level: "native", note: "Managed cloud computers or self-hosted OpenCompute orchestrator running inside customer K8s/EC2/on-prem (outbound-only, zero inbound ports)." },
+      workers: { level: "native", note: "Multi-model Droids (CLI, desktop, headless `droid exec`, cloud) spawned in fresh scoped sessions by a Workstream orchestrator." },
+      pipeline: { level: "native", note: "Long-horizon Workstreams (evolved from Missions) + scheduled/event Automations with milestone checkpoints and recovery." },
+      gates: { level: "native", note: "Droid Shield pre-commit secret scanning, AI code review, automated test runs, validation videos, and enterprise DLP/autonomy ceilings." },
+      target: { level: "native", note: "Structured GitHub/GitLab PRs complete with walkthroughs and validation videos, governed by Admin Console policies." },
+      probes: { level: "native", note: "Production incident investigation Droids, scheduled vulnerability/bug Automations, and enterprise audit telemetry." },
+    },
+  },
+  {
     id: "linear-code",
     name: "Linear (Code, Loops & Reviews)",
     shortName: "Linear Code",
@@ -357,13 +376,14 @@ const COMPARE_PRESETS: Array<{ label: string; ids: string[] }> = [
   { label: "StrongDM vs. Stripe", ids: ["strongdm", "stripe"] },
   { label: "Cloudflare Flue vs. Vercel eve", ids: ["cloudflare-astro", "vercel-eve"] },
   { label: "Uber vs. Shopify River", ids: ["uber-factory", "shopify-river"] },
+  { label: "Factory.com vs. ffimpl", ids: ["factory-com", "ffimpl"] },
   { label: "Linear Code vs. ffimpl", ids: ["linear-code", "ffimpl"] },
   { label: "Warp OFS vs. ffimpl", ids: ["warp-ofs", "ffimpl"] },
   { label: "Claude Ship vs. Symphony", ids: ["claude-ship", "openai-symphony"] },
 ];
 
 const CATEGORY_FILTERS: Array<{ id: "all" | SystemCategory; label: string }> = [
-  { id: "all", label: "All systems (16)" },
+  { id: "all", label: "All systems (17)" },
   { id: "autonomous", label: "Autonomous L4–L5" },
   { id: "ci-pr", label: "CI & PR Native" },
   { id: "fleet", label: "Multi-Repo / Fleet" },
