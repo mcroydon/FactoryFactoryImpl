@@ -65,6 +65,9 @@ export function buildAgentPrompt(input: WorkerInput): string {
         .join("\n")}`
     );
   }
+  if (input.config.instructions?.trim()) {
+    sections.push(`Worker Instructions:\n${input.config.instructions.trim()}`);
+  }
   sections.push(
     "Edit files directly in this working directory to satisfy the task. Do not modify files outside this repo."
   );

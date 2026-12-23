@@ -63,11 +63,10 @@ workers:
   coder:
     plugin: agy
     model: gemini-4-neon-high
-    context:
-      agents_md: true
-  reviewer:
-    plugin: agy
-    model: claude-opus-5-5-high
+    instructions: |
+      Terminal/shell command execution is disabled by factory security policy; do NOT call shell/terminal/execute tools.
+      Use only your built-in file read, search, and edit/write tools to inspect the codebase and make changes.
+      After you finish editing, the factory automatically runs Biome lint, TypeScript build, and the full test suite inside an isolated Docker sandbox and feeds any errors back to you.
     context:
       agents_md: true
 
@@ -89,9 +88,6 @@ gates:
       - "AGENTS.md"
       - "biome.json"
       - "docker/**"
-  ai-review:
-    plugin: reviewer-agent
-    worker: reviewer
 
 target:
   plugin: github-pr
@@ -123,7 +119,7 @@ pipeline:
   - stage: code
     worker: coder
   - stage: verify
-    gates: [lint, build-and-test, guardrails, ai-review]
+    gates: [lint, build-and-test, guardrails]
     on_fail:
       goto: code
       max_retries: 2

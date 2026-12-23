@@ -423,6 +423,15 @@ interface JsonRpcRequest {
  * ACP server) while mechanically enforcing workspace confinement, `trust.deny_paths`, and
  * `readOnly` scout boundaries in flight.
  */
+export function buildAcpPrompt(input: WorkerInput, allowTerminal: boolean): string {
+  const basePrompt = buildAgentPrompt(input);
+  const readOnly = Boolean(input.readOnly);
+  if (!readOnly && !allowTerminal) {
+    return `${basePrompt}\n\nNote: Terminal/shell command execution is disabled by factory policy; do not call terminal/execute tools. Use only file read, search, and edit/write tools — the factory automatically runs build, lint, and test verification gates after your edits.`;
+  }
+  return basePrompt;
+}
+
 export class AcpWorkerPlugin implements WorkerPlugin {
   readonly name: AcpPresetName;
 
@@ -441,11 +450,11 @@ export class AcpWorkerPlugin implements WorkerPlugin {
       );
     }
 
-    const prompt = buildAgentPrompt(input);
     const timeoutMs =
       typeof input.config.timeout_ms === "number" ? input.config.timeout_ms : 10 * 60 * 1000;
     const readOnly = Boolean(input.readOnly);
     const allowTerminal = input.config.allow_terminal === true && !readOnly;
+    const prompt = buildAcpPrompt(input, allowTerminal);
     const cmdSpec = resolveAcpCommand(this.name, input.config);
 
     const baseEnv: NodeJS.ProcessEnv =

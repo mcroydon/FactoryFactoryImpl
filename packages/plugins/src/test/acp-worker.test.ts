@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import { estimateCostUsd } from "@ffimpl/core";
 import {
   AcpWorkerPlugin,
+  buildAcpPrompt,
+  buildAgentPrompt,
   buildProviderReasoningFields,
   callLlmJson,
   CliAgentWorkerPlugin,
@@ -409,6 +411,39 @@ describe("@ffimpl/plugins (ACP — Agent Client Protocol worker & presets)", () 
     );
     assert.equal(badRo.allowed, false);
     assert.match(badRo.reason ?? "", /read-only/);
+
+    // Verify worker.instructions forwarding & automatic no-terminal ACP guidance
+    const sampleInput = {
+      workerId: "coder",
+      issue: { id: "GH-5", title: "Add tests", description: "Add boundary tests", status: "in_progress" as const },
+      workspace: { id: "ws-1", branch: "factory/gh-5", path: "/tmp/ws", isolated: true, changes: [] },
+      config: {
+        plugin: "agy",
+        model: "gemini-4-neon-high",
+        instructions: "Prefer minimal focused unit tests.",
+        skills: [],
+        tools: [],
+        mcp_servers: [],
+        agent_loop: "auto" as const,
+        max_turns: 8,
+      },
+      attempt: 1,
+      feedback: [],
+      skills: [],
+      priorNotes: [],
+    };
+    const cliPrompt = buildAgentPrompt(sampleInput);
+    assert.match(cliPrompt, /Worker Instructions:\nPrefer minimal focused unit tests\./);
+
+    const acpNoTerm = buildAcpPrompt(sampleInput, false);
+    assert.match(acpNoTerm, /Terminal\/shell command execution is disabled by factory policy/);
+    assert.match(acpNoTerm, /Prefer minimal focused unit tests\./);
+
+    const acpWithTerm = buildAcpPrompt(sampleInput, true);
+    assert.doesNotMatch(acpWithTerm, /Terminal\/shell command execution is disabled/);
+
+    const acpReadOnly = buildAcpPrompt({ ...sampleInput, readOnly: true }, false);
+    assert.doesNotMatch(acpReadOnly, /automatically runs build, lint, and test verification gates/);
   });
 
   it("executes a full stdio JSON-RPC ACP lifecycle (edit mode, readOnly scout mode, and transport: acp delegation)", async () => {

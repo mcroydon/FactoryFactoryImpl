@@ -3,7 +3,7 @@
 `FactoryFactoryImpl` ships two complementary self-hosting configurations:
 
 - **[`factory.yml`](../../factory.yml)** *(CI / Headless API)* — repo-root dogfood pipeline using **Claude Opus 5.6** (`anthropic/claude-opus-5-6`, `reasoning_effort: high`) for both `coding-agent` (`tool-loop`) and `llm-judge`, with `--network none --read-only` Docker sandboxing (`ffimpl-sandbox:node26`), Draft PR target, and GitHub Pages `http-health` probe. Executed by [`.github/workflows/factory-dogfood.yml`](../../.github/workflows/factory-dogfood.yml).
-- **[`factory.local.yml`](./factory.local.yml)** *(Local Mac · Antigravity CLI)* — uses your signed-in local **`agy`** CLI over native **ACP** (`agy acp`) with **Gemini Neon (High)** (`gemini-4-neon-high`) as coder and **Claude Opus 5.5 (High)** (`claude-opus-5-5-high`) as independent reviewer—zero extra API keys required—while Biome lint and build/test gates still execute inside `--network none --read-only` Docker.
+- **[`factory.local.yml`](./factory.local.yml)** *(Local Mac · Antigravity CLI)* — uses your signed-in local **`agy`** CLI over native **ACP** (`agy acp`) with **Gemini Neon (High)** (`gemini-4-neon-high`) as coder—zero extra API keys required—while Biome lint, TypeScript build/tests, and policy guardrails execute inside `--network none --read-only` Docker.
 - **[`docker/sandbox.Dockerfile`](../../docker/sandbox.Dockerfile)** — pre-baked Node 26 offline sandbox image (`ffimpl-sandbox:node26`) so `--network none --read-only` containers can run `npm run lint && npm run build && npm test` without internet access.
 
 ## Quick Local Dogfood Flow (Antigravity `agy` + Gemini Neon High)

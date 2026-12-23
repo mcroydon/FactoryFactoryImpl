@@ -1,6 +1,6 @@
 # Roadmap & Known Shortcomings
 
-`FactoryFactoryImpl` (`ffimpl`, currently `v0.5.2`) is a working reference engine and CLI being dogfooded on real repositories. This document tracks honest **known limitations today** alongside **completed milestones** and **planned next steps**—especially around stronger OS/container sandboxing for unattended and public-repo factories.
+`FactoryFactoryImpl` (`ffimpl`, currently `v0.5.3`) is a working reference engine and CLI being dogfooded on real repositories. This document tracks honest **known limitations today** alongside **completed milestones** and **planned next steps**—especially around stronger OS/container sandboxing for unattended and public-repo factories.
 
 ---
 
