@@ -1,4 +1,4 @@
-# Self-hosting dogfood workflow generated from examples/self-host/factory.yml
+# Self-hosting dogfood workflow running the root `factory.yml`
 # Triggered manually via workflow_dispatch (never unattended until explicitly scheduled).
 name: "Factory Dogfood (Manual)"
 
@@ -36,15 +36,20 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Build zero-network sandbox image (ffimpl-sandbox:node26)
+        if: ${{ inputs.dry_run_scout != true }}
+        run: docker build -f docker/sandbox.Dockerfile -t ffimpl-sandbox:node26 .
       - name: Run ffimpl dogfood (Draft PRs only)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          INPUT_DRY_RUN_SCOUT: ${{ inputs.dry_run_scout }}
+          INPUT_ISSUE: ${{ inputs.issue }}
         run: |
-          if [ "${{ inputs.dry_run_scout }}" = "true" ]; then
-            node packages/cli/dist/cli.js scout examples/self-host/factory.yml --dry-run
-          elif [ -n "${{ inputs.issue }}" ]; then
-            node packages/cli/dist/cli.js tick examples/self-host/factory.yml --issue "${{ inputs.issue }}" --record-cassette
+          if [ "$INPUT_DRY_RUN_SCOUT" = "true" ]; then
+            node packages/cli/dist/cli.js scout factory.yml --dry-run
+          elif [ -n "$INPUT_ISSUE" ]; then
+            node packages/cli/dist/cli.js tick factory.yml --issue "$INPUT_ISSUE" --record-cassette
           else
-            node packages/cli/dist/cli.js tick examples/self-host/factory.yml --record-cassette
+            node packages/cli/dist/cli.js tick factory.yml --record-cassette
           fi

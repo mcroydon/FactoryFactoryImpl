@@ -58,8 +58,13 @@ function validateBranchName(branch: string | undefined): string {
 }
 
 async function runGit(cwd: string, args: string[]): Promise<string> {
-  const extraEnv =
-    args[0] === "commit" || args[0] === "merge" ? await resolveGitIdentityEnv(cwd) : undefined;
+  const needsIdentity =
+    args[0] === "commit" ||
+    args[0] === "merge" ||
+    args[0] === "worktree" ||
+    args[0] === "checkout" ||
+    args[0] === "clone";
+  const extraEnv = needsIdentity ? await resolveGitIdentityEnv(cwd) : undefined;
   const stdout = await runSafeGit(cwd, args, { extraEnv });
   return stdout.trim();
 }

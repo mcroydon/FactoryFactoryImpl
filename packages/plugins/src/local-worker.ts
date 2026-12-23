@@ -1,7 +1,4 @@
-import { exec } from "node:child_process";
 import { promises as fs } from "node:fs";
-import path from "node:path";
-import { promisify } from "node:util";
 import {
   FileChange,
   PluginContext,
@@ -19,8 +16,6 @@ import {
 import { runAgentToolLoop } from "./agent-loop.js";
 import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 import { assertSafeWorkspacePath, collectAuthoritativeGitChanges } from "./workspace-security.js";
-
-const execAsync = promisify(exec);
 
 function computeLineStats(prev: string | undefined, next: string): { added: number; removed: number } {
   const prevLines = prev ? prev.split("\n") : [];

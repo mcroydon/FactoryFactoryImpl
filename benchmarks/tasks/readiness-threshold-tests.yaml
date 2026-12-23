@@ -1,0 +1,10 @@
+id: readiness-threshold-tests
+title: Add boundary unit tests for Agent Readiness level thresholds
+baseCommit: 73c4c2d137b7a99825b74d0b589bb5ee0872f8af
+labels: [benchmark, core, readiness]
+verifyCommand: npm run build --workspace=@ffimpl/core && npm run test --workspace=@ffimpl/core
+prompt: |
+  Add focused unit tests in `packages/core/src/test/readiness.test.ts` verifying every
+  boundary of `scoreToReadinessLevel()` (scores 0, 34, 35, 54, 55, 72, 73, 89, 90, 100)
+  and confirming `evaluateAgentReadiness()` keeps `@ffimpl/core` 100% browser-safe.
+  Do not weaken any existing assertions or touch protected governance files.

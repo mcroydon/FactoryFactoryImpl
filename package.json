@@ -11,6 +11,9 @@
   ],
   "scripts": {
     "build": "npm run build --workspace=@ffimpl/core && npm run build --workspace=@ffimpl/plugins && npm run build --workspace=@ffimpl/cli && npm run build --workspace=@ffimpl/ui",
+    "typecheck": "npm run build",
+    "lint": "biome lint packages apps",
+    "format": "biome format --write packages apps",
     "test": "npm run test --workspace=@ffimpl/core && npm run test --workspace=@ffimpl/plugins && npm run test --workspace=@ffimpl/cli",
     "ffimpl": "node packages/cli/dist/cli.js",
     "ui:dev": "npm run dev --workspace=@ffimpl/ui",
@@ -23,7 +26,8 @@
     "publish:packages": "npm run build && npm test && npm publish --workspace=@ffimpl/core --access public && npm publish --workspace=@ffimpl/plugins --access public && npm publish --workspace=@ffimpl/cli --access public"
   },
   "devDependencies": {
-    "typescript": "^7.0.2",
-    "@types/node": "^26.6.12"
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
   }
 }

@@ -36,21 +36,21 @@ interface ReadinessFlags {
 
 const PRESETS: Record<string, { label: string; flags: ReadinessFlags }> = {
   dogfood: {
-    label: "FactoryFactoryImpl (Live Dogfood · L4)",
+    label: "FactoryFactoryImpl (Live Dogfood · L5)",
     flags: {
       repoName: "factory-factory-impl",
-      agentsMd: false,
+      agentsMd: true,
       readme: true,
       roadmap: true,
       skillsOrCatalog: true,
       typedLang: true,
-      linter: false,
+      linter: true,
       lockfile: true,
       buildScript: true,
       ciWorkflow: true,
       tests: true,
-      independentGate: false,
-      benchmarks: false,
+      independentGate: true,
+      benchmarks: true,
       gitAndIgnore: true,
       containerDef: true,
       hardenedSandbox: true,
@@ -60,7 +60,7 @@ const PRESETS: Record<string, { label: string; flags: ReadinessFlags }> = {
       trustBoundaries: true,
       draftAndBudgets: true,
       supplyChain: true,
-      probes: false,
+      probes: true,
       durableState: true,
       cassettes: false,
     },
@@ -297,7 +297,7 @@ export function ReadinessScorer() {
 
   const terminalBlock = useMemo(() => {
     const lines = [
-      `$ npx @ffimpl/cli readiness .${activePreset === "dogfood" ? " --config examples/self-host/factory.yml" : ""}`,
+      `$ npx @ffimpl/cli readiness .`,
       "",
       `Agent Readiness: ${report.repoName} — ${report.overallScore}/100 (${report.level.tag} ${report.level.name})`,
       "",
@@ -308,7 +308,7 @@ export function ReadinessScorer() {
       }),
     ];
     return lines.join("\n");
-  }, [report, activePreset]);
+  }, [report]);
 
   const toggleFlag = (key: keyof Omit<ReadinessFlags, "repoName">) => {
     setActivePreset("custom");

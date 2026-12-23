@@ -34,7 +34,7 @@ import {
   parsePiJsonlOutput,
   shouldContainerizeCliWorker,
 } from "../cli-agent-worker.js";
-import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin, GitHubRepoPlugin } from "../github-plugin.js";
+import { GitHubIssuesBacklogPlugin, GitHubPullRequestTargetPlugin } from "../github-plugin.js";
 import { LinearBacklogPlugin } from "../linear-plugin.js";
 import { HoldoutSuiteGatePlugin, HumanGatePlugin } from "../local-gate.js";
 import { LocalGitRepoPlugin } from "../local-git.js";

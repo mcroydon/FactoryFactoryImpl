@@ -856,7 +856,9 @@ export class FactoryEngine {
     }
 
     const stageIndexByName = new Map<string, number>();
-    this.config.pipeline.forEach((s, i) => stageIndexByName.set(s.stage, i));
+    for (let i = 0; i < this.config.pipeline.length; i++) {
+      stageIndexByName.set(this.config.pipeline[i].stage, i);
+    }
 
     const retryCounts = new Map<string, number>();
     const feedback: FeedbackItem[] = initialFeedback ? [...initialFeedback] : [];

@@ -11,7 +11,6 @@ import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 import {
   collectWorkspaceContext,
   resolveProviderCredentials,
-  sanitizeRelativePath,
 } from "./llm-client.js";
 import { McpStdioClient } from "./mcp-client.js";
 import { assertSafeWorkspacePath } from "./workspace-security.js";

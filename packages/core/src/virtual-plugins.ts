@@ -11,7 +11,6 @@ import {
   SkillDocument,
   TargetPlugin,
   WorkerPlugin,
-  WorkspaceHandle,
 } from "./plugins.js";
 import { matchesProtectedPath } from "./security.js";
 

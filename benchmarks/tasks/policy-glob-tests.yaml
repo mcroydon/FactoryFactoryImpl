@@ -1,0 +1,10 @@
+id: policy-glob-tests
+title: Add edge-case unit tests for protected-path glob matching
+baseCommit: 73c4c2d137b7a99825b74d0b589bb5ee0872f8af
+labels: [benchmark, core, security]
+verifyCommand: npm run build --workspace=@ffimpl/core && npm run test --workspace=@ffimpl/core
+prompt: |
+  Add focused unit tests in `packages/core/src/test/engine.test.ts` covering nested
+  `deny_paths` / `protected_paths` glob patterns (including `.github/workflows/**`,
+  `docker/**`, and Windows backslash normalization) in `matchesProtectedPath()`.
+  Keep changes minimal and preserve all existing tests.

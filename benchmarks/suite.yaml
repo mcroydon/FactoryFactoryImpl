@@ -1,0 +1,11 @@
+# OFS-compatible SHA-pinned benchmark suite for FactoryFactoryImpl (`ffimpl bench`)
+#
+# Run side-by-side comparisons across harnesses and models:
+#   npm run ffimpl -- bench factory.yml --suite benchmarks/suite.yaml \
+#     --compare coding-agent,claude-code --models anthropic/claude-sonnet-4-5
+name: factoryfactory-core-smoke
+description: Deterministic unit-test and core-invariant benchmark tasks pinned to FactoryFactoryImpl v0.5.1.
+baseCommit: 73c4c2d137b7a99825b74d0b589bb5ee0872f8af
+tasks:
+  - tasks/readiness-threshold-tests.yaml
+  - tasks/policy-glob-tests.yaml

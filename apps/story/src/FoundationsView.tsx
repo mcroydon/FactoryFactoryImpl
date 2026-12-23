@@ -693,18 +693,18 @@ export function FoundationsView({
               showing both what passes and where gaps remain:
             </p>
             <div className="exec-dogfood-box">
-              <pre className="readiness-terminal exec-dogfood-pre">{`$ npx @ffimpl/cli readiness . --config examples/self-host/factory.yml
+              <pre className="readiness-terminal exec-dogfood-pre">{`$ npx @ffimpl/cli readiness .
 
-Agent Readiness: factory-factory-impl — 76/100 (L4 Governed Factory Ready)
+Agent Readiness: factory-factory-impl — 96/100 (L5 Autonomous Ready)
 
-  Agent Context & Docs                 ██████░░░░  60%  (3/4)
-  Style, Linting & Types               ██████░░░░  57%  (1/2)
+  Agent Context & Docs                 ██████████ 100%  (4/4)
+  Style, Linting & Types               ██████████ 100%  (2/2)
   Build System & CI                    ██████████ 100%  (3/3)
-  Testing & Independent Verification   █████░░░░░  50%  (1/3)
+  Testing & Independent Verification   ██████████ 100%  (3/3)
   Sandboxes & Dev Environment          ██████████ 100%  (3/3)
   Factory Pipeline & Feedback Loops    ██████████ 100%  (3/3)
   Security & Governance                ██████████ 100%  (3/3)
-  Observability & Replayability        ████░░░░░░  40%  (1/3)`}</pre>
+  Observability & Replayability        ███████░░░  70%  (2/3)`}</pre>
               {onGoToTools && (
                 <div className="exec-dogfood-foot">
                   <span>

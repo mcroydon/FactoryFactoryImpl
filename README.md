@@ -96,7 +96,7 @@ npm run ffimpl -- plan examples/cdk-example --trust-config
 | **Bonus 10** | `examples/10-dark-factory-twins` | `twins:`, `llm-judge`, async `ffimpl approve`, OTLP traces | StrongDM Dark Factory: Digital Twins + probabilistic satisfaction |
 | **Bonus 11** | `examples/11-external-plugins` | `plugins:` (`module:` ESM/npm + `command:` Python JSON-RPC 2.0) | Extending any of the 7 primitives without modifying core |
 | **Bonus CDK** | `examples/cdk-example` | `factory.ts` (`defineFactory(...)`) | CDK-style TypeScript authoring compiling to the same IR |
-| **Self-Host** | `examples/self-host` | Docker sandbox, `authorized_actors`, Draft PRs, cassette capture | Dogfooding `ffimpl` on `FactoryFactoryImpl` itself (`.github/workflows/factory-dogfood.yml`) |
+| **Self-Host** | `factory.yml` (repo root) | Pre-baked offline Docker sandbox, `authorized_actors`, Biome + `llm-judge`, Draft PRs, `http-health` probe | Dogfooding `ffimpl` on `FactoryFactoryImpl` itself (`.github/workflows/factory-dogfood.yml`) |
 
 ## Monorepo Layout
 
@@ -105,7 +105,7 @@ npm run ffimpl -- plan examples/cdk-example --trust-config
 - `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `readiness`, `plan`, `run`, `tick`, `watch`, `replay`, `export`, `conformance`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `serve`, `schema`).
 - `apps/ui` — React/Vite Control Plane UI (Kanban board, Approval Inbox, Git Diff + `browser-verify` Visual Gallery, Stage Waterfall Replay, Cassettes & Gate Regression Matrix, Blueprint, Benchmarks, Doctor & Config) compiled directly into `@ffimpl/cli`.
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
-- `docker/` — Hardened `agent.Dockerfile` (containerized CLI workers) and `server.Dockerfile` + `compose.server.yml` (non-root deployable `ffimpl serve` server with `/data` volume and `/healthz`).
+- `docker/` — Hardened `sandbox.Dockerfile` (pre-baked offline Node 26 dogfood sandbox), `agent.Dockerfile` (containerized CLI workers), and `server.Dockerfile` + `compose.server.yml` (non-root deployable `ffimpl serve` server with `/data` volume and `/healthz`).
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.
 
 ## Security & Public GitHub Repositories

@@ -1,4 +1,4 @@
-import { existsSync, promises as fs } from "node:fs";
+import { Dirent, existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import {
   evaluateAgentReadiness,
@@ -35,7 +35,7 @@ async function walkBoundedFiles(
 
   async function visit(dir: string, depth: number): Promise<void> {
     if (depth > maxDepth || results.length >= maxFiles) return;
-    let entries;
+    let entries: Dirent[];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
     } catch {

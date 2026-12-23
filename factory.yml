@@ -1,10 +1,12 @@
+# yaml-language-server: $schema=./schema/factory.schema.json
 # Self-hosting dogfood factory for FactoryFactoryImpl (`ffimpl`)
 #
 # Strict public-repo safety posture:
 #   - `authorized_actors: [mcroydon]` + `issue_policy: authorized-only`
 #   - `sandbox: docker` (`workspace_mode: clone` with `--separate-git-dir`, `--network none`, non-root UID)
+#   - Pre-baked `docker/sandbox.Dockerfile` image (`ffimpl-sandbox:node26`) so `npm run build && npm test && npm run lint` works offline
 #   - `draft: true`, `auto_merge: false`, `scout.mode: propose`
-#   - Protected `deny_paths` including `.github/workflows/**`, `factory.yml`, `AGENTS.md`, `SECURITY.md`
+#   - Protected `deny_paths` including `.github/workflows/**`, `factory.yml`, `AGENTS.md`, `SECURITY.md`, `docker/**`
 apiVersion: ffimpl/v1alpha1
 name: factoryfactory-dogfood
 description: Self-hosting software factory dogfooding FactoryFactoryImpl with hardened Draft PR guardrails
@@ -21,9 +23,10 @@ trust:
   deny_paths:
     - ".github/workflows/**"
     - "factory.yml"
-    - "examples/self-host/**"
     - "AGENTS.md"
     - "SECURITY.md"
+    - "biome.json"
+    - "docker/**"
     - ".git/**"
   scrub_host_env: true
 
@@ -39,6 +42,7 @@ backlog:
   plugin: github-issues
   repo: mcroydon/FactoryFactoryImpl
   labels: [factory:ready]
+  close_on_done: false
 
 repo:
   plugin: github
@@ -49,20 +53,26 @@ repo:
 sandbox:
   plugin: docker
   workspace_mode: clone
-  image: node:26-alpine
+  image: ffimpl-sandbox:node26
   network: none
   read_only: true
   cleanup: true
 
 workers:
   coder:
-    plugin: claude-code
-    model: claude-sonnet-4-5
+    plugin: coding-agent
+    model: anthropic/claude-sonnet-4-5
+    agent_loop: tool-loop
+    context:
+      agents_md: true
 
 gates:
+  lint:
+    plugin: shell
+    command: npm run lint
   build-and-test:
     plugin: shell
-    command: npm run build && npm test
+    command: mkdir -p .factory/tmp && TMPDIR="$PWD/.factory/tmp" npm run build && TMPDIR="$PWD/.factory/tmp" npm test; rc=$?; rm -rf .factory/tmp; exit $rc
   guardrails:
     plugin: policy
     max_diff_lines: 600
@@ -71,6 +81,19 @@ gates:
       - "factory.yml"
       - "SECURITY.md"
       - "AGENTS.md"
+      - "biome.json"
+      - "docker/**"
+  ai-judge:
+    plugin: llm-judge
+    model: anthropic/claude-sonnet-4-5
+    min_score: 0.85
+    rubric: |
+      Verify the change satisfies the issue with clean, minimal diffs and real tests.
+      Reject reward hacking, weakened tests, or any `node:*` import introduced into `packages/core/` (which must remain browser-safe).
+    criteria:
+      - "All changes directly address the issue scope without touching protected governance files"
+      - "packages/core remains 100% browser-safe with zero node:* imports"
+      - "New behavior or bug fixes include deterministic unit tests"
 
 target:
   plugin: github-pr
@@ -79,6 +102,16 @@ target:
   draft: true
   auto_merge: false
   environment: github
+
+probes:
+  story-site:
+    plugin: http-health
+    target: default
+    url: https://mcroydon.github.io/FactoryFactoryImpl/
+    on_failure:
+      action: open-issue
+      labels: [regression, auto-filed]
+      priority: high
 
 scout:
   worker: coder
@@ -92,7 +125,7 @@ pipeline:
   - stage: code
     worker: coder
   - stage: verify
-    gates: [build-and-test, guardrails]
+    gates: [lint, build-and-test, guardrails, ai-judge]
     on_fail:
       goto: code
       max_retries: 2

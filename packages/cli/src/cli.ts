@@ -5,7 +5,6 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
-  buildOtlpTracePayload,
   CassettePlayer,
   CassetteRecorder,
   computeRollingSpendUsd,
@@ -14,7 +13,6 @@ import {
   exportFactoryTarget,
   exportGraphToDot,
   exportGraphToMermaid,
-  exportOtlpTraces,
   ExportTarget,
   FactoryCloudEvent,
   FactoryConfig,

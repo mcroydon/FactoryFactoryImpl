@@ -1,7 +1,4 @@
-import { execFile, spawn } from "node:child_process";
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import {
   FileChange,
   PluginContext,
@@ -21,8 +18,6 @@ import {
 } from "./llm-proxy.js";
 import { AcpPresetName, AcpWorkerPlugin } from "./acp-worker.js";
 import { collectAuthoritativeGitChanges } from "./workspace-security.js";
-
-const execFileAsync = promisify(execFile);
 
 export type CliAgentPreset = "claude-code" | "codex" | "gemini-cli" | "pi" | "command-agent";
 
