@@ -18,6 +18,7 @@ import type {
   IssueDetail,
   IssueDiffResult,
   IssueVisualsResponse,
+  ReadinessReport,
 } from "./types";
 
 type NavView = "board" | "approvals" | "runs" | "cassettes" | "blueprint" | "benchmarks" | "config";
@@ -83,6 +84,7 @@ export function App() {
   const [snapshot, setSnapshot] = useState<FactorySnapshot | null>(null);
   const [issues, setIssues] = useState<BacklogIssue[]>([]);
   const [doctor, setDoctor] = useState<DoctorPayload | null>(null);
+  const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
   const [sseState, setSseState] = useState<"connecting" | "live" | "reconnecting">("connecting");
   const [toast, setToast] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
 
@@ -202,6 +204,7 @@ export function App() {
     setSelectedRunId("live");
     setRunEvents(null);
     setDoctor(null);
+    setReadiness(null);
     try {
       const [snap, bl, cas] = await Promise.all([
         api.getSnapshot(),
@@ -216,12 +219,16 @@ export function App() {
     }
   };
 
-  // Load doctor payload when opening Config & Doctor view
+  // Load doctor & readiness payloads when opening Config & Doctor view
   useEffect(() => {
     if (view === "config" && auth?.authenticated) {
       void api.getDoctor().then(setDoctor).catch(() => undefined);
+      void api
+        .getReadiness()
+        .then((res) => setReadiness(res.readiness))
+        .catch(() => setReadiness(null));
     }
-  }, [view, auth?.authenticated]);
+  }, [view, auth?.authenticated, currentFactoryId]);
 
   // Load saved run archive when selectedRunId changes
   useEffect(() => {
@@ -1046,6 +1053,58 @@ export function App() {
           {/* ─── DOCTOR & CONFIG VIEW ────────────────────────────────────────── */}
           {view === "config" && (
             <div className="stack">
+              <div className="panel">
+                <div className="panel-head">
+                  <span>Agent Readiness Scorecard (8 Pillars · L1–L5)</span>
+                  {readiness && (
+                    <span className={`badge ${readiness.overallScore >= 73 ? "ok" : readiness.overallScore >= 55 ? "warn" : "fail"}`}>
+                      {readiness.level.tag} {readiness.level.name} · {readiness.overallScore}/100
+                    </span>
+                  )}
+                </div>
+                {!readiness ? (
+                  <div className="empty-box">Computing repository Agent Readiness…</div>
+                ) : (
+                  <div style={{ padding: 12, display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div className="muted">{readiness.level.summary}</div>
+                    <div className="checks-grid" style={{ padding: 0 }}>
+                      {readiness.pillars.map((p) => (
+                        <div key={p.id} className="check-card">
+                          <div className="check-head">
+                            <strong>{p.name}</strong>
+                            <span className={`badge ${p.score >= 75 ? "ok" : p.score >= 50 ? "warn" : "fail"}`}>
+                              {p.score}% ({p.passed}/{p.total})
+                            </span>
+                          </div>
+                          <div className="meter" style={{ margin: "6px 0" }}>
+                            <div
+                              className={`meter-fill ${p.score >= 75 ? "ok" : p.score >= 50 ? "warn" : "fail"}`}
+                              style={{ width: `${p.score}%` }}
+                            />
+                          </div>
+                          <div className="mono-sm muted">
+                            {p.checks
+                              .filter((c) => !c.passed)
+                              .map((c) => `✗ ${c.label}`)
+                              .slice(0, 2)
+                              .join(" · ") || "✓ All checks passed"}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    {readiness.recommendations.length > 0 && (
+                      <div className="mono-sm muted">
+                        <strong>Top next steps:</strong>{" "}
+                        {readiness.recommendations
+                          .slice(0, 3)
+                          .map((r) => `${r.label}${r.autoFixable ? " [--fix]" : ""}`)
+                          .join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="panel">
                 <div className="panel-head">Environment & Doctor Checks</div>
                 {!doctor ? (

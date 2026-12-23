@@ -9,6 +9,7 @@ import {
   countRecentConsecutiveFailures,
   createCassettePluginRegistry,
   defineFactory,
+  evaluateAgentReadiness,
   exportFactoryTarget,
   exportGraphToDot,
   exportGraphToMermaid,
@@ -16,6 +17,7 @@ import {
   FactoryEngine,
   findDeniedPathViolation,
   formatBenchmarkMarkdown,
+  formatReadinessMarkdown,
   generateFactoryJsonSchema,
   matchesProtectedPath,
   MemoryStateStore,
@@ -1592,5 +1594,95 @@ scorers:
     assert.equal(cmp.rows.find((r) => r.gateId === "policy")?.status, "regression");
     assert.equal(cmp.rows.find((r) => r.gateId === "lint")?.status, "fixed");
     assert.equal(cmp.rows.find((r) => r.gateId === "browser-verify")?.status, "new_gate");
+  });
+
+  it("evaluates 8-pillar × 5-level Agent Readiness across bare and fully-hardened repos", () => {
+    const bare = evaluateAgentReadiness({
+      repoName: "bare-app",
+      files: ["index.js"],
+      hasGit: false,
+      factoryIgnoredInGitignore: false,
+      agentsMdLines: 0,
+      hasReadme: false,
+      hasRoadmap: false,
+      hasSkills: false,
+      hasCatalogInfo: false,
+      hasCiWorkflow: false,
+      ciPinsActionShas: false,
+      hasDependabotOrRenovate: false,
+      hasSecurityMd: false,
+      hasCodeowners: false,
+      hasContainerOrDevbox: false,
+      hasHoldoutDir: false,
+      hasBenchmarksSuite: false,
+      hasCassettes: false,
+      hasEventsLog: false,
+      factoryConfig: null,
+    });
+    assert.equal(bare.pillars.length, 8);
+    assert.equal(bare.overallScore, 0);
+    assert.equal(bare.level.tag, "L1");
+    assert.ok(bare.recommendations.some((r) => r.autoFixable && r.checkId === "doc.agents-md"));
+
+    const hardenedCfg = defineFactory({
+      name: "hardened-app",
+      state: { backend: "sqlite", path: ".factory/state.db" },
+      trust: { authorized_actors: ["alice"], deny_paths: [".github/workflows/**", "factory.yml"] },
+      budgets: { max_cost_usd_per_run: 5, max_cost_usd_per_day: 20 },
+      backlog: { plugin: "local-jsonl", path: "backlog.jsonl" },
+      repo: { plugin: "local-git", path: ".", default_branch: "main" },
+      sandbox: { plugin: "docker", image: "node:26-alpine", network: "none" },
+      workers: { coder: { plugin: "coding-agent", model: "mock-sonnet" } },
+      gates: {
+        tests: { plugin: "shell", command: "npm test" },
+        holdouts: { plugin: "holdout-suite", path: "./holdouts", hidden_from_workers: true },
+      },
+      target: { plugin: "local-release", path: "./releases" },
+      probes: { health: { plugin: "local-health", target: "default" } },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "verify", gates: ["tests", "holdouts"], on_fail: { goto: "code", max_retries: 2, feedback: true } },
+        { stage: "release", target: "default" },
+      ],
+      post_merge: [{ stage: "smoke", probe: "health" }],
+    });
+
+    const mature = evaluateAgentReadiness({
+      repoName: "hardened-app",
+      files: [
+        "tsconfig.json",
+        "eslint.config.mjs",
+        "package-lock.json",
+        "Dockerfile",
+        "tests/app.test.ts",
+      ],
+      packageScripts: { build: "tsc", test: "node --test", lint: "eslint ." },
+      hasGit: true,
+      factoryIgnoredInGitignore: true,
+      agentsMdLines: 25,
+      hasReadme: true,
+      hasRoadmap: true,
+      hasSkills: true,
+      hasCatalogInfo: true,
+      hasCiWorkflow: true,
+      ciPinsActionShas: true,
+      hasDependabotOrRenovate: true,
+      hasSecurityMd: true,
+      hasCodeowners: true,
+      hasContainerOrDevbox: true,
+      hasHoldoutDir: true,
+      hasBenchmarksSuite: true,
+      hasCassettes: true,
+      hasEventsLog: true,
+      factoryConfig: hardenedCfg,
+    });
+    assert.equal(mature.overallScore, 100);
+    assert.equal(mature.level.tag, "L5");
+    assert.equal(mature.recommendations.length, 0);
+
+    const md = formatReadinessMarkdown(mature);
+    assert.match(md, /Agent Readiness Report — hardened-app/);
+    assert.match(md, /100 \/ 100/);
+    assert.match(md, /L5 — Autonomous Ready/);
   });
 });

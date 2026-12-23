@@ -720,4 +720,47 @@ pipeline:
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("scores repository Agent Readiness via `ffimpl readiness`, scaffolds baseline files with `--fix`, and enforces `--min-score`", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-readiness-cli-"));
+    try {
+      await execFileAsync("git", ["init", "-b", "main"], { cwd: tmpDir });
+      await fs.writeFile(
+        path.join(tmpDir, "package.json"),
+        JSON.stringify({ name: "readiness-sample", scripts: { build: "tsc", test: "node --test" } }, null, 2),
+        "utf8"
+      );
+
+      // 1. Initial JSON score before --fix
+      const beforeRes = await runCli(["readiness", tmpDir, "--format", "json"]);
+      const before = JSON.parse(beforeRes.stdout) as {
+        repoName: string;
+        overallScore: number;
+        pillars: unknown[];
+        recommendations: Array<{ autoFixable: boolean }>;
+      };
+      assert.equal(before.repoName, "readiness-sample");
+      assert.equal(before.pillars.length, 8);
+      assert.ok(before.recommendations.some((r) => r.autoFixable));
+
+      // 2. Run --fix and verify AGENTS.md, ROADMAP.md, and .gitignore are scaffolded & score improves
+      const afterRes = await runCli(["readiness", tmpDir, "--fix", "--format", "json"]);
+      const after = JSON.parse(afterRes.stdout) as { overallScore: number };
+      assert.ok(after.overallScore > before.overallScore, `expected score to improve (${before.overallScore} -> ${after.overallScore})`);
+
+      const agentsMd = await fs.readFile(path.join(tmpDir, "AGENTS.md"), "utf8");
+      assert.match(agentsMd, /npm run build/);
+      const gitignore = await fs.readFile(path.join(tmpDir, ".gitignore"), "utf8");
+      assert.match(gitignore, /\.factory\//);
+      const roadmap = await fs.readFile(path.join(tmpDir, "ROADMAP.md"), "utf8");
+      assert.match(roadmap, /readiness-sample/);
+
+      // 3. Markdown output + --min-score failure gate
+      const mdRes = await runCli(["readiness", tmpDir, "--format", "markdown"]);
+      assert.match(mdRes.stdout, /# Agent Readiness Report — readiness-sample/);
+      await assert.rejects(() => runCli(["readiness", tmpDir, "--min-score", "99"]), /below required --min-score/i);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

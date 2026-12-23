@@ -2,6 +2,7 @@ export { loadFactoryConfig } from "./cli.js";
 export { loadOfsDirectory } from "./ofs-loader.js";
 export { runBenchmarkSuite, loadBenchmarkSuite } from "./bench-runner.js";
 export { scaffoldFactory, type InitOptions, type InitResult, type InitTemplate, type InitWorker } from "./init.js";
+export { inspectRepoReadiness, applyReadinessFixes, type InspectReadinessOptions, type ReadinessFixResult } from "./readiness.js";
 export { createFactoryUiApp, startFactoryUiServer, type FactoryUiServerOptions, type FactoryUiServerHandle } from "./ui-server.js";
 export {
   createMultiFactoryUiApp,

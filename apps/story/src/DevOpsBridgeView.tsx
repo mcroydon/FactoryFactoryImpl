@@ -231,7 +231,7 @@ OFS repo     (Open Factory Spec import)    ──┘`}</pre>
           <pre className="doc-code-block">{`# Bootstrap in any new or existing repo via npm:
 npm install -D @ffimpl/cli
 npx ffimpl init --template github   # or \`npx ffimpl init\` for local-only mode
-npx ffimpl doctor && npx ffimpl plan && npx ffimpl tick
+npx ffimpl doctor && npx ffimpl readiness && npx ffimpl plan && npx ffimpl tick
 
 # Land a reviewed Draft PR (marks ready, merges, cleans branch, runs post_merge on main):
 npx ffimpl merge <pr-or-issue>      # e.g. \`npx ffimpl merge 9\` or \`npx ffimpl merge GH-7\`

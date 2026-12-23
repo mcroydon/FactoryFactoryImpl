@@ -11,9 +11,10 @@ import {
   renderCompiledFactoryYaml,
 } from "@ffimpl/core";
 import { ControlPlanePreview } from "./ControlPlanePreview";
+import { ReadinessScorer } from "./ReadinessScorer";
 import { TopologyGraph } from "./TopologyGraph";
 
-type ToolTab = "converter" | "trace" | "preview";
+type ToolTab = "converter" | "trace" | "preview" | "readiness";
 
 const SAMPLE_OFS_YAML = `schemaVersion: v1alpha1
 name: acme-open-factory
@@ -541,6 +542,15 @@ export function ToolsView({ initialTab = "converter" }: ToolsViewProps) {
             >
               Control Plane UI Preview
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "readiness"}
+              className={`tools-tab-btn ${tab === "readiness" ? "active" : ""}`}
+              onClick={() => setTab("readiness")}
+            >
+              Agent Readiness Scorer
+            </button>
           </div>
         </header>
 
@@ -823,6 +833,8 @@ export function ToolsView({ initialTab = "converter" }: ToolsViewProps) {
           </div>
         )}
         {tab === "preview" && <ControlPlanePreview />}
+
+        {tab === "readiness" && <ReadinessScorer />}
       </div>
     </article>
   );

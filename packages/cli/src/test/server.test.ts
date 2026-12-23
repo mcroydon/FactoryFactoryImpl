@@ -1640,6 +1640,17 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
         const travRes = makeMockRes();
         await app.handleRequest(makeMockReq({ url: "/api/artifacts/ISS-1/..%2Fmanifest.json" }), travRes.res);
         assert.equal(travRes.getStatus(), 400);
+
+        // 5. GET /api/readiness returns live 8-pillar Agent Readiness scorecard
+        const rdRes = makeMockRes();
+        await app.handleRequest(makeMockReq({ url: "/api/readiness" }), rdRes.res);
+        assert.equal(rdRes.getStatus(), 200);
+        const rdData = rdRes.getJson() as {
+          readiness: { overallScore: number; pillars: unknown[]; level: { tag: string } };
+        };
+        assert.equal(rdData.readiness.pillars.length, 8);
+        assert.ok(rdData.readiness.overallScore >= 0 && rdData.readiness.overallScore <= 100);
+        assert.match(rdData.readiness.level.tag, /^L[1-5]$/);
       } finally {
         await app.dispose();
       }

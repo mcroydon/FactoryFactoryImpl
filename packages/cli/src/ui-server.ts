@@ -32,6 +32,7 @@ import {
 import { runBenchmarkSuite } from "./bench-runner.js";
 import { resolveIssueDiff } from "./git-diff.js";
 import { createLiveRunRecorder, sanitizeArtifactId, SavedIssueArtifact } from "./observability.js";
+import { inspectRepoReadiness } from "./readiness.js";
 import {
   CloudflareAccessConfig,
   createServerAuthenticator,
@@ -1531,6 +1532,20 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
       if (!session) return;
       try {
         json(res, 200, await runDoctorChecks(session.canMutate));
+      } catch (err) {
+        json(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/readiness") {
+      if (!(await requireReadAuth(req, res))) return;
+      try {
+        const { report } = await inspectRepoReadiness(options.baseDir, {
+          factoryConfig: options.config,
+          dataDir: factoryDir,
+        });
+        json(res, 200, { readiness: report });
       } catch (err) {
         json(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }

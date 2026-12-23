@@ -37,7 +37,7 @@ type StoryView =
   | { kind: "bridge" }
   | { kind: "security" }
   | { kind: "roadmap" }
-  | { kind: "tools"; tab?: "converter" | "trace" | "preview" };
+  | { kind: "tools"; tab?: "converter" | "trace" | "preview" | "readiness" };
 
 function loadInitialState(): {
   view: StoryView;
@@ -698,8 +698,8 @@ export function App() {
             setView({ kind: "security" });
             window.scrollTo({ top: 0, behavior: "smooth" });
           }}
-          onGoToTools={() => {
-            setView({ kind: "tools", tab: "preview" });
+          onGoToTools={(tab) => {
+            setView({ kind: "tools", tab: tab ?? "preview" });
             window.scrollTo({ top: 0, behavior: "smooth" });
           }}
         />

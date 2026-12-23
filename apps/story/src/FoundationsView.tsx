@@ -3,7 +3,7 @@ import { ArchitectureComparator } from "./ArchitectureComparator";
 interface FoundationsViewProps {
   onSelectChapter: (chapterIndex: number) => void;
   onGoToSecurity?: () => void;
-  onGoToTools?: () => void;
+  onGoToTools?: (tab?: "converter" | "trace" | "preview" | "readiness") => void;
 }
 
 type AccessKind = "open" | "spec" | "hosted" | "internal";
@@ -525,8 +525,8 @@ export function FoundationsView({
   onGoToSecurity,
   onGoToTools,
 }: FoundationsViewProps) {
-  const scrollToTechnical = () => {
-    const el = document.getElementById("technical-foundations");
+  const scrollToSection = (id: string) => {
+    const el = document.getElementById(id);
     el?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
@@ -540,14 +540,29 @@ export function FoundationsView({
             Software delivery is shifting from handcrafted, ticket-by-ticket enterprise IT toward
             governed, repeatable <strong>software factories</strong>—delivery systems that turn clear
             specifications into tested, reviewable software with measurable quality and cost controls.
-            Start with the 2-minute Executive Summary below, or jump straight to the technical
-            architecture and interactive walkthrough.
+            Start with the 2-minute Executive Summary below, or jump straight to the{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("universal-properties")}>
+              five universal properties
+            </button>
+            ,{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("eight-primitives")}>
+              eight primitives
+            </button>
+            ,{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("state-of-the-art")}>
+              state of the art
+            </button>
+            , or{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("architecture-comparator")}>
+              architecture comparator
+            </button>
+            .
           </p>
           <div className="doc-actions">
             <button type="button" className="doc-primary-btn" onClick={() => onSelectChapter(0)}>
               Start Interactive Walkthrough (Ch 01) →
             </button>
-            <button type="button" className="secondary-btn" onClick={scrollToTechnical}>
+            <button type="button" className="secondary-btn" onClick={() => scrollToSection("technical-foundations")}>
               Skip to Technical Deep Dive ↓
             </button>
           </div>
@@ -671,6 +686,44 @@ export function FoundationsView({
           </div>
 
           <div className="exec-subsection">
+            <h4>What Readiness Looks Like in Practice (Live Dogfood Snapshot)</h4>
+            <p className="exec-subnote">
+              Moving from L1 to L3–L4 starts with auditing your repository—not chasing a newer model.
+              Here is <code>ffimpl readiness</code> run honestly against this repository itself,
+              showing both what passes and where gaps remain:
+            </p>
+            <div className="exec-dogfood-box">
+              <pre className="readiness-terminal exec-dogfood-pre">{`$ npx @ffimpl/cli readiness . --config examples/self-host/factory.yml
+
+Agent Readiness: factory-factory-impl — 76/100 (L4 Governed Factory Ready)
+
+  Agent Context & Docs                 ██████░░░░  60%  (3/4)
+  Style, Linting & Types               ██████░░░░  57%  (1/2)
+  Build System & CI                    ██████████ 100%  (3/3)
+  Testing & Independent Verification   █████░░░░░  50%  (1/3)
+  Sandboxes & Dev Environment          ██████████ 100%  (3/3)
+  Factory Pipeline & Feedback Loops    ██████████ 100%  (3/3)
+  Security & Governance                ██████████ 100%  (3/3)
+  Observability & Replayability        ████░░░░░░  40%  (1/3)`}</pre>
+              {onGoToTools && (
+                <div className="exec-dogfood-foot">
+                  <span>
+                    Want to benchmark your own organization&apos;s repository right now? Toggle your
+                    current practices live in the browser—no install required.
+                  </span>
+                  <button
+                    type="button"
+                    className="doc-primary-btn"
+                    onClick={() => onGoToTools("readiness")}
+                  >
+                    Score Your Repo Interactively →
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="exec-subsection">
             <h4>Three Ground Rules for Transformation Leaders</h4>
             <div className="exec-principles-grid">
               {EXEC_PRINCIPLES.map((item, idx) => (
@@ -688,8 +741,16 @@ export function FoundationsView({
               <strong>How to explore this site without reading code</strong>
               <span>
                 Inspect how risk and human oversight work in <strong>Security</strong>, click through a
-                live operator dashboard in <strong>Tools → Control Plane Preview</strong>, or continue
-                below into the technical comparison of 16 real-world systems.
+                live operator dashboard in <strong>Tools → Control Plane Preview</strong>, or jump
+                straight to the{" "}
+                <button type="button" className="doc-inline-link" onClick={() => scrollToSection("state-of-the-art")}>
+                  16 real-world systems
+                </button>{" "}
+                and{" "}
+                <button type="button" className="doc-inline-link" onClick={() => scrollToSection("architecture-comparator")}>
+                  interactive architecture comparator
+                </button>{" "}
+                below.
               </span>
             </div>
             <div className="exec-signpost-actions">
@@ -699,11 +760,11 @@ export function FoundationsView({
                 </button>
               )}
               {onGoToTools && (
-                <button type="button" className="secondary-btn" onClick={onGoToTools}>
+                <button type="button" className="secondary-btn" onClick={() => onGoToTools("preview")}>
                   Operator UI Preview →
                 </button>
               )}
-              <button type="button" className="doc-primary-btn" onClick={scrollToTechnical}>
+              <button type="button" className="doc-primary-btn" onClick={() => scrollToSection("technical-foundations")}>
                 Technical Deep Dive ↓
               </button>
             </div>
@@ -714,7 +775,25 @@ export function FoundationsView({
           <span>TECHNICAL DEEP DIVE · ARCHITECTURE, PRIMITIVES &amp; BENCHMARKS</span>
         </div>
 
-        <section className="doc-section">
+        <nav className="foundations-toc" aria-label="Technical sections">
+          <button type="button" className="tools-mini-btn" onClick={() => scrollToSection("universal-properties")}>
+            1. Five Properties
+          </button>
+          <button type="button" className="tools-mini-btn" onClick={() => scrollToSection("engineering-layers")}>
+            2. Engineering Layers
+          </button>
+          <button type="button" className="tools-mini-btn" onClick={() => scrollToSection("eight-primitives")}>
+            3. Eight Primitives
+          </button>
+          <button type="button" className="tools-mini-btn" onClick={() => scrollToSection("state-of-the-art")}>
+            4. State of the Art (16)
+          </button>
+          <button type="button" className="tools-mini-btn" onClick={() => scrollToSection("architecture-comparator")}>
+            5. Architecture Comparator
+          </button>
+        </nav>
+
+        <section id="universal-properties" className="doc-section">
           <h3>1. Five universal properties</h3>
           <p className="doc-sub">
             Across different languages, team sizes, and autonomy levels, working software factories
@@ -734,7 +813,7 @@ export function FoundationsView({
           </ol>
         </section>
 
-        <section className="doc-section">
+        <section id="engineering-layers" className="doc-section">
           <h3>2. Prompt, harness, loop, and graph engineering</h3>
           <p className="doc-sub">
             Building a software factory shifts engineering effort up four layers. Each layer wraps the
@@ -779,7 +858,7 @@ export function FoundationsView({
           </div>
         </section>
 
-        <section className="doc-section">
+        <section id="eight-primitives" className="doc-section">
           <h3>3. Eight primitives in FactoryFactoryImpl</h3>
           <p className="doc-sub">
             Every primitive is backed by a swappable plugin interface (borrowed from Terraform&apos;s
@@ -823,11 +902,18 @@ export function FoundationsView({
           </div>
         </section>
 
-        <section className="doc-section">
+        <section id="state-of-the-art" className="doc-section">
           <h3>4. State of the art</h3>
           <p className="doc-sub">
-            See how sixteen real-world software factories combine these properties and primitives in
-            practice—labeled by whether you can run them yourself (open source, open spec, or
+            See how sixteen real-world software factories combine these{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("universal-properties")}>
+              properties
+            </button>{" "}
+            and{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("eight-primitives")}>
+              primitives
+            </button>{" "}
+            in practice—labeled by whether you can run them yourself (open source, open spec, or
             commercial) versus internal-only company systems documented via engineering blogs.
           </p>
 
@@ -872,11 +958,18 @@ export function FoundationsView({
           </div>
         </section>
 
-        <section className="doc-section">
+        <section id="architecture-comparator" className="doc-section">
           <h3>5. Interactive architecture comparator</h3>
           <p className="doc-sub">
-            Map all sixteen systems—plus <code>ffimpl</code>—onto the eight factory primitives above.
-            Filter by scope, availability (usable today vs. internal-only), or required native
+            Map{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("state-of-the-art")}>
+              all sixteen systems
+            </button>
+            —plus <code>ffimpl</code>—onto the{" "}
+            <button type="button" className="doc-inline-link" onClick={() => scrollToSection("eight-primitives")}>
+              eight factory primitives
+            </button>{" "}
+            above. Filter by scope, availability (usable today vs. internal-only), or required native
             primitives, inspect individual cells, or compare architectures side-by-side to see where
             they converge and where they intentionally diverge.
           </p>

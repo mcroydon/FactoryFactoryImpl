@@ -361,7 +361,7 @@ const ARCHITECTURES: ArchitectureProfile[] = [
     summary: "Unified declarative IR (`factory.yml`, `factory.ts`, or Open Factory Spec import) spanning all 8 primitives locally or in CI.",
     primitives: {
       backlog: { level: "native", note: "Pluggable ledger with dependency queues (JSONL, GitHub `Depends on #N`, Linear `blocks` + `AgentSession` streaming) + read-only `ffimpl scout`." },
-      repo: { level: "native", note: "Auto-loads AGENTS.md, SKILL.md, ROADMAP.md, and Backstage catalog-info.yaml." },
+      repo: { level: "native", note: "Auto-loads AGENTS.md, SKILL.md, ROADMAP.md, and catalog-info.yaml, plus 8-pillar `ffimpl readiness` scoring & `--fix`." },
       sandbox: { level: "native", note: "Per-issue git worktree or `--separate-git-dir` clone + Docker/Podman (`--network none` + Unix-socket LLM proxy & containerized MCP), `apple-container`, or remote microVMs." },
       workers: { level: "native", note: "Shell, LLM + stdio MCP loops, CLI harnesses (Claude/Codex/Gemini/Pi with exact USD cost), ACP (OpenCode/Goose/Copilot/Cursor/Gemini), and Teams." },
       pipeline: { level: "native", note: "Implicit DAG with bounded on_fail cycles, post_merge stages, SQLite/Postgres/HTTP state, DOT/Mermaid graphs, and `ffimpl export` (GHA/Compose/Temporal/CF Workflows)." },

@@ -10,6 +10,7 @@ import type {
   IssueDetail,
   IssueDiffResult,
   IssueVisualsResponse,
+  ReadinessReport,
   SchedulerStatus,
 } from "./types";
 
@@ -101,6 +102,7 @@ export const api = {
   getRunEvents: (runId: string) =>
     requestJson<{ runId: string; events: FactoryEvent[] }>(scoped(`/runs/${encodeURIComponent(runId)}`)),
   getDoctor: () => requestJson<DoctorPayload>(scoped("/doctor")),
+  getReadiness: () => requestJson<{ readiness: ReadinessReport }>(scoped("/readiness")),
 
   createIssue: (payload: {
     title: string;

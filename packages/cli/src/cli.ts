@@ -20,6 +20,7 @@ import {
   FactoryConfig,
   FactoryEngine,
   formatBenchmarkMarkdown,
+  formatReadinessMarkdown,
   generateFactoryJsonSchema,
   isOpenFactorySpecYaml,
   MemoryStateStore,
@@ -59,6 +60,7 @@ import { runBenchmarkSuite } from "./bench-runner.js";
 import { InitTemplate, InitWorker, scaffoldFactory } from "./init.js";
 import { createLiveRunRecorder } from "./observability.js";
 import { loadOfsDirectory } from "./ofs-loader.js";
+import { applyReadinessFixes, inspectRepoReadiness } from "./readiness.js";
 import { isLoopbackHost, resolveTrustProxyConfig } from "./server-auth.js";
 import { startFactoryUiServer } from "./ui-server.js";
 import { sanitizeFactoryRouteId, startMultiFactoryUiServer } from "./multi-server.js";
@@ -543,6 +545,8 @@ ${C.bold}Usage:${C.reset}
                                                              Deterministically replay a recorded cassette offline at $0 LLM cost
   ffimpl export     [path] --target github-actions|compose|temporal|cloudflare-workflows [--out file] [--no-schedule]
                                                              Transpile factory.yml into GitHub Actions, Compose, Temporal, or CF Workflows
+  ffimpl readiness  [path] [--config factory.yml] [--format table|markdown|json] [--fix] [--min-score N] [--out file]
+                                                             Score repository Agent Readiness across 8 pillars & 5 levels (L1-L5)
   ffimpl conformance <plugin|module|cmd> --kind <primitive> [--rpc] [--format table|markdown|json] [--trust-config]
                                                              Run 7-primitive contract & security conformance suite against a plugin
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
@@ -1139,6 +1143,83 @@ async function main(): Promise<void> {
         return;
       }
       throw err;
+    }
+    return;
+  }
+
+  if (cmd === "readiness") {
+    const targetPath = positional[0] ?? process.cwd();
+    const format = typeof flags.format === "string" ? flags.format.toLowerCase() : "table";
+    const doFix = Boolean(flags.fix);
+    const outFile = typeof flags.out === "string" ? flags.out : undefined;
+    const configPath = typeof flags.config === "string" ? flags.config : undefined;
+    const minScore =
+      typeof flags["min-score"] === "string" ? Number(flags["min-score"]) : undefined;
+
+    if (doFix) {
+      const fixRes = await applyReadinessFixes(targetPath);
+      if (format === "table") {
+        if (fixRes.created.length > 0) {
+          console.log(`${C.green}✓ Created:${C.reset} ${fixRes.created.join(", ")}`);
+        }
+        if (fixRes.updated.length > 0) {
+          console.log(`${C.cyan}↻ Updated:${C.reset} ${fixRes.updated.join(", ")}`);
+        }
+        if (fixRes.created.length === 0 && fixRes.updated.length === 0) {
+          console.log(`${C.dim}All auto-fixable baseline files already present.${C.reset}`);
+        }
+      }
+    }
+
+    const { report } = await inspectRepoReadiness(targetPath, { configPath });
+
+    let outputText: string;
+    if (format === "json") {
+      outputText = JSON.stringify(report, null, 2) + "\n";
+      if (!outFile) process.stdout.write(outputText);
+    } else if (format === "markdown" || format === "md") {
+      outputText = formatReadinessMarkdown(report);
+      if (!outFile) process.stdout.write(outputText);
+    } else {
+      const scoreColor =
+        report.overallScore >= 73 ? C.green : report.overallScore >= 55 ? C.yellow : C.red;
+      console.log(
+        `\n${C.bold}Agent Readiness:${C.reset} ${C.cyan}${report.repoName}${C.reset} — ${scoreColor}${C.bold}${report.overallScore}/100${C.reset} (${C.bold}${report.level.tag} ${report.level.name}${C.reset})\n`
+      );
+      console.log(`${C.dim}${report.level.summary}${C.reset}\n`);
+      for (const pillar of report.pillars) {
+        const filled = Math.round(pillar.score / 10);
+        const bar = `${"█".repeat(filled)}${"░".repeat(10 - filled)}`;
+        const pColor = pillar.score >= 75 ? C.green : pillar.score >= 50 ? C.yellow : C.red;
+        console.log(
+          `  ${pillar.name.padEnd(36)} ${pColor}${bar}${C.reset} ${String(pillar.score).padStart(3)}%  ${C.dim}(${pillar.passed}/${pillar.total})${C.reset}`
+        );
+      }
+      if (report.recommendations.length > 0) {
+        console.log(`\n${C.bold}Top Recommendations:${C.reset}`);
+        for (const rec of report.recommendations.slice(0, 6)) {
+          const fixBadge = rec.autoFixable ? ` ${C.cyan}[--fix]${C.reset}` : "";
+          console.log(`  • ${C.bold}${rec.label}${C.reset}${fixBadge} — ${rec.action}`);
+        }
+      }
+      console.log("");
+      outputText = formatReadinessMarkdown(report);
+    }
+
+    if (outFile) {
+      const resolvedOut = path.resolve(process.cwd(), outFile);
+      await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
+      await fs.writeFile(resolvedOut, outputText, "utf8");
+      if (format === "table") {
+        console.log(`${C.green}✓ Wrote readiness report:${C.reset} ${resolvedOut}\n`);
+      }
+    }
+
+    if (typeof minScore === "number" && Number.isFinite(minScore) && report.overallScore < minScore) {
+      console.error(
+        `Agent Readiness score ${report.overallScore}/100 is below required --min-score ${minScore}.`
+      );
+      process.exit(1);
     }
     return;
   }

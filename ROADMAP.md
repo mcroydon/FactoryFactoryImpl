@@ -1,6 +1,6 @@
 # Roadmap & Known Shortcomings
 
-`FactoryFactoryImpl` (`ffimpl`, currently `v0.5.0`) is a working reference engine and CLI being dogfooded on real repositories. This document tracks honest **known limitations today** alongside **completed milestones** and **planned next steps**—especially around stronger OS/container sandboxing for unattended and public-repo factories.
+`FactoryFactoryImpl` (`ffimpl`, currently `v0.5.1`) is a working reference engine and CLI being dogfooded on real repositories. This document tracks honest **known limitations today** alongside **completed milestones** and **planned next steps**—especially around stronger OS/container sandboxing for unattended and public-repo factories.
 
 ---
 
@@ -64,6 +64,7 @@ Progress made:
 - [x] **Native Linear `AgentSession` & `AgentActivity` streaming (`v0.4.1`):** `LinearAgentSessionClient`, `createLinearAgentEventBridge()`, and `POST /webhooks/linear` `AgentSessionEvent` support allow `ffimpl serve` to operate as a first-class assignable Linear Agent with live `thought`/`action`/`elicitation`/`response` streaming and verified `/approve` handling.
 - [x] **Cassette diffing & regression matrix in Control Plane UI (`v0.5.0`):** `GET /api/cassettes`, `POST /api/cassettes/:id/replay`, and the **Cassettes** view in `ffimpl ui` let operators re-evaluate current `factory.yml` gates against cached worker edits at $0 LLM cost with a side-by-side gate regression matrix (`PASS`, `REGRESSION`, `FIXED`, `NEW GATE`).
 - [x] **Visual / browser-preview verification gate (`plugin: browser-verify`, `v0.5.0`):** Starts an optional dev server (or Digital Twin), visits configured routes via Playwright, headless Chromium, or a custom `capture_command` (with loopback-only SSRF protection by default), checks HTTP status & console errors, computes optional baseline diff ratios, attaches PNG screenshots + manifests to `.factory/artifacts/<issueId>/browser-verify/`, renders thumbnails & lightbox previews in `ffimpl ui`, and appends a Visual Verification table to GitHub PRs.
+- [x] **Repository Agent Readiness scorecard (`ffimpl readiness` + `GET /api/readiness`):** Read-only 8-pillar × 5-level (`L1–L5`) repository readiness evaluator (`table`/`markdown`/`json`, CI `--min-score` gate, safe `--fix` scaffolding for `AGENTS.md`/`ROADMAP.md`/`.gitignore`, and Control Plane UI scorecard).
 
 Next up (post-`v0.5.0`):
 - [ ] **Remote multi-region worker pools & distributed OTel correlation:** Cross-runner trace stitching (`traceparent` propagation) and work-stealing queues for fleets spanning multiple CI/cloud regions.

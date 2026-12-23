@@ -303,3 +303,41 @@ export interface CassetteListItem {
   updatedAt: string;
   lastReplay?: CassetteReplayRecord | null;
 }
+
+export interface ReadinessPillarResult {
+  id: string;
+  name: string;
+  score: number;
+  passed: number;
+  total: number;
+  checks: Array<{
+    id: string;
+    label: string;
+    passed: boolean;
+    detail: string;
+    recommendation?: string;
+    autoFixable?: boolean;
+  }>;
+}
+
+export interface ReadinessReport {
+  repoName: string;
+  evaluatedAt: string;
+  overallScore: number;
+  level: {
+    level: number;
+    tag: string;
+    name: string;
+    summary: string;
+  };
+  passedChecks: number;
+  totalChecks: number;
+  pillars: ReadinessPillarResult[];
+  recommendations: Array<{
+    pillar: string;
+    checkId: string;
+    label: string;
+    action: string;
+    autoFixable: boolean;
+  }>;
+}

@@ -912,6 +912,7 @@ body,
   display: flex;
   flex-direction: column;
   gap: 14px;
+  scroll-margin-top: 76px;
 }
 
 .doc-section h3 {
@@ -3144,6 +3145,14 @@ body,
   font-size: 11px;
   letter-spacing: 0.08em;
   color: var(--muted);
+  scroll-margin-top: 76px;
+}
+
+.foundations-toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: -18px;
 }
 
 .exec-divider::before,
@@ -3340,6 +3349,220 @@ body,
   color: #cbd5e1;
 }
 
+/* ─── Agent Readiness Scorer & Live Dogfood Terminal Readout ─────────────── */
+.exec-dogfood-box {
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: #070c17;
+}
+
+.exec-dogfood-pre {
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+}
+
+.exec-dogfood-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  background: rgba(15, 23, 42, 0.9);
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  color: #cbd5e1;
+}
+
+.readiness-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.readiness-preset-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.readiness-preset-label {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.readiness-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.readiness-name-input {
+  background: #0b1120;
+  color: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  width: 190px;
+}
+
+.readiness-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px 14px;
+}
+
+.readiness-group h5 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-family: var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+}
+
+.readiness-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.readiness-check-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.8px;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+
+.readiness-check-label input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.readiness-fix-tag {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 4px;
+  padding: 0 5px;
+  margin-left: 4px;
+}
+
+.readiness-score-pill {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.readiness-score-pill.ok {
+  color: #4ade80;
+  background: rgba(74, 222, 128, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+}
+
+.readiness-score-pill.warn {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+.readiness-score-pill.fail {
+  color: #f87171;
+  background: rgba(248, 113, 113, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+
+.readiness-summary-box {
+  padding: 12px 14px 4px;
+}
+
+.readiness-summary-box strong {
+  font-size: 14px;
+  color: #f8fafc;
+}
+
+.readiness-summary-box p {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.readiness-terminal {
+  margin: 10px 14px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  background: #070c17;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: #e2e8f0;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.readiness-recs {
+  padding: 8px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.readiness-recs-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #f8fafc;
+}
+
+.readiness-recs-head code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #bae6fd;
+  background: #151e30;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.readiness-recs ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.3px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.readiness-all-pass {
+  margin: 0;
+  font-size: 12.5px;
+  color: #4ade80;
+}
+
 @media (max-width: 900px) {
   .doc-grid,
   .sec-stat-strip,
@@ -3347,7 +3570,8 @@ body,
   .sec-explorer-grid,
   .exec-proof-grid,
   .exec-principles-grid,
-  .roadmap-limits-grid {
+  .roadmap-limits-grid,
+  .readiness-grid {
     grid-template-columns: 1fr;
   }
 

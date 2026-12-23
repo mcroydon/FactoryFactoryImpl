@@ -11,4 +11,5 @@ export * from "./engine.js";
 export * from "./security.js";
 export * from "./cassette.js";
 export * from "./exporter.js";
+export * from "./readiness.js";
 export * from "./virtual-plugins.js";
