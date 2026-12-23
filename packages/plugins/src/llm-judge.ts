@@ -6,7 +6,7 @@ import {
   PluginContext,
   wrapUntrustedIssueInput,
 } from "@ffimpl/core";
-import { callLlmJson, isLiveModel } from "./llm-client.js";
+import { callLlmJson, isLiveModel, resolveReasoningEffort } from "./llm-client.js";
 import { assertSafeWorkspacePath } from "./workspace-security.js";
 
 function dynamicFence(content: string): string {
@@ -77,6 +77,7 @@ export class LlmJudgeGatePlugin implements GatePlugin {
         model: rawModel,
         baseUrl,
         maxTokens: 1024,
+        reasoningEffort: resolveReasoningEffort(input.config),
         system: [
           `You are an independent behavioral satisfaction judge inside a software factory.`,
           `Score the candidate changes strictly between 0.0 and 1.0 against the rubric, criteria, AGENTS.md, and ROADMAP.md constraints (if provided).`,

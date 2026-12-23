@@ -11,6 +11,7 @@ import {
   callLlmJson,
   collectWorkspaceContext,
   isLiveModel,
+  resolveReasoningEffort,
   sanitizeRelativePath,
 } from "./llm-client.js";
 import { runAgentToolLoop } from "./agent-loop.js";
@@ -192,6 +193,7 @@ export class CodingAgentWorkerPlugin implements WorkerPlugin {
       prompt,
       maxTokens: input.config.max_tokens ?? 2048,
       baseUrl,
+      reasoningEffort: resolveReasoningEffort(input.config),
     });
     const rawOutput = JSON.stringify(res.data);
     return {
@@ -331,6 +333,7 @@ export class CodingAgentWorkerPlugin implements WorkerPlugin {
       prompt,
       maxTokens: input.config.max_tokens ?? 4096,
       baseUrl,
+      reasoningEffort: resolveReasoningEffort(input.config),
     });
 
     const changes: FileChange[] = [];

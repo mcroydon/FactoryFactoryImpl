@@ -18,6 +18,7 @@ import { assertSafeWorkspacePath } from "./workspace-security.js";
 
 export type AcpPresetName =
   | "acp"
+  | "agy"
   | "opencode"
   | "goose"
   | "copilot"
@@ -37,6 +38,12 @@ export interface AcpPresetSpec {
 }
 
 export const ACP_PRESETS: Record<Exclude<AcpPresetName, "acp">, AcpPresetSpec> = {
+  agy: {
+    bin: "agy",
+    args: ["acp"],
+    description: "Google Antigravity CLI native ACP agent (Gemini 4 Neon/Carbon/Hydrogen & Claude)",
+    preserveEnvKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY"],
+  },
   opencode: {
     bin: "opencode",
     args: ["acp"],

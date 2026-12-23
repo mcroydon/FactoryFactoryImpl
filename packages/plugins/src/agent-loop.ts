@@ -9,8 +9,11 @@ import {
 } from "@ffimpl/core";
 import { runInWorkspaceSandbox } from "./docker-sandbox.js";
 import {
+  buildProviderReasoningFields,
   collectWorkspaceContext,
+  ReasoningEffortLevel,
   resolveProviderCredentials,
+  resolveReasoningEffort,
 } from "./llm-client.js";
 import { McpStdioClient } from "./mcp-client.js";
 import { assertSafeWorkspacePath } from "./workspace-security.js";
@@ -228,6 +231,8 @@ export async function runAgentToolLoop(
     let totalOutputTokens = 0;
     let finalSummary = "";
 
+    const reasoningEffort = resolveReasoningEffort(input.config);
+
     for (let turn = 1; turn <= maxTurns; turn++) {
       const turnRes = await callProviderTurn(
         creds.provider,
@@ -237,7 +242,8 @@ export async function runAgentToolLoop(
         system,
         messages,
         tools,
-        input.config.max_tokens ?? 4096
+        input.config.max_tokens ?? 4096,
+        reasoningEffort
       );
 
       totalInputTokens += turnRes.inputTokens;
@@ -322,9 +328,11 @@ async function callProviderTurn(
   system: string,
   messages: unknown[],
   tools: ToolSpec[],
-  maxTokens: number
+  maxTokens: number,
+  reasoningEffort?: ReasoningEffortLevel
 ): Promise<TurnResult> {
   if (provider === "anthropic") {
+    const reasoning = buildProviderReasoningFields("anthropic", reasoningEffort);
     const res = await fetch(endpoint, {
       method: "POST",
       headers: {
@@ -336,6 +344,7 @@ async function callProviderTurn(
         model: apiModel,
         max_tokens: maxTokens,
         system,
+        ...(reasoning.anthropicBody ?? {}),
         tools: tools.map((t) => ({
           name: t.name,
           description: t.description,
@@ -371,6 +380,7 @@ async function callProviderTurn(
   }
 
   if (provider === "gemini") {
+    const reasoning = buildProviderReasoningFields("gemini", reasoningEffort);
     const geminiHeaders: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) geminiHeaders["x-goog-api-key"] = apiKey;
     const res = await fetch(endpoint, {
@@ -379,6 +389,9 @@ async function callProviderTurn(
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
         contents: messages,
+        ...(reasoning.geminiGenerationConfig
+          ? { generationConfig: reasoning.geminiGenerationConfig }
+          : {}),
         tools: [
           {
             functionDeclarations: tools.map((t) => ({
@@ -423,6 +436,7 @@ async function callProviderTurn(
   }
 
   // OpenAI / OpenAI-compatible
+  const reasoning = buildProviderReasoningFields("openai", reasoningEffort);
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
@@ -432,6 +446,7 @@ async function callProviderTurn(
     body: JSON.stringify({
       model: apiModel,
       max_tokens: maxTokens,
+      ...(reasoning.openaiBody ?? {}),
       tools: tools.map((t) => ({
         type: "function",
         function: {

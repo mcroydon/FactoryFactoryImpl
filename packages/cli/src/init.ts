@@ -11,6 +11,7 @@ export type InitWorker =
   | "codex"
   | "gemini-cli"
   | "pi"
+  | "agy"
   | "opencode"
   | "goose"
   | "copilot"
@@ -89,7 +90,15 @@ function renderWorkerBlock(worker: InitWorker): string {
     return `workers:
   coder:
     plugin: coding-agent
-    model: mock-sonnet # Replace with anthropic/claude-sonnet-4-5, openai/gpt-4.1, or gemini/gemini-2.5-pro
+    model: mock-sonnet # Replace with anthropic/claude-opus-5-6, openai/gpt-4.1, or gemini/gemini-4-neon
+    context:
+      agents_md: true`;
+  }
+  if (worker === "agy") {
+    return `workers:
+  coder:
+    plugin: agy
+    model: gemini-4-neon-high # Run \`agy models\` for available models
     context:
       agents_md: true`;
   }
@@ -302,6 +311,8 @@ export async function scaffoldFactory(options: InitOptions): Promise<InitResult>
     worker = "gemini-cli";
   } else if (await hasBin("pi")) {
     worker = "pi";
+  } else if (await hasBin("agy")) {
+    worker = "agy";
   } else if (await hasBin("opencode")) {
     worker = "opencode";
   } else if (await hasBin("copilot")) {

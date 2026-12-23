@@ -23,6 +23,7 @@ trust:
   deny_paths:
     - ".github/workflows/**"
     - "factory.yml"
+    - "examples/self-host/**"
     - "AGENTS.md"
     - "SECURITY.md"
     - "biome.json"
@@ -61,7 +62,8 @@ sandbox:
 workers:
   coder:
     plugin: coding-agent
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-opus-5-6
+    reasoning_effort: high
     agent_loop: tool-loop
     context:
       agents_md: true
@@ -79,13 +81,15 @@ gates:
     protected_paths:
       - ".github/workflows/**"
       - "factory.yml"
+      - "examples/self-host/**"
       - "SECURITY.md"
       - "AGENTS.md"
       - "biome.json"
       - "docker/**"
   ai-judge:
     plugin: llm-judge
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-opus-5-6
+    reasoning_effort: high
     min_score: 0.85
     rubric: |
       Verify the change satisfies the issue with clean, minimal diffs and real tests.

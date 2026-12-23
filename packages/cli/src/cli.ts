@@ -859,6 +859,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
   const codexOk = await hasBinary("codex");
   const geminiOk = await hasBinary("gemini");
   const piOk = await hasBinary("pi");
+  const agyOk = await hasBinary("agy");
   const opencodeOk = await hasBinary("opencode");
   const copilotOk = await hasBinary("copilot");
   const cursorOk = await hasBinary("cursor-agent");
@@ -874,6 +875,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
     codexOk ? "codex" : null,
     geminiOk ? "gemini (CLI/ACP)" : null,
     piOk ? "pi" : null,
+    agyOk ? "agy (ACP)" : null,
     opencodeOk ? "opencode (ACP)" : null,
     copilotOk ? "copilot (ACP)" : null,
     cursorOk ? "cursor-agent (ACP)" : null,
@@ -927,7 +929,7 @@ async function runEnvironmentDoctor(targetDir: string): Promise<boolean> {
       detail:
         cliHarnesses.length > 0
           ? `detected: ${cliHarnesses.join(", ")}`
-          : "none found in PATH (claude, codex, gemini, pi, opencode, copilot, cursor-agent, goose)",
+          : "none found in PATH (claude, codex, gemini, pi, agy, opencode, copilot, cursor-agent, goose)",
     },
     {
       ok: apiKeys.length > 0,
@@ -997,6 +999,7 @@ async function main(): Promise<void> {
       "codex",
       "gemini-cli",
       "pi",
+      "agy",
       "opencode",
       "goose",
       "copilot",

@@ -130,6 +130,61 @@ const SENSITIVE_CONTEXT_FILE_RE =
   return { tree: allPaths, files, truncated };
 }
 
+export type ReasoningEffortLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export function resolveReasoningEffort(config: {
+  thinking_level?: unknown;
+  reasoning_effort?: unknown;
+}): ReasoningEffortLevel | undefined {
+  const raw = config.thinking_level ?? config.reasoning_effort;
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (
+    norm === "none" ||
+    norm === "low" ||
+    norm === "medium" ||
+    norm === "high" ||
+    norm === "xhigh" ||
+    norm === "max"
+  ) {
+    return norm;
+  }
+  return undefined;
+}
+
+export function buildProviderReasoningFields(
+  provider: "anthropic" | "openai" | "gemini",
+  effort?: ReasoningEffortLevel
+): {
+  anthropicBody?: Record<string, unknown>;
+  geminiGenerationConfig?: Record<string, unknown>;
+  openaiBody?: Record<string, unknown>;
+} {
+  if (!effort || effort === "none") return {};
+  if (provider === "gemini") {
+    const thinkingLevel = effort === "max" ? "xhigh" : effort;
+    return {
+      geminiGenerationConfig: {
+        thinkingConfig: { thinkingLevel },
+      },
+    };
+  }
+  if (provider === "anthropic") {
+    const mapped = effort === "xhigh" ? "max" : effort;
+    return {
+      anthropicBody: {
+        output_config: { effort: mapped },
+      },
+    };
+  }
+  const openaiEffort = effort === "xhigh" || effort === "max" ? "high" : effort;
+  return {
+    openaiBody: {
+      reasoning_effort: openaiEffort,
+    },
+  };
+}
+
 export interface LlmCallOptions {
   model: string;
   system: string;
@@ -137,6 +192,7 @@ export interface LlmCallOptions {
   maxTokens?: number;
   baseUrl?: string;
   apiKey?: string;
+  reasoningEffort?: ReasoningEffortLevel;
 }
 
 export interface LlmJsonResponse<T> {
@@ -285,6 +341,7 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
   let outputTokens = 0;
 
   if (creds.provider === "anthropic") {
+    const reasoning = buildProviderReasoningFields("anthropic", options.reasoningEffort);
     const res = await fetch(creds.endpoint, {
       method: "POST",
       headers: {
@@ -296,6 +353,7 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
         model: creds.apiModel,
         max_tokens: options.maxTokens ?? 4096,
         system: options.system,
+        ...(reasoning.anthropicBody ?? {}),
         messages: [{ role: "user", content: options.prompt }],
       }),
     });
@@ -310,6 +368,7 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
     inputTokens = json.usage?.input_tokens ?? 0;
     outputTokens = json.usage?.output_tokens ?? 0;
   } else if (creds.provider === "gemini") {
+    const reasoning = buildProviderReasoningFields("gemini", options.reasoningEffort);
     const geminiHeaders: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) geminiHeaders["x-goog-api-key"] = apiKey;
     const res = await fetch(creds.endpoint, {
@@ -321,6 +380,7 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
         generationConfig: {
           responseMimeType: "application/json",
           ...(options.maxTokens ? { maxOutputTokens: options.maxTokens } : {}),
+          ...(reasoning.geminiGenerationConfig ?? {}),
         },
       }),
     });
@@ -335,6 +395,7 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
     inputTokens = json.usageMetadata?.promptTokenCount ?? 0;
     outputTokens = json.usageMetadata?.candidatesTokenCount ?? 0;
   } else {
+    const reasoning = buildProviderReasoningFields("openai", options.reasoningEffort);
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (apiKey) headers.authorization = `Bearer ${apiKey}`;
 
@@ -345,6 +406,7 @@ export async function callLlmJson<T>(options: LlmCallOptions): Promise<LlmJsonRe
         model: creds.apiModel,
         response_format: { type: "json_object" },
         ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+        ...(reasoning.openaiBody ?? {}),
         messages: [
           { role: "system", content: options.system },
           { role: "user", content: options.prompt },

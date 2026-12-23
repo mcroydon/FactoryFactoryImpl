@@ -63,6 +63,7 @@ export function createDefaultPluginRegistry(): PluginRegistry {
   registry.registerWorker(new CliAgentWorkerPlugin("pi"));
   registry.registerWorker(new CliAgentWorkerPlugin("command-agent"));
   registry.registerWorker(new AcpWorkerPlugin("acp"));
+  registry.registerWorker(new AcpWorkerPlugin("agy"));
   registry.registerWorker(new AcpWorkerPlugin("opencode"));
   registry.registerWorker(new AcpWorkerPlugin("goose"));
   registry.registerWorker(new AcpWorkerPlugin("copilot"));

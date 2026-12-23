@@ -155,7 +155,7 @@ export function RoadmapView({ onGoToFoundations, onGoToSecurity }: RoadmapViewPr
 
           <div className="sec-stat-strip">
             <div className="sec-stat-card">
-              <span className="sec-stat-val">v0.5.1</span>
+              <span className="sec-stat-val">v0.5.2</span>
               <span className="sec-stat-lbl">Current Reference Release</span>
             </div>
             <div className="sec-stat-card">

@@ -1,0 +1,132 @@
+# yaml-language-server: $schema=../../schema/factory.schema.json
+# Local Mac self-hosting dogfood factory using Antigravity CLI (`agy` · native ACP)
+# with Gemini Neon (High) as coder and Claude Opus 5.5 (High) as independent reviewer.
+#
+# Uses your signed-in local `agy` session (zero extra API keys), while Biome lint and
+# build/test gates still execute inside the offline `--network none --read-only` Docker sandbox.
+apiVersion: ffimpl/v1alpha1
+name: factoryfactory-dogfood-local
+description: Local dogfood factory using Antigravity CLI (Gemini Neon High) with offline Docker verification gates
+
+state:
+  backend: sqlite
+  path: .factory/state.db
+
+trust:
+  authorized_actors: [mcroydon]
+  allowed_associations: [OWNER, MEMBER, COLLABORATOR]
+  issue_policy: authorized-only
+  require_approver_match: true
+  deny_paths:
+    - ".github/workflows/**"
+    - "factory.yml"
+    - "examples/self-host/**"
+    - "AGENTS.md"
+    - "SECURITY.md"
+    - "biome.json"
+    - "docker/**"
+    - ".git/**"
+  scrub_host_env: true
+
+budgets:
+  max_tokens_per_run: 120000
+  max_cost_usd_per_run: 5.00
+  max_cost_usd_per_day: 15.00
+  max_consecutive_failures: 2
+  max_wall_time_ms: 900000
+  max_files_changed: 20
+
+backlog:
+  plugin: github-issues
+  repo: mcroydon/FactoryFactoryImpl
+  labels: [factory:ready]
+  close_on_done: false
+
+repo:
+  plugin: github
+  repo: mcroydon/FactoryFactoryImpl
+  default_branch: main
+  push_branch: true
+
+sandbox:
+  plugin: docker
+  workspace_mode: clone
+  image: ffimpl-sandbox:node26
+  network: none
+  read_only: true
+  # Run `agy` ACP worker on host using signed-in Antigravity credentials (mediated by ACP deny_paths),
+  # while shell gates (`lint`, `build-and-test`) still execute inside `--network none` Docker.
+  containerize_workers: false
+  cleanup: true
+
+workers:
+  coder:
+    plugin: agy
+    model: gemini-4-neon-high
+    context:
+      agents_md: true
+  reviewer:
+    plugin: agy
+    model: claude-opus-5-5-high
+    context:
+      agents_md: true
+
+gates:
+  lint:
+    plugin: shell
+    command: npm run lint
+  build-and-test:
+    plugin: shell
+    command: mkdir -p .factory/tmp && TMPDIR="$PWD/.factory/tmp" npm run build && TMPDIR="$PWD/.factory/tmp" npm test; rc=$?; rm -rf .factory/tmp; exit $rc
+  guardrails:
+    plugin: policy
+    max_diff_lines: 600
+    protected_paths:
+      - ".github/workflows/**"
+      - "factory.yml"
+      - "examples/self-host/**"
+      - "SECURITY.md"
+      - "AGENTS.md"
+      - "biome.json"
+      - "docker/**"
+  ai-review:
+    plugin: reviewer-agent
+    worker: reviewer
+
+target:
+  plugin: github-pr
+  repo: mcroydon/FactoryFactoryImpl
+  base: main
+  draft: true
+  auto_merge: false
+  environment: github
+
+probes:
+  story-site:
+    plugin: http-health
+    target: default
+    url: https://mcroydon.github.io/FactoryFactoryImpl/
+    on_failure:
+      action: open-issue
+      labels: [regression, auto-filed]
+      priority: high
+
+scout:
+  worker: coder
+  sources: [ROADMAP.md, README.md, SECURITY.md]
+  mode: propose
+  proposal_labels: [factory:proposed]
+  max_open_proposals: 3
+  cooldown_minutes: 120
+
+pipeline:
+  - stage: code
+    worker: coder
+  - stage: verify
+    gates: [lint, build-and-test, guardrails, ai-review]
+    on_fail:
+      goto: code
+      max_retries: 2
+      feedback: true
+  - stage: open-pr
+    target: default

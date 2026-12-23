@@ -474,8 +474,8 @@ pipeline:
     }
   });
 
-  it("scaffolds native ACP workers (opencode, copilot, goose, cursor, gemini-acp, acp)", async () => {
-    for (const worker of ["opencode", "copilot", "goose", "cursor", "gemini-acp", "acp"] as const) {
+  it("scaffolds native ACP workers (agy, opencode, copilot, goose, cursor, gemini-acp, acp)", async () => {
+    for (const worker of ["agy", "opencode", "copilot", "goose", "cursor", "gemini-acp", "acp"] as const) {
       const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), `ffimpl-init-${worker}-`));
       try {
         const res = await scaffoldFactory({ dir: tmpDir, template: "local", worker });

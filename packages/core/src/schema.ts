@@ -95,12 +95,23 @@ export const WorkerContextSchema = z
   })
   .default({ agents_md: true, catalog_info: false });
 
+export const ReasoningEffortSchema = z.enum([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const WorkerConfigSchema = z
   .object({
     plugin: z
       .string()
       .min(1)
-      .describe("Worker provider (e.g. shell, coding-agent, planner-agent, reviewer-agent, llm-agent, rpc)"),
+      .describe("Worker provider (e.g. shell, coding-agent, planner-agent, reviewer-agent, llm-agent, agy, acp, rpc)"),
     role: z.enum(["deterministic", "planner", "coder", "reviewer", "releaser", "custom"]).optional(),
     command: z.string().optional().describe("Shell command for deterministic/script workers, or binary override for CLI/ACP workers"),
     transport: z
@@ -111,7 +122,9 @@ export const WorkerConfigSchema = z
       .boolean()
       .optional()
       .describe("ACP workers: allow agent terminal/execute permission requests (default false)"),
-    model: z.string().optional().describe("Model identifier (e.g. mock-sonnet, anthropic/claude-sonnet-4, openai/gpt-4.1)"),
+    model: z.string().optional().describe("Model identifier (e.g. mock-sonnet, anthropic/claude-opus-5-6, gemini/gemini-4-neon, gemini-4-neon-high)"),
+    reasoning_effort: ReasoningEffortSchema.optional().describe("Reasoning / thinking effort level for supported models (none, low, medium, high, xhigh, max)"),
+    thinking_level: ReasoningEffortSchema.optional().describe("Alias for reasoning_effort (maps to Gemini thinkingConfig.thinkingLevel)"),
     instructions: z.string().optional().describe("Inline instructions or path to a prompt file"),
     skills: z.array(z.string()).default([]).describe("Paths to AAIF SKILL.md files attached to this worker"),
     tools: z.array(z.string()).default([]).describe("MCP tool URIs or built-in tool allowlist"),
@@ -167,6 +180,8 @@ export const GateConfigSchema = z
     slack_webhook: z.string().optional().describe("Human gate: optional Slack incoming webhook URL for approval alerts"),
     worker: z.string().optional().describe("Optional evaluator worker ID (for independent AI review gates)"),
     model: z.string().optional().describe("Model identifier for llm-judge rubric evaluation"),
+    reasoning_effort: ReasoningEffortSchema.optional().describe("Reasoning / thinking effort level for llm-judge (none, low, medium, high, xhigh, max)"),
+    thinking_level: ReasoningEffortSchema.optional().describe("Alias for reasoning_effort on llm-judge (maps to Gemini thinkingConfig.thinkingLevel)"),
     base_url: z.string().optional().describe("Optional custom API base URL for llm-judge"),
     rubric: z.string().optional().describe("Natural-language rubric for llm-judge"),
     criteria: z.array(z.string()).optional().describe("Explicit behavioral acceptance criteria scored by llm-judge"),
@@ -671,6 +686,8 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
             transport: { type: "string", enum: ["cli", "acp"] },
             allow_terminal: { type: "boolean", default: false },
             model: { type: "string" },
+            reasoning_effort: { type: "string", enum: ["none", "low", "medium", "high", "xhigh", "max"] },
+            thinking_level: { type: "string", enum: ["none", "low", "medium", "high", "xhigh", "max"] },
             base_url: { type: "string", description: "Optional custom LLM API base URL (Ollama, OpenRouter, LiteLLM)" },
             instructions: { type: "string" },
             skills: { type: "array", items: { type: "string" } },
@@ -720,6 +737,9 @@ export function generateFactoryJsonSchema(): Record<string, unknown> {
             max_tokens_per_issue: { type: "integer", minimum: 1 },
             mode: { type: "string", enum: ["required", "auto"] },
             worker: { type: "string" },
+            model: { type: "string" },
+            reasoning_effort: { type: "string", enum: ["none", "low", "medium", "high", "xhigh", "max"] },
+            thinking_level: { type: "string", enum: ["none", "low", "medium", "high", "xhigh", "max"] },
           },
           additionalProperties: true,
         },
