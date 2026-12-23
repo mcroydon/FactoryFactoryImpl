@@ -12,6 +12,7 @@ import {
 } from "../github-app-auth.js";
 import { isRemoteSandbox, runInRemoteSandbox } from "../remote-sandbox.js";
 import { HttpStateStore, type PgQueryable, PostgresStateStore } from "../remote-state.js";
+import { SqliteStateStore } from "../sqlite-state.js";
 
 describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sandbox, GitHub App Auth)", () => {
   it("persists state and enforces atomic leases in PostgresStateStore", async () => {
@@ -320,6 +321,130 @@ describe("@ffimpl/plugins (Tier 2: Postgres/HTTP StateStore, Remote MicroVM Sand
       assert.equal(fetchCount, 1, "expected second call to hit in-memory cache");
     } finally {
       clearGitHubAppTokenCache();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("maintains StateStore parity for pendingReviews, commitSha approvals, and security state across SQLite, Postgres, and HTTP", async () => {
+    const samplePending = {
+      issueId: "GH-9",
+      workspaceId: "ws-gh-9",
+      branch: "factory/gh-9",
+      workspacePath: "/tmp/ws-gh-9",
+      isolated: true,
+      workspaceMode: "clone" as const,
+      baseCommitSha: "abc1234",
+      stageIndex: 2,
+      gateId: "approval",
+      pausedAt: new Date().toISOString(),
+    };
+
+    // 1. SqliteStateStore: commitSha approvals + pendingReviews roundtrip
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-sqlite-parity-"));
+    const sqliteStore = new SqliteStateStore(path.join(tmp, "state.db"));
+    try {
+      await sqliteStore.recordApproval("dogfood", {
+        issueId: "GH-9",
+        gateId: "approval",
+        approvedBy: "mcroydon",
+        approvedAt: new Date().toISOString(),
+        note: "LGTM",
+        commitSha: "deadbeef1234",
+      });
+      await sqliteStore.savePendingReview("dogfood", samplePending);
+
+      const loaded = await sqliteStore.load("dogfood");
+      assert.equal(loaded.approvals[0].commitSha, "deadbeef1234");
+      assert.equal(loaded.pendingReviews?.["GH-9"]?.branch, "factory/gh-9");
+      const got = await sqliteStore.getPendingReview("dogfood", "GH-9");
+      assert.equal(got?.baseCommitSha, "abc1234");
+
+      await sqliteStore.clearPendingReview("dogfood", "GH-9");
+      assert.equal(await sqliteStore.getPendingReview("dogfood", "GH-9"), undefined);
+    } finally {
+      sqliteStore.close();
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
+
+    // 2. PostgresStateStore: pendingReviews roundtrip
+    const pgStateRows = new Map<string, string>();
+    const mockPg: PgQueryable = {
+      async query<R = Record<string, unknown>>(text: string, params: unknown[] = []) {
+        const sql = text.replace(/\s+/g, " ").trim();
+        if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK" || sql.startsWith("CREATE TABLE")) {
+          return { rows: [] as R[] };
+        }
+        if (sql.startsWith("SELECT state_json FROM")) {
+          const val = pgStateRows.get(String(params[0]));
+          return { rows: (val ? [{ state_json: JSON.parse(val) }] : []) as R[] };
+        }
+        if (sql.startsWith("INSERT INTO") && sql.includes("state_json")) {
+          pgStateRows.set(String(params[0]), String(params[1]));
+          return { rows: [] as R[] };
+        }
+        return { rows: [] as R[] };
+      },
+    };
+    const pgStore = new PostgresStateStore({ connectionString: "postgres://mock/db", client: mockPg });
+    await pgStore.savePendingReview("dogfood", samplePending);
+    assert.equal((await pgStore.getPendingReview("dogfood", "GH-9"))?.branch, "factory/gh-9");
+    await pgStore.clearPendingReview("dogfood", "GH-9");
+    assert.equal(await pgStore.getPendingReview("dogfood", "GH-9"), undefined);
+
+    // 3. HttpStateStore: pendingReviews, revokedSessions, webhookDeliveries
+    const origFetch = globalThis.fetch;
+    const httpPending = new Map<string, unknown>();
+    const httpRevoked = new Set<string>();
+    const httpDeliveries = new Set<string>();
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (url.pathname.includes("/pending-reviews/")) {
+        const id = decodeURIComponent(url.pathname.split("/pending-reviews/")[1]);
+        if (method === "PUT") {
+          httpPending.set(id, body);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (method === "GET") {
+          return new Response(JSON.stringify({ record: httpPending.get(id) ?? null }), { status: 200 });
+        }
+        if (method === "DELETE") {
+          httpPending.delete(id);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+      }
+      if (url.pathname.endsWith("/revoked-sessions") && method === "POST") {
+        httpRevoked.add(String(body.jti));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.pathname.includes("/revoked-sessions/") && method === "GET") {
+        const jti = decodeURIComponent(url.pathname.split("/revoked-sessions/")[1]);
+        return new Response(JSON.stringify({ revoked: httpRevoked.has(jti) }), { status: 200 });
+      }
+      if (url.pathname.endsWith("/webhook-deliveries") && method === "POST") {
+        const did = String(body.deliveryId);
+        const isNew = !httpDeliveries.has(did);
+        httpDeliveries.add(did);
+        return new Response(JSON.stringify({ recorded: isNew }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const httpStore = new HttpStateStore({ baseUrl: "https://state.example.workers.dev", token: "tok" });
+      await httpStore.savePendingReview("dogfood", samplePending);
+      assert.equal((await httpStore.getPendingReview("dogfood", "GH-9"))?.branch, "factory/gh-9");
+      await httpStore.clearPendingReview("dogfood", "GH-9");
+      assert.equal(await httpStore.getPendingReview("dogfood", "GH-9"), undefined);
+
+      await httpStore.revokeSession("dogfood", "jti-1", Math.floor(Date.now() / 1000) + 60);
+      assert.equal(await httpStore.isSessionRevoked("dogfood", "jti-1"), true);
+      assert.equal(await httpStore.isSessionRevoked("dogfood", "jti-other"), false);
+
+      assert.equal(await httpStore.recordWebhookDelivery("dogfood", "del-1", 60_000), true);
+      assert.equal(await httpStore.recordWebhookDelivery("dogfood", "del-1", 60_000), false);
+    } finally {
       globalThis.fetch = origFetch;
     }
   });

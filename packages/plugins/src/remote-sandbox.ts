@@ -157,6 +157,8 @@ export async function runInRemoteSandbox(
     files,
   };
 
+  const traceparent = extraEnv.TRACEPARENT ?? process.env.TRACEPARENT;
+  const tracestate = extraEnv.TRACESTATE ?? process.env.TRACESTATE;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), effectiveTimeout + 5000);
   try {
@@ -166,6 +168,8 @@ export async function runInRemoteSandbox(
         "content-type": "application/json",
         accept: "application/json",
         ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(traceparent ? { traceparent } : {}),
+        ...(tracestate ? { tracestate } : {}),
         "x-ffimpl-sandbox-provider": sandbox.plugin,
       },
       body: JSON.stringify(payload),

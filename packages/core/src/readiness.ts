@@ -582,3 +582,302 @@ export function formatReadinessMarkdown(report: ReadinessReport): string {
 
   return lines.join("\n");
 }
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function levelBadgeColor(tag: ReadinessLevelInfo["tag"]): string {
+  switch (tag) {
+    case "L5":
+      return "#10b981";
+    case "L4":
+      return "#3b82f6";
+    case "L3":
+      return "#f59e0b";
+    case "L2":
+      return "#f97316";
+    default:
+      return "#ef4444";
+  }
+}
+
+/**
+ * Renders a self-contained shields.io-style SVG badge (`Agent Readiness | L5 · 96/100`).
+ */
+export function formatReadinessBadgeSvg(
+  report: ReadinessReport,
+  label = "Agent Readiness"
+): string {
+  const rightText = `${report.level.tag} · ${report.overallScore}/100`;
+  const leftWidth = Math.max(84, label.length * 6.6 + 16);
+  const rightWidth = Math.max(76, rightText.length * 6.8 + 16);
+  const totalWidth = Math.round(leftWidth + rightWidth);
+  const lw = Math.round(leftWidth);
+  const rw = totalWidth - lw;
+  const color = levelBadgeColor(report.level.tag);
+  const safeLabel = escapeXml(label);
+  const safeRight = escapeXml(rightText);
+
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="20" role="img" aria-label="${safeLabel}: ${safeRight}">`,
+    `  <title>${safeLabel}: ${safeRight}</title>`,
+    `  <linearGradient id="s" x2="0" y2="100%">`,
+    `    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>`,
+    `    <stop offset="1" stop-opacity=".1"/>`,
+    `  </linearGradient>`,
+    `  <clipPath id="r"><rect width="${totalWidth}" height="20" rx="3" fill="#fff"/></clipPath>`,
+    `  <g clip-path="url(#r)">`,
+    `    <rect width="${lw}" height="20" fill="#1e293b"/>`,
+    `    <rect x="${lw}" width="${rw}" height="20" fill="${color}"/>`,
+    `    <rect width="${totalWidth}" height="20" fill="url(#s)"/>`,
+    `  </g>`,
+    `  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="11">`,
+    `    <text aria-hidden="true" x="${Math.round(lw / 2)}" y="15" fill="#010101" fill-opacity=".3">${safeLabel}</text>`,
+    `    <text x="${Math.round(lw / 2)}" y="14">${safeLabel}</text>`,
+    `    <text aria-hidden="true" x="${lw + Math.round(rw / 2)}" y="15" fill="#010101" fill-opacity=".3">${safeRight}</text>`,
+    `    <text x="${lw + Math.round(rw / 2)}" y="14">${safeRight}</text>`,
+    `  </g>`,
+    `</svg>`,
+    "",
+  ].join("\n");
+}
+
+export const READINESS_PR_COMMENT_MARKER = "<!-- ffimpl-readiness-comment -->";
+
+/**
+ * Formats a GitHub Pull Request Markdown comment comparing `current` against an optional `baseline`
+ * readiness report, highlighting score deltas, level changes, newly passed checks, and regressions.
+ */
+export function formatReadinessDeltaMarkdown(
+  current: ReadinessReport,
+  baseline?: ReadinessReport | null
+): string {
+  const delta = baseline ? current.overallScore - baseline.overallScore : 0;
+  const deltaBadge = baseline
+    ? delta > 0
+      ? ` (+${delta})`
+      : delta < 0
+        ? ` (${delta})`
+        : " (±0)"
+    : "";
+  const levelLine =
+    baseline && baseline.level.tag !== current.level.tag
+      ? `**${baseline.level.tag} → ${current.level.tag}** (${current.level.name})`
+      : `**${current.level.tag} — ${current.level.name}**`;
+
+  const basePillarById = new Map((baseline?.pillars ?? []).map((p) => [p.id, p]));
+  const baseCheckById = new Map<string, ReadinessCheckResult>();
+  for (const p of baseline?.pillars ?? []) {
+    for (const c of p.checks) baseCheckById.set(c.id, c);
+  }
+
+  const newlyPassed: string[] = [];
+  const regressions: string[] = [];
+  if (baseline) {
+    for (const p of current.pillars) {
+      for (const c of p.checks) {
+        const prev = baseCheckById.get(c.id);
+        if (!prev) continue;
+        if (!prev.passed && c.passed) newlyPassed.push(`**${c.label}** (${p.name})`);
+        if (prev.passed && !c.passed) regressions.push(`**${c.label}** (${p.name})`);
+      }
+    }
+  }
+
+  const lines: string[] = [
+    READINESS_PR_COMMENT_MARKER,
+    `## Agent Readiness Scorecard — \`${current.repoName}\``,
+    "",
+    `- **Score:** **${current.overallScore} / 100**${deltaBadge} (${current.passedChecks}/${current.totalChecks} checks)`,
+    `- **Maturity Level:** ${levelLine}`,
+    "",
+    baseline
+      ? "| Pillar | Score | Delta | Checks |"
+      : "| Pillar | Score | Checks |",
+    baseline
+      ? "| :--- | ---: | ---: | ---: |"
+      : "| :--- | ---: | ---: |",
+    ...current.pillars.map((p) => {
+      const prev = basePillarById.get(p.id);
+      if (!baseline) return `| ${p.name} | ${p.score}% | ${p.passed}/${p.total} |`;
+      const d = prev ? p.score - prev.score : 0;
+      const dStr = d > 0 ? `+${d}%` : d < 0 ? `${d}%` : "0%";
+      return `| ${p.name} | ${p.score}% | ${dStr} | ${p.passed}/${p.total} |`;
+    }),
+    "",
+  ];
+
+  if (newlyPassed.length > 0) {
+    lines.push("### Newly Passing Checks", ...newlyPassed.map((item) => `- ✅ ${item}`), "");
+  }
+  if (regressions.length > 0) {
+    lines.push("### Regressions Detected", ...regressions.map((item) => `- ❌ ${item}`), "");
+  }
+  if (current.recommendations.length > 0) {
+    lines.push(
+      "<details><summary>Top Recommendations</summary>",
+      "",
+      ...current.recommendations.slice(0, 6).map((r) => `- **[${r.pillar}] ${r.label}:** ${r.action}`),
+      "",
+      "</details>",
+      ""
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export interface OrgReadinessReport {
+  orgName: string;
+  evaluatedAt: string;
+  repoCount: number;
+  averageScore: number;
+  averageLevel: ReadinessLevelInfo;
+  levelCounts: Record<ReadinessLevelInfo["tag"], number>;
+  pillarAverages: Array<{ id: ReadinessPillarId; name: string; averageScore: number }>;
+  repos: ReadinessReport[];
+}
+
+/**
+ * Aggregates multiple repository readiness reports into an executive org-wide maturity heatmap.
+ */
+export function aggregateOrgReadiness(
+  reports: readonly ReadinessReport[],
+  orgName = "Organization"
+): OrgReadinessReport {
+  const sorted = [...reports].sort(
+    (a, b) => b.overallScore - a.overallScore || a.repoName.localeCompare(b.repoName)
+  );
+  const levelCounts: Record<ReadinessLevelInfo["tag"], number> = {
+    L1: 0,
+    L2: 0,
+    L3: 0,
+    L4: 0,
+    L5: 0,
+  };
+  for (const r of sorted) {
+    levelCounts[r.level.tag] += 1;
+  }
+  const averageScore =
+    sorted.length > 0
+      ? Math.round(sorted.reduce((sum, r) => sum + r.overallScore, 0) / sorted.length)
+      : 0;
+
+  const pillarTemplate = sorted[0]?.pillars ?? [];
+  const pillarAverages = pillarTemplate.map((p) => {
+    const avg =
+      sorted.length > 0
+        ? Math.round(
+            sorted.reduce((sum, r) => sum + (r.pillars.find((rp) => rp.id === p.id)?.score ?? 0), 0) /
+              sorted.length
+          )
+        : 0;
+    return { id: p.id, name: p.name, averageScore: avg };
+  });
+
+  return {
+    orgName,
+    evaluatedAt: new Date().toISOString(),
+    repoCount: sorted.length,
+    averageScore,
+    averageLevel: scoreToReadinessLevel(averageScore),
+    levelCounts,
+    pillarAverages,
+    repos: sorted,
+  };
+}
+
+export function formatOrgReadinessMarkdown(org: OrgReadinessReport): string {
+  const shortLabels = org.pillarAverages.map((p) => p.name.split(" ")[0]);
+  const lines: string[] = [
+    `# Organization Agent Readiness Heatmap — ${org.orgName}`,
+    "",
+    `- **Repositories Evaluated:** ${org.repoCount}`,
+    `- **Org Average:** **${org.averageScore} / 100** (**${org.averageLevel.tag} — ${org.averageLevel.name}**)`,
+    `- **Distribution:** L5: ${org.levelCounts.L5} · L4: ${org.levelCounts.L4} · L3: ${org.levelCounts.L3} · L2: ${org.levelCounts.L2} · L1: ${org.levelCounts.L1}`,
+    "",
+    `| Repository | Level | Score | ${shortLabels.join(" | ")} |`,
+    `| :--- | :---: | ---: | ${shortLabels.map(() => "---:").join(" | ")} |`,
+    ...org.repos.map((r) => {
+      const cells = org.pillarAverages.map((pa) => {
+        const sc = r.pillars.find((p) => p.id === pa.id)?.score ?? 0;
+        return `${sc}%`;
+      });
+      return `| \`${r.repoName}\` | **${r.level.tag}** | **${r.overallScore}** | ${cells.join(" | ")} |`;
+    }),
+    "",
+  ];
+  return lines.join("\n");
+}
+
+function heatCellBg(score: number): string {
+  if (score >= 90) return "#064e3b";
+  if (score >= 73) return "#1e3a8a";
+  if (score >= 55) return "#78350f";
+  if (score >= 35) return "#7c2d12";
+  return "#7f1d1d";
+}
+
+/**
+ * Generates a standalone, zero-dependency executive HTML heatmap report for multi-repo readiness.
+ */
+export function formatOrgReadinessHtml(org: OrgReadinessReport): string {
+  const headers = org.pillarAverages
+    .map((p) => `<th>${escapeXml(p.name)}<br><small>${p.averageScore}% avg</small></th>`)
+    .join("");
+  const rows = org.repos
+    .map((r) => {
+      const cells = org.pillarAverages
+        .map((pa) => {
+          const sc = r.pillars.find((p) => p.id === pa.id)?.score ?? 0;
+          return `<td style="background:${heatCellBg(sc)};text-align:center;font-weight:600">${sc}%</td>`;
+        })
+        .join("");
+      const badgeColor = levelBadgeColor(r.level.tag);
+      return `<tr><td><strong>${escapeXml(r.repoName)}</strong></td><td style="text-align:center"><span class="badge" style="background:${badgeColor}">${r.level.tag}</span></td><td style="text-align:right;font-weight:700">${r.overallScore}/100</td>${cells}</tr>`;
+    })
+    .join("\n");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agent Readiness Heatmap — ${escapeXml(org.orgName)}</title>
+<style>
+  body{margin:0;padding:32px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  h1{margin:0 0 8px;font-size:24px}
+  .meta{color:#94a3b8;margin-bottom:24px;font-size:14px}
+  .kpis{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+  .kpi{background:#111827;border:1px solid #1e293b;border-radius:10px;padding:14px 18px;min-width:140px}
+  .kpi-val{font-size:24px;font-weight:700;color:#f8fafc}
+  .kpi-lbl{font-size:12px;color:#94a3b8;text-transform:uppercase;letter-spacing:.05em}
+  table{width:100%;border-collapse:collapse;background:#111827;border-radius:10px;overflow:hidden;font-size:13px}
+  th,td{padding:10px 12px;border:1px solid #1e293b}
+  th{background:#0f172a;color:#cbd5e1;font-weight:600}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;color:#fff;font-size:12px;font-weight:700}
+</style>
+</head>
+<body>
+  <h1>Agent Readiness Heatmap — ${escapeXml(org.orgName)}</h1>
+  <div class="meta">Generated by FactoryFactoryImpl (<code>ffimpl readiness</code>) · ${escapeXml(org.evaluatedAt)}</div>
+  <div class="kpis">
+    <div class="kpi"><div class="kpi-val">${org.averageScore}/100</div><div class="kpi-lbl">Org Average (${org.averageLevel.tag})</div></div>
+    <div class="kpi"><div class="kpi-val">${org.repoCount}</div><div class="kpi-lbl">Repositories</div></div>
+    <div class="kpi"><div class="kpi-val">${org.levelCounts.L5 + org.levelCounts.L4}</div><div class="kpi-lbl">Factory Ready (L4–L5)</div></div>
+    <div class="kpi"><div class="kpi-val">${org.levelCounts.L1 + org.levelCounts.L2}</div><div class="kpi-lbl">Needs Baseline (L1–L2)</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Repository</th><th>Level</th><th>Score</th>${headers}</tr></thead>
+    <tbody>${rows}</tbody>
+  </table>
+</body>
+</html>
+`;
+}

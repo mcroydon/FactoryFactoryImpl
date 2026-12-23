@@ -70,22 +70,128 @@ function toOtelAttr(key: string, val: unknown): Record<string, unknown> | null {
   return null;
 }
 
+export interface W3cTraceContext {
+  version: "00";
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  traceFlags: string;
+  traceparent: string;
+  tracestate?: string;
+}
+
+const TRACEPARENT_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+const ZERO_TRACE_ID = "0".repeat(32);
+const ZERO_SPAN_ID = "0".repeat(16);
+
+function randomHex(len: number, fallbackSeed: string): string {
+  const bytes = new Uint8Array(Math.ceil(len / 2));
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .slice(0, len);
+    if (hex !== "0".repeat(len)) return hex;
+  }
+  const fallback = toHexId(`${fallbackSeed}:${Date.now()}:${Math.random()}`, len);
+  return fallback === "0".repeat(len) ? `${"a".repeat(len - 1)}1` : fallback;
+}
+
+/**
+ * Formats a W3C Trace Context Level 1 `traceparent` header (`00-<traceId>-<spanId>-<flags>`).
+ */
+export function formatTraceparent(traceId: string, spanId: string, traceFlags = "01"): string {
+  return `00-${traceId.toLowerCase()}-${spanId.toLowerCase()}-${traceFlags.toLowerCase()}`;
+}
+
+/**
+ * Parses and validates a W3C Trace Context Level 1 `traceparent` string.
+ * Rejects malformed strings, version `ff`, and all-zero trace/span IDs.
+ */
+export function parseTraceparent(
+  raw: string | undefined,
+  tracestate?: string
+): W3cTraceContext | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  const match = TRACEPARENT_RE.exec(trimmed);
+  if (!match) return null;
+  const [, version, traceId, spanId, traceFlags] = match;
+  if (version === "ff" || traceId === ZERO_TRACE_ID || spanId === ZERO_SPAN_ID) {
+    return null;
+  }
+  const cleanState = typeof tracestate === "string" && tracestate.trim() ? tracestate.trim() : undefined;
+  return {
+    version: "00",
+    traceId,
+    spanId,
+    traceFlags,
+    traceparent: formatTraceparent(traceId, spanId, traceFlags),
+    ...(cleanState ? { tracestate: cleanState } : {}),
+  };
+}
+
+/**
+ * Creates a W3C Trace Context for a factory run. If a valid parent `traceparent` is supplied,
+ * inherits its `traceId` and links `parentSpanId` to the upstream span so cross-runner spans
+ * stitch into a single distributed trace in Grafana Tempo, Honeycomb, Datadog, or Jaeger.
+ */
+export function createTraceContext(
+  parent?: string | W3cTraceContext,
+  seed = "ffimpl",
+  tracestate?: string
+): W3cTraceContext {
+  const parsedParent =
+    typeof parent === "string" ? parseTraceparent(parent, tracestate) : parent ?? null;
+  const traceId = parsedParent ? parsedParent.traceId : randomHex(32, `${seed}:trace`);
+  const spanId = randomHex(16, `${seed}:span`);
+  const traceFlags = parsedParent?.traceFlags ?? "01";
+  const cleanState =
+    (typeof tracestate === "string" && tracestate.trim() ? tracestate.trim() : undefined) ??
+    parsedParent?.tracestate;
+  return {
+    version: "00",
+    traceId,
+    spanId,
+    ...(parsedParent ? { parentSpanId: parsedParent.spanId } : {}),
+    traceFlags,
+    traceparent: formatTraceparent(traceId, spanId, traceFlags),
+    ...(cleanState ? { tracestate: cleanState } : {}),
+  };
+}
+
 /**
  * Converts a sequence of Factory CloudEvents into an OpenTelemetry OTLP/JSON
  * ExportTraceServiceRequest payload (`resourceSpans`).
+ *
+ * When a W3C `traceparent` is provided via `options.traceparent` or on the CloudEvents
+ * themselves, all spans inherit that exact `traceId` and stitch onto the parent span.
  */
 export function buildOtlpTracePayload(
   events: readonly FactoryCloudEvent[],
-  serviceName: string
+  serviceName: string,
+  options?: { traceparent?: string; tracestate?: string }
 ): Record<string, unknown> {
-  const traceId = toHexId(`${serviceName}:${events[0]?.time ?? Date.now()}`, 32);
-  const rootSpanId = toHexId(`${traceId}:root`, 16);
+  const inherited =
+    parseTraceparent(options?.traceparent, options?.tracestate) ??
+    parseTraceparent(
+      events.find((e) => typeof e.traceparent === "string")?.traceparent,
+      options?.tracestate ?? events.find((e) => typeof e.tracestate === "string")?.tracestate
+    );
+  const traceId = inherited?.traceId ?? toHexId(`${serviceName}:${events[0]?.time ?? Date.now()}`, 32);
+  const rootSpanId = inherited?.spanId ?? toHexId(`${traceId}:root`, 16);
+  const traceparentStr = inherited?.traceparent ?? formatTraceparent(traceId, rootSpanId);
+  const tracestateStr = inherited?.tracestate ?? options?.tracestate;
 
   const spans = events.map((ev, idx) => {
     const startNs = BigInt(Date.parse(ev.time) || Date.now()) * 1_000_000n;
     const nextEv = events[idx + 1];
     const nextNs = nextEv ? BigInt(Date.parse(nextEv.time) || Date.now()) * 1_000_000n : startNs + 5_000_000n;
     const endNs = nextNs > startNs ? nextNs : startNs + 1_000_000n;
+
+    const evTrace = parseTraceparent(ev.traceparent, ev.tracestate);
+    const spanTraceId = evTrace?.traceId ?? traceId;
+    const spanParentId = evTrace?.spanId ?? rootSpanId;
 
     const attributes: Record<string, unknown>[] = [];
     const add = (k: string, v: unknown) => {
@@ -95,6 +201,8 @@ export function buildOtlpTracePayload(
 
     add("factory.event.id", ev.id);
     add("factory.event.type", ev.type);
+    add("trace.traceparent", ev.traceparent ?? traceparentStr);
+    if (ev.tracestate ?? tracestateStr) add("trace.tracestate", ev.tracestate ?? tracestateStr);
     if (ev.subject) add("factory.issue.id", ev.subject);
 
     for (const [k, v] of Object.entries(ev.data)) {
@@ -107,9 +215,9 @@ export function buildOtlpTracePayload(
       ev.type === "factory.issue.blocked";
 
     return {
-      traceId,
-      spanId: toHexId(`${traceId}:${ev.id}:${idx}`, 16),
-      parentSpanId: rootSpanId,
+      traceId: spanTraceId,
+      spanId: toHexId(`${spanTraceId}:${ev.id}:${idx}`, 16),
+      parentSpanId: spanParentId,
       name: ev.type,
       kind: 1, // SPAN_KIND_INTERNAL
       startTimeUnixNano: startNs.toString(),
@@ -126,12 +234,12 @@ export function buildOtlpTracePayload(
           attributes: [
             { key: "service.name", value: { stringValue: serviceName } },
             { key: "telemetry.sdk.name", value: { stringValue: "FactoryFactoryImpl" } },
-            { key: "telemetry.sdk.version", value: { stringValue: "0.1.0" } },
+            { key: "telemetry.sdk.version", value: { stringValue: "0.6.0" } },
           ],
         },
         scopeSpans: [
           {
-            scope: { name: "@ffimpl/core", version: "0.1.0" },
+            scope: { name: "@ffimpl/core", version: "0.6.0" },
             spans,
           },
         ],
@@ -148,14 +256,21 @@ export async function exportOtlpTraces(
   events: readonly FactoryCloudEvent[],
   serviceName: string,
   endpoint: string,
-  extraHeaders: Record<string, string> = {}
+  extraHeaders: Record<string, string> = {},
+  traceOptions?: { traceparent?: string; tracestate?: string }
 ): Promise<{ ok: boolean; status: number; spanCount: number }> {
-  const payload = buildOtlpTracePayload(events, serviceName);
+  const payload = buildOtlpTracePayload(events, serviceName, traceOptions);
   const url = endpoint.endsWith("/v1/traces") ? endpoint : `${endpoint.replace(/\/$/, "")}/v1/traces`;
+  const effectiveTp =
+    traceOptions?.traceparent ?? events.find((e) => typeof e.traceparent === "string")?.traceparent;
+  const effectiveTs =
+    traceOptions?.tracestate ?? events.find((e) => typeof e.tracestate === "string")?.tracestate;
   const res = await fetch(url, {
     method: "POST",
     headers: {
       "content-type": "application/json",
+      ...(effectiveTp ? { traceparent: effectiveTp } : {}),
+      ...(effectiveTs ? { tracestate: effectiveTs } : {}),
       ...extraHeaders,
     },
     body: JSON.stringify(payload),

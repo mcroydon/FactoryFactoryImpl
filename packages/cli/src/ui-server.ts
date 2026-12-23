@@ -6,7 +6,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
+  buildDeterministicSpecPlan,
   buildFactoryGraph,
+  buildSpecPlannerPrompt,
   CassettePlayer,
   compareCassetteReplayGates,
   computeRollingSpendUsd,
@@ -15,12 +17,15 @@ import {
   FactoryCloudEvent,
   FactoryConfig,
   FactoryEngine,
+  finalizeSpecPlan,
   MemoryStateStore,
   parseBenchmarkVariants,
   parseCassetteJson,
+  parseSpecPlanJson,
   PluginRegistry,
   redactFactoryConfigYaml,
   resolveUnmetDependencies,
+  SpecTaskNode,
   StateStore,
 } from "@ffimpl/core";
 import {
@@ -545,6 +550,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
     feedback?: string;
     reopen?: boolean;
     sourceLabel?: string;
+    traceparent?: string;
+    tracestate?: string;
     onExtraEvent?: (ev: FactoryCloudEvent) => void;
   }) => {
     if (activeOperation) {
@@ -595,6 +602,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           issueIds: opts.issueId ? [opts.issueId] : undefined,
           stateStore: options.stateStore,
           initialFeedback,
+          traceparent: opts.traceparent,
+          tracestate: opts.tracestate,
           onEvent: (ev) => {
             recorder.onEvent(ev);
             opts.onExtraEvent?.(ev);
@@ -1263,6 +1272,8 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
                   feedback: parsed.trigger === "tick" && session.action === "prompted" ? session.promptBody : undefined,
                   reopen: parsed.trigger === "tick" && session.action === "prompted" && Boolean(parsed.issueId),
                   sourceLabel: "linear-agent-session",
+                  traceparent: typeof req.headers.traceparent === "string" ? req.headers.traceparent : undefined,
+                  tracestate: typeof req.headers.tracestate === "string" ? req.headers.tracestate : undefined,
                   onExtraEvent: bridge?.onEvent,
                 });
                 await bridge?.flush();
@@ -1866,16 +1877,139 @@ export function createFactoryUiApp(options: FactoryUiServerOptions): {
           feedback: typeof body.feedback === "string" ? body.feedback : undefined,
           reopen: Boolean(body.reopen),
           sourceLabel: typeof body.feedback === "string" && body.feedback.trim() ? "ui-rerun" : "ui-tick",
+          traceparent: typeof req.headers.traceparent === "string" ? req.headers.traceparent : undefined,
+          tracestate: typeof req.headers.tracestate === "string" ? req.headers.tracestate : undefined,
         });
         json(res, 200, {
           outcomes: report.outcomes,
           totalTokensUsed: report.totalTokensUsed,
           totalCostUsd: report.totalCostUsd,
           haltedReason: report.haltedReason,
+          traceparent: report.traceparent,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         json(res, msg.includes("already running") ? 409 : 500, { error: msg });
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/spec/plan") {
+      if (!(await requireMutateAuth(req, res))) return;
+      try {
+        const body = await readJsonBody(req);
+        const specMarkdown = typeof body.specMarkdown === "string" ? body.specMarkdown.trim() : "";
+        if (!specMarkdown) {
+          json(res, 400, { error: "Missing `specMarkdown`" });
+          return;
+        }
+        const maxTasks =
+          typeof body.maxTasks === "number" && Number.isFinite(body.maxTasks)
+            ? Math.max(1, Math.min(20, Math.floor(body.maxTasks)))
+            : 8;
+        const useWorker = body.useWorker === true;
+        let plan = buildDeterministicSpecPlan(specMarkdown, maxTasks);
+
+        if (useWorker) {
+          const workerEntry =
+            Object.entries(options.config.workers).find(([, w]) => w.role === "planner") ??
+            Object.entries(options.config.workers).find(([, w]) => w.plugin !== "shell");
+          if (workerEntry && !(workerEntry[1].model ?? "").startsWith("mock-")) {
+            const [workerId, workerCfg] = workerEntry;
+            const workerPlugin = options.registry.getWorker(workerCfg.plugin);
+            const prompt = buildSpecPlannerPrompt(specMarkdown, {
+              maxTasks,
+              repoName: options.config.name,
+            });
+            const wres = await workerPlugin.execute(
+              {
+                workerId,
+                issue: {
+                  id: "SPEC-PLAN",
+                  title: "Slice specification into workstream DAG",
+                  description: prompt,
+                  status: "in_progress",
+                },
+                workspace: {
+                  id: "ws-spec",
+                  branch: options.config.repo.default_branch ?? "main",
+                  path: options.baseDir,
+                  isolated: false,
+                  changes: [],
+                },
+                config: workerCfg,
+                attempt: 1,
+                feedback: [],
+                skills: [],
+                priorNotes: [],
+                readOnly: true,
+              },
+              {
+                baseDir: options.baseDir,
+                factoryName: options.config.name,
+                trust: options.config.trust,
+              }
+            );
+            plan = parseSpecPlanJson(wres.rawOutput ?? wres.summary, plan.title);
+          }
+        }
+        json(res, 200, { plan });
+      } catch (err) {
+        json(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/spec/dispatch") {
+      if (!(await requireMutateAuth(req, res))) return;
+      try {
+        const body = await readJsonBody(req);
+        const rawPlan = body.plan as { title?: string; summary?: string; tasks?: SpecTaskNode[] } | undefined;
+        if (!rawPlan || !Array.isArray(rawPlan.tasks)) {
+          json(res, 400, { error: "Missing `plan.tasks` array" });
+          return;
+        }
+        const plan = finalizeSpecPlan({
+          title: typeof rawPlan.title === "string" ? rawPlan.title : "Workstream Plan",
+          summary: typeof rawPlan.summary === "string" ? rawPlan.summary : undefined,
+          tasks: rawPlan.tasks,
+        });
+        const backlog = options.registry.getBacklog(options.config.backlog.plugin);
+        const idMap = new Map<string, string>();
+        const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+        const created: Array<{ localId: string; issueId: string; title: string; dependsOn: string[] }> = [];
+        for (const wave of plan.waveOrder) {
+          for (const localId of wave) {
+            const task = byId.get(localId);
+            if (!task) continue;
+            const resolvedDeps = task.dependsOn
+              .map((d) => idMap.get(d))
+              .filter((x): x is string => Boolean(x));
+            const depLine =
+              resolvedDeps.length > 0 ? `\n\nDepends on ${resolvedDeps.join(", ")}` : "";
+            const issue = await backlog.create(
+              options.config.backlog,
+              {
+                baseDir: options.baseDir,
+                factoryName: options.config.name,
+                trust: options.config.trust,
+              },
+              {
+                title: task.title,
+                description: `${task.description}${depLine}`,
+                labels: [...new Set([...(options.config.backlog.labels ?? []), ...task.labels])],
+                priority: task.priority,
+                dependsOn: resolvedDeps,
+              }
+            );
+            idMap.set(localId, issue.id);
+            created.push({ localId, issueId: issue.id, title: issue.title, dependsOn: resolvedDeps });
+          }
+        }
+        await pushSseSnapshot();
+        json(res, 201, { plan, created });
+      } catch (err) {
+        json(res, 400, { error: err instanceof Error ? err.message : String(err) });
       }
       return;
     }

@@ -3,6 +3,7 @@ import {
   createEmptyState,
   FactoryState,
   HistoricalOutcome,
+  PendingReviewRecord,
   StateStore,
 } from "@ffimpl/core";
 
@@ -245,6 +246,25 @@ export class PostgresStateStore implements StateStore {
     });
   }
 
+  async savePendingReview(factoryName: string, record: PendingReviewRecord): Promise<void> {
+    await this.withStateTransaction(factoryName, (st) => {
+      st.pendingReviews = { ...(st.pendingReviews ?? {}), [record.issueId]: record };
+    });
+  }
+
+  async getPendingReview(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined> {
+    const st = await this.load(factoryName);
+    return st.pendingReviews?.[issueId];
+  }
+
+  async clearPendingReview(factoryName: string, issueId: string): Promise<void> {
+    await this.withStateTransaction(factoryName, (st) => {
+      if (st.pendingReviews && issueId in st.pendingReviews) {
+        delete st.pendingReviews[issueId];
+      }
+    });
+  }
+
   async revokeSession(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void> {
     const db = await this.getClient();
     await db.query(
@@ -297,12 +317,18 @@ export class PostgresStateStore implements StateStore {
  * or any lightweight remote state microservice.
  *
  * Expected endpoints under `<baseUrl>`:
- *   - GET  /state/:factoryName              -> FactoryState JSON
- *   - POST /state/:factoryName/leases       -> { issueId, ownerId, ttlMs } -> { acquired: boolean }
- *   - DELETE /state/:factoryName/leases/:id -> { ownerId }
- *   - POST /state/:factoryName/approvals    -> ApprovalRecord
- *   - POST /state/:factoryName/outcomes     -> HistoricalOutcome
- *   - POST /state/:factoryName/scout        -> { titles, ranAt }
+ *   - GET    /state/:factoryName                         -> FactoryState JSON
+ *   - POST   /state/:factoryName/leases                  -> { issueId, ownerId, ttlMs } -> { acquired: boolean }
+ *   - DELETE /state/:factoryName/leases/:id              -> { ownerId }
+ *   - POST   /state/:factoryName/approvals               -> ApprovalRecord
+ *   - POST   /state/:factoryName/outcomes                -> HistoricalOutcome
+ *   - POST   /state/:factoryName/scout                   -> { titles, ranAt }
+ *   - PUT    /state/:factoryName/pending-reviews/:id     -> PendingReviewRecord
+ *   - GET    /state/:factoryName/pending-reviews/:id     -> { record: PendingReviewRecord | null }
+ *   - DELETE /state/:factoryName/pending-reviews/:id     -> {}
+ *   - POST   /state/:factoryName/revoked-sessions        -> { jti, expiresAtEpochSec }
+ *   - GET    /state/:factoryName/revoked-sessions/:jti   -> { revoked: boolean }
+ *   - POST   /state/:factoryName/webhook-deliveries      -> { deliveryId, ttlMs } -> { recorded: boolean }
  */
 export class HttpStateStore implements StateStore {
   private readonly baseUrl: string;
@@ -378,5 +404,58 @@ export class HttpStateStore implements StateStore {
       titles,
       ranAt: ranAt ?? new Date().toISOString(),
     });
+  }
+
+  async savePendingReview(factoryName: string, record: PendingReviewRecord): Promise<void> {
+    await this.req(
+      "PUT",
+      `/state/${encodeURIComponent(factoryName)}/pending-reviews/${encodeURIComponent(record.issueId)}`,
+      record
+    );
+  }
+
+  async getPendingReview(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined> {
+    const res = await this.req<{ record?: PendingReviewRecord | null } | PendingReviewRecord>(
+      "GET",
+      `/state/${encodeURIComponent(factoryName)}/pending-reviews/${encodeURIComponent(issueId)}`
+    );
+    if (res && typeof res === "object" && "record" in res) {
+      return res.record ?? undefined;
+    }
+    if (res && typeof res === "object" && "issueId" in res) {
+      return res as PendingReviewRecord;
+    }
+    return undefined;
+  }
+
+  async clearPendingReview(factoryName: string, issueId: string): Promise<void> {
+    await this.req(
+      "DELETE",
+      `/state/${encodeURIComponent(factoryName)}/pending-reviews/${encodeURIComponent(issueId)}`
+    );
+  }
+
+  async revokeSession(factoryName: string, jti: string, expiresAtEpochSec: number): Promise<void> {
+    await this.req("POST", `/state/${encodeURIComponent(factoryName)}/revoked-sessions`, {
+      jti,
+      expiresAtEpochSec,
+    });
+  }
+
+  async isSessionRevoked(factoryName: string, jti: string): Promise<boolean> {
+    const res = await this.req<{ revoked?: boolean }>(
+      "GET",
+      `/state/${encodeURIComponent(factoryName)}/revoked-sessions/${encodeURIComponent(jti)}`
+    );
+    return Boolean(res.revoked);
+  }
+
+  async recordWebhookDelivery(factoryName: string, deliveryId: string, ttlMs: number): Promise<boolean> {
+    const res = await this.req<{ recorded?: boolean }>(
+      "POST",
+      `/state/${encodeURIComponent(factoryName)}/webhook-deliveries`,
+      { deliveryId, ttlMs }
+    );
+    return Boolean(res.recorded);
   }
 }

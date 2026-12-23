@@ -99,6 +99,7 @@ export class LocalJsonlBacklogPlugin implements BacklogPlugin {
         labels: input.labels ?? [],
         priority: input.priority ?? "medium",
         ...(input.parentId ? { parentId: input.parentId } : {}),
+        ...(input.dependsOn && input.dependsOn.length > 0 ? { dependsOn: input.dependsOn } : {}),
         ...(input.spec ? { spec: input.spec } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       };

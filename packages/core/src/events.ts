@@ -61,6 +61,10 @@ export interface FactoryCloudEvent<TData extends Record<string, unknown> = Recor
   type: FactoryEventType;
   time: string;
   subject?: string;
+  /** CloudEvents Distributed Tracing extension: W3C traceparent (`00-<traceId>-<spanId>-<flags>`) */
+  traceparent?: string;
+  /** CloudEvents Distributed Tracing extension: W3C tracestate */
+  tracestate?: string;
   datacontenttype: "application/json";
   data: TData & GenAiAttributes;
 }
@@ -72,7 +76,10 @@ export class EventBus {
   private readonly events: FactoryCloudEvent[] = [];
   private readonly sinks: EventSink[] = [];
 
-  constructor(private readonly source: string) {}
+  constructor(
+    private readonly source: string,
+    private readonly trace?: { traceparent?: string; tracestate?: string }
+  ) {}
 
   subscribe(sink: EventSink): () => void {
     this.sinks.push(sink);
@@ -95,6 +102,8 @@ export class EventBus {
       type,
       time: new Date().toISOString(),
       ...(subject ? { subject } : {}),
+      ...(this.trace?.traceparent ? { traceparent: this.trace.traceparent } : {}),
+      ...(this.trace?.tracestate ? { tracestate: this.trace.tracestate } : {}),
       datacontenttype: "application/json",
       data,
     };

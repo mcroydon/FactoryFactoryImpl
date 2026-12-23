@@ -7,6 +7,7 @@ import {
   FactoryState,
   HistoricalOutcome,
   IssueLease,
+  PendingReviewRecord,
   StateStore,
 } from "@ffimpl/core";
 import { FileStateStore } from "./file-state.js";
@@ -78,10 +79,19 @@ export class SqliteStateStore implements StateStore {
             gate_id      TEXT NOT NULL,
             approved_by  TEXT NOT NULL,
             approved_at  TEXT NOT NULL,
-            note         TEXT
+            note         TEXT,
+            commit_sha   TEXT
           );
           CREATE INDEX IF NOT EXISTS idx_approvals_lookup
             ON approvals (factory_name, issue_id, gate_id);
+
+          CREATE TABLE IF NOT EXISTS pending_reviews (
+            factory_name TEXT NOT NULL,
+            issue_id     TEXT NOT NULL,
+            record_json  TEXT NOT NULL,
+            paused_at    TEXT NOT NULL,
+            PRIMARY KEY (factory_name, issue_id)
+          );
 
           CREATE TABLE IF NOT EXISTS history (
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,6 +133,13 @@ export class SqliteStateStore implements StateStore {
             PRIMARY KEY (factory_name, delivery_id)
           );
         `);
+
+        // Backwards-compatible migration for existing SQLite databases created before commit_sha
+        const approvalCols = db.prepare(`PRAGMA table_info(approvals)`).all();
+        if (!approvalCols.some((c) => String(c.name) === "commit_sha")) {
+          db.exec(`ALTER TABLE approvals ADD COLUMN commit_sha TEXT`);
+        }
+
         this.db = db;
         return db;
       })();
@@ -176,7 +193,7 @@ export class SqliteStateStore implements StateStore {
 
     const approvalRows = db
       .prepare(
-        `SELECT issue_id, gate_id, approved_by, approved_at, note FROM approvals WHERE factory_name = ? ORDER BY id ASC`
+        `SELECT issue_id, gate_id, approved_by, approved_at, note, commit_sha FROM approvals WHERE factory_name = ? ORDER BY id ASC`
       )
       .all(factoryName);
     const approvals: ApprovalRecord[] = approvalRows.map((r) => ({
@@ -185,7 +202,24 @@ export class SqliteStateStore implements StateStore {
       approvedBy: String(r.approved_by),
       approvedAt: String(r.approved_at),
       ...(typeof r.note === "string" ? { note: r.note } : {}),
+      ...(typeof r.commit_sha === "string" ? { commitSha: r.commit_sha } : {}),
     }));
+
+    const pendingRows = db
+      .prepare(`SELECT issue_id, record_json FROM pending_reviews WHERE factory_name = ?`)
+      .all(factoryName);
+    const pendingReviews: Record<string, PendingReviewRecord> = {};
+    for (const r of pendingRows) {
+      if (typeof r.record_json !== "string") continue;
+      try {
+        const parsed = JSON.parse(r.record_json) as PendingReviewRecord;
+        if (parsed && typeof parsed.issueId === "string") {
+          pendingReviews[parsed.issueId] = parsed;
+        }
+      } catch {
+        // ignore malformed row
+      }
+    }
 
     const historyRows = db
       .prepare(
@@ -233,6 +267,7 @@ export class SqliteStateStore implements StateStore {
         : empty.totals,
       ...(meta && typeof meta.last_scout_at === "string" ? { lastScoutAt: meta.last_scout_at } : {}),
       ...(scoutedTitles ? { scoutedTitles } : {}),
+      ...(Object.keys(pendingReviews).length > 0 ? { pendingReviews } : {}),
     };
   }
 
@@ -295,15 +330,58 @@ export class SqliteStateStore implements StateStore {
     const nowIso = new Date().toISOString();
     this.runTransaction(db, () => {
       db.prepare(
-        `INSERT INTO approvals (factory_name, issue_id, gate_id, approved_by, approved_at, note)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO approvals (factory_name, issue_id, gate_id, approved_by, approved_at, note, commit_sha)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       ).run(
         factoryName,
         record.issueId,
         record.gateId,
         record.approvedBy,
         record.approvedAt,
-        record.note ?? null
+        record.note ?? null,
+        record.commitSha ?? null
+      );
+      this.ensureMetaRow(db, factoryName, nowIso);
+      db.prepare(`UPDATE factory_meta SET updated_at = ? WHERE factory_name = ?`).run(nowIso, factoryName);
+    });
+  }
+
+  async savePendingReview(factoryName: string, record: PendingReviewRecord): Promise<void> {
+    const db = await this.getDb();
+    const nowIso = new Date().toISOString();
+    this.runTransaction(db, () => {
+      db.prepare(
+        `INSERT INTO pending_reviews (factory_name, issue_id, record_json, paused_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (factory_name, issue_id) DO UPDATE SET
+           record_json = excluded.record_json,
+           paused_at = excluded.paused_at`
+      ).run(factoryName, record.issueId, JSON.stringify(record), record.pausedAt);
+      this.ensureMetaRow(db, factoryName, nowIso);
+      db.prepare(`UPDATE factory_meta SET updated_at = ? WHERE factory_name = ?`).run(nowIso, factoryName);
+    });
+  }
+
+  async getPendingReview(factoryName: string, issueId: string): Promise<PendingReviewRecord | undefined> {
+    const db = await this.getDb();
+    const row = db
+      .prepare(`SELECT record_json FROM pending_reviews WHERE factory_name = ? AND issue_id = ? LIMIT 1`)
+      .get(factoryName, issueId);
+    if (!row || typeof row.record_json !== "string") return undefined;
+    try {
+      return JSON.parse(row.record_json) as PendingReviewRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async clearPendingReview(factoryName: string, issueId: string): Promise<void> {
+    const db = await this.getDb();
+    const nowIso = new Date().toISOString();
+    this.runTransaction(db, () => {
+      db.prepare(`DELETE FROM pending_reviews WHERE factory_name = ? AND issue_id = ?`).run(
+        factoryName,
+        issueId
       );
       this.ensureMetaRow(db, factoryName, nowIso);
       db.prepare(`UPDATE factory_meta SET updated_at = ? WHERE factory_name = ?`).run(nowIso, factoryName);

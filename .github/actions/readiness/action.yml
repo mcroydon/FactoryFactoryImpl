@@ -1,0 +1,116 @@
+name: "FactoryFactoryImpl Agent Readiness"
+description: "Score repository Agent Readiness (L1–L5), post PR delta comments, generate an SVG badge, and optionally enforce a minimum score."
+inputs:
+  path:
+    description: "Repository directory to evaluate"
+    required: false
+    default: "."
+  config:
+    description: "Optional path to factory.yml"
+    required: false
+    default: ""
+  min-score:
+    description: "Optional minimum readiness score (0-100) to pass CI"
+    required: false
+    default: ""
+  badge-path:
+    description: "Optional output file path for the generated SVG readiness badge"
+    required: false
+    default: ""
+  baseline-json:
+    description: "Optional path to a baseline readiness JSON report for PR delta comparison"
+    required: false
+    default: ""
+  comment-pr:
+    description: "Post or update a PR comment with the readiness scorecard when running on pull_request"
+    required: false
+    default: "true"
+  cli-version:
+    description: "Version of @ffimpl/cli to execute (default: latest)"
+    required: false
+    default: "latest"
+outputs:
+  score:
+    description: "Overall Agent Readiness score (0-100)"
+    value: ${{ steps.score.outputs.score }}
+  level:
+    description: "Maturity level tag (L1–L5)"
+    value: ${{ steps.score.outputs.level }}
+  report-path:
+    description: "Path to the generated JSON readiness report"
+    value: ${{ steps.score.outputs.report_path }}
+runs:
+  using: "composite"
+  steps:
+    - name: Evaluate Agent Readiness
+      id: score
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_BADGE_PATH: ${{ inputs.badge-path }}
+        INPUT_BASELINE_JSON: ${{ inputs.baseline-json }}
+        INPUT_CLI_VERSION: ${{ inputs.cli-version }}
+      run: |
+        set -euo pipefail
+        REPORT_JSON="${RUNNER_TEMP}/ffimpl-readiness.json"
+        REPORT_MD="${RUNNER_TEMP}/ffimpl-readiness.md"
+        ARGS=(readiness "$INPUT_PATH" --format json --out "$REPORT_JSON")
+        if [ -n "$INPUT_CONFIG" ]; then
+          ARGS+=(--config "$INPUT_CONFIG")
+        fi
+
+        if [ -f "packages/cli/dist/cli.js" ]; then
+          CLI_CMD=(node packages/cli/dist/cli.js)
+        else
+          CLI_CMD=(npx --yes "@ffimpl/cli@${INPUT_CLI_VERSION}")
+        fi
+
+        "${CLI_CMD[@]}" "${ARGS[@]}"
+
+        MD_ARGS=(readiness "$INPUT_PATH" --format markdown --out "$REPORT_MD")
+        if [ -n "$INPUT_CONFIG" ]; then
+          MD_ARGS+=(--config "$INPUT_CONFIG")
+        fi
+        if [ -n "$INPUT_BASELINE_JSON" ] && [ -f "$INPUT_BASELINE_JSON" ]; then
+          MD_ARGS+=(--baseline "$INPUT_BASELINE_JSON")
+        fi
+        "${CLI_CMD[@]}" "${MD_ARGS[@]}"
+
+        if [ -n "$INPUT_BADGE_PATH" ]; then
+          BADGE_ARGS=(readiness "$INPUT_PATH" --format badge --out "$INPUT_BADGE_PATH")
+          if [ -n "$INPUT_CONFIG" ]; then
+            BADGE_ARGS+=(--config "$INPUT_CONFIG")
+          fi
+          "${CLI_CMD[@]}" "${BADGE_ARGS[@]}"
+        fi
+
+        SCORE="$(node -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(r.overallScore);' "$REPORT_JSON")"
+        LEVEL="$(node -e 'const r = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(r.level.tag);' "$REPORT_JSON")"
+        echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
+        echo "level=${LEVEL}" >> "$GITHUB_OUTPUT"
+        echo "report_path=${REPORT_JSON}" >> "$GITHUB_OUTPUT"
+        echo "markdown_path=${REPORT_MD}" >> "$GITHUB_OUTPUT"
+
+        if [ -n "$INPUT_MIN_SCORE" ] && [ "$SCORE" -lt "$INPUT_MIN_SCORE" ]; then
+          echo "::error::Agent Readiness score ${SCORE}/100 is below required min-score ${INPUT_MIN_SCORE}."
+          exit 1
+        fi
+
+    - name: Upsert Pull Request Readiness Comment
+      if: ${{ inputs.comment-pr == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO_SLUG: ${{ github.repository }}
+        REPORT_MD: ${{ steps.score.outputs.markdown_path }}
+      run: |
+        set -euo pipefail
+        EXISTING_ID="$(gh api "repos/${REPO_SLUG}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.body | contains("<!-- ffimpl-readiness-comment -->")) | .id' | head -n 1 || true)"
+        if [ -n "$EXISTING_ID" ]; then
+          gh api --method PATCH "repos/${REPO_SLUG}/issues/comments/${EXISTING_ID}" -F "body=@${REPORT_MD}" >/dev/null
+        else
+          gh api --method POST "repos/${REPO_SLUG}/issues/${PR_NUMBER}/comments" -F "body=@${REPORT_MD}" >/dev/null
+        fi

@@ -1,7 +1,20 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { buildDeterministicSpecPlan } from "@ffimpl/core";
 
-type PreviewScreen = "board" | "approvals" | "runs" | "cassettes" | "benchmarks";
+type PreviewScreen = "board" | "approvals" | "workstreams" | "runs" | "cassettes" | "benchmarks";
 type DemoFactoryId = "linkrot-patrol" | "factory-factory-impl";
+
+const DEMO_WORKSTREAM_RFC = `# Add W3C Traceparent Propagation & Org Readiness Heatmap
+
+## 1. Implement W3C traceparent parser and OTLP stitching
+Parse and validate W3C traceparent headers in packages/core/src/telemetry.ts and attach traceparent to CloudEvents.
+
+## 2. Wire HTTP webhook and remote sandbox headers
+Forward incoming traceparent headers in packages/cli/src/ui-server.ts and packages/plugins/src/remote-sandbox.ts.
+
+## 3. Add unit tests for cross-runner trace stitching
+Verify traceparent inheritance and OTLP traceId matching in packages/core/src/test/engine.test.ts.
+`;
 
 interface DemoIssue {
   id: string;
@@ -152,6 +165,14 @@ export function ControlPlanePreview() {
   const [expandedSpan, setExpandedSpan] = useState<string>("w3");
   const [reviewNote, setReviewNote] = useState("");
   const [simToast, setSimToast] = useState<string | null>(null);
+  const [specInput, setSpecInput] = useState(DEMO_WORKSTREAM_RFC);
+  const demoSpecPlan = useMemo(() => {
+    try {
+      return buildDeterministicSpecPlan(specInput, 6);
+    } catch {
+      return null;
+    }
+  }, [specInput]);
   const [cassetteLiveMode, setCassetteLiveMode] = useState<boolean>(true);
 
   const issues = DEMO_ISSUES[factoryId];
@@ -167,16 +188,17 @@ export function ControlPlanePreview() {
         <div>
           <strong>Interactive Control Plane Preview (`ffimpl ui` / `ffimpl serve`)</strong>
           <span className="cp-intro-sub">
-            Click through all five views below—Kanban Board, Approvals + Diff &amp; Visual Verification, Stage Waterfall + Economics, Cassettes Regression Matrix, and OFS Benchmarks.
+            Click through all six views below—Kanban Board, Approvals + Diff &amp; Visual Verification, Workstreams (Spec-to-Fleet DAG), Stage Waterfall + Economics, Cassettes Regression Matrix, and OFS Benchmarks.
           </span>
         </div>
         <div className="cp-screen-pills">
           {([
             ["board", "1. Kanban Board"],
             ["approvals", "2. Approvals, Diff & Visuals"],
-            ["runs", "3. Waterfall & Economics"],
-            ["cassettes", "4. Cassettes Matrix"],
-            ["benchmarks", "5. Benchmarks"],
+            ["workstreams", "3. Workstreams (DAG)"],
+            ["runs", "4. Waterfall & Economics"],
+            ["cassettes", "5. Cassettes Matrix"],
+            ["benchmarks", "6. Benchmarks"],
           ] as Array<[PreviewScreen, string]>).map(([id, label]) => (
             <button
               key={id}
@@ -229,6 +251,7 @@ export function ControlPlanePreview() {
               {([
                 ["board", "Board", String(issues.length)],
                 ["approvals", "Approvals", "1"],
+                ["workstreams", "Workstreams", "DAG"],
                 ["runs", "Runs & Replay", "9"],
                 ["cassettes", "Cassettes", "2"],
                 ["benchmarks", "Benchmarks", "3"],
@@ -331,6 +354,91 @@ export function ControlPlanePreview() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+
+            {/* Screen 3: Workstreams (Spec-to-Fleet DAG Planner powered live by @ffimpl/core) */}
+            {screen === "workstreams" && (
+              <div style={{ display: "grid", gap: "12px", padding: "12px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+                  <div>
+                    <div className="cp-id">POST /api/spec/plan → POST /api/spec/dispatch · powered live by @ffimpl/core</div>
+                    <h4 style={{ margin: "4px 0 0" }}>Spec-to-Fleet Workstream Planner (`ffimpl spec`)</h4>
+                  </div>
+                  {demoSpecPlan && (
+                    <button
+                      type="button"
+                      className="cp-btn primary"
+                      onClick={() =>
+                        notify(
+                          `Simulated POST /api/spec/dispatch — created ${demoSpecPlan.tasks.length} dependency-linked issues across ${demoSpecPlan.waveOrder.length} waves`
+                        )
+                      }
+                    >
+                      Approve &amp; Dispatch {demoSpecPlan.tasks.length} Issues (~${demoSpecPlan.totalEstimatedCostUsd.toFixed(2)})
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  value={specInput}
+                  onChange={(e) => setSpecInput(e.target.value)}
+                  rows={6}
+                  style={{
+                    width: "100%",
+                    boxSizing: "border-box",
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    fontSize: "11px",
+                    padding: "8px",
+                    borderRadius: "6px",
+                    border: "1px solid rgba(148,163,184,0.28)",
+                    background: "rgba(15,23,42,0.55)",
+                    color: "#e2e8f0",
+                  }}
+                />
+                {demoSpecPlan && (
+                  <div style={{ display: "grid", gap: "8px" }}>
+                    {demoSpecPlan.waveOrder.map((wave, wIdx) => (
+                      <div
+                        key={`w-${wIdx}`}
+                        style={{
+                          border: "1px solid rgba(148,163,184,0.22)",
+                          borderRadius: "8px",
+                          padding: "8px 10px",
+                          display: "grid",
+                          gap: "6px",
+                        }}
+                      >
+                        <div className="cp-mini-label">
+                          WAVE {wIdx + 1} ({wave.length} PARALLEL TASK{wave.length === 1 ? "" : "S"})
+                        </div>
+                        {wave.map((tid) => {
+                          const t = demoSpecPlan.tasks.find((x) => x.id === tid);
+                          if (!t) return null;
+                          return (
+                            <div
+                              key={t.id}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                gap: "8px",
+                                alignItems: "center",
+                                fontSize: "12px",
+                              }}
+                            >
+                              <span>
+                                <strong className="cp-id">{t.id}</strong> {t.title}
+                                {t.dependsOn.length > 0 && (
+                                  <span className="cp-muted"> · after {t.dependsOn.join(", ")}</span>
+                                )}
+                              </span>
+                              <span className="cp-mono cp-muted">~${t.estimatedCostUsd.toFixed(2)}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

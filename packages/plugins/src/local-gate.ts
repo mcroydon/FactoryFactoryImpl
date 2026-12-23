@@ -35,6 +35,8 @@ export class ShellGatePlugin implements GatePlugin {
       command,
       {
         ...(ctx.twinEnv ?? {}),
+        ...(ctx.traceparent ? { TRACEPARENT: ctx.traceparent } : {}),
+        ...(ctx.tracestate ? { TRACESTATE: ctx.tracestate } : {}),
         FACTORY_BASE_DIR: ctx.baseDir,
         FACTORY_ISSUE_ID: input.issue.id,
       },

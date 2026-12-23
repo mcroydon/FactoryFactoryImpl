@@ -1,13 +1,18 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  aggregateOrgReadiness,
+  buildDeterministicSpecPlan,
+  buildOtlpTracePayload,
   CassettePlayer,
   CassetteRecorder,
   compareCassetteReplayGates,
   compileOpenFactorySpec,
   computeRollingSpendUsd,
+  computeSpecWaveOrder,
   countRecentConsecutiveFailures,
   createCassettePluginRegistry,
+  createTraceContext,
   defineFactory,
   evaluateAgentReadiness,
   exportFactoryTarget,
@@ -17,7 +22,12 @@ import {
   FactoryEngine,
   findDeniedPathViolation,
   formatBenchmarkMarkdown,
+  formatOrgReadinessHtml,
+  formatOrgReadinessMarkdown,
+  formatReadinessBadgeSvg,
+  formatReadinessDeltaMarkdown,
   formatReadinessMarkdown,
+  formatSpecPlanMarkdown,
   generateFactoryJsonSchema,
   matchesProtectedPath,
   MemoryStateStore,
@@ -28,6 +38,9 @@ import {
   parseFactoryYaml,
   parseIssueDependencies,
   parseScoutProposals,
+  parseSpecPlanJson,
+  parseTraceparent,
+  READINESS_PR_COMMENT_MARKER,
   redactFactoryConfigYaml,
   redactSecrets,
   resolveUnmetDependencies,
@@ -1775,5 +1788,169 @@ scorers:
     assert.equal(matchesProtectedPath("C:relative.txt", "docker/**"), true);
     assert.equal(matchesProtectedPath("src/app.ts\0.png", "docker/**"), true);
     assert.equal(matchesProtectedPath("", "docker/**"), true);
+  });
+
+  it("propagates W3C traceparent across CloudEvents and stitches OTLP traces", async () => {
+    const upstream = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const parsed = parseTraceparent(upstream, "vendor=ffimpl");
+    assert.ok(parsed);
+    assert.equal(parsed.traceId, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert.equal(parsed.spanId, "00f067aa0ba902b7");
+    assert.equal(parsed.tracestate, "vendor=ffimpl");
+    assert.equal(parseTraceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01"), null);
+    assert.equal(parseTraceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), null);
+
+    const child = createTraceContext(upstream, "test", "vendor=ffimpl");
+    assert.equal(child.traceId, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert.equal(child.parentSpanId, "00f067aa0ba902b7");
+    assert.notEqual(child.spanId, "00f067aa0ba902b7");
+
+    // TRACEPARENT / TRACESTATE preserved by scrubHostEnv
+    const scrubbed = scrubHostEnv({
+      PATH: "/usr/bin",
+      TRACEPARENT: upstream,
+      TRACESTATE: "vendor=ffimpl",
+      ANTHROPIC_API_KEY: "sk-secret",
+    });
+    assert.equal(scrubbed.TRACEPARENT, upstream);
+    assert.equal(scrubbed.TRACESTATE, "vendor=ffimpl");
+    assert.equal(scrubbed.ANTHROPIC_API_KEY, undefined);
+
+    const world = new VirtualFactoryWorld({
+      files: {},
+      issues: [{ id: "ISS-1", title: "Trace test", description: "verify tracing", status: "todo" }],
+    });
+    const cfg = defineFactory({
+      name: "trace-factory",
+      backlog: { plugin: "memory" },
+      repo: { plugin: "memory" },
+      workers: { coder: { plugin: "coding-agent", model: "mock-sonnet" } },
+      gates: {},
+      target: { plugin: "memory" },
+      pipeline: [
+        { stage: "code", worker: "coder" },
+        { stage: "release", target: "default" },
+      ],
+    });
+    const engine = new FactoryEngine(cfg, createVirtualPluginRegistry(world));
+    const report = await engine.run({ traceparent: upstream, tracestate: "vendor=ffimpl" });
+    assert.ok(report.traceparent?.startsWith("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+    assert.ok(report.events.length > 0);
+    for (const ev of report.events) {
+      assert.equal(ev.traceparent, report.traceparent);
+      assert.equal(ev.tracestate, "vendor=ffimpl");
+    }
+
+    const otlp = buildOtlpTracePayload(report.events, "trace-factory") as {
+      resourceSpans: Array<{ scopeSpans: Array<{ spans: Array<{ traceId: string }> }> }>;
+    };
+    const spans = otlp.resourceSpans[0].scopeSpans[0].spans;
+    assert.ok(spans.length === report.events.length);
+    for (const sp of spans) {
+      assert.equal(sp.traceId, "4bf92f3577b34da6a3ce929d0e0e4736");
+    }
+  });
+
+  it("renders readiness SVG badges, PR delta comments, and org-wide Markdown/HTML heatmaps", () => {
+    const base = evaluateAgentReadiness({
+      repoName: "svc-alpha",
+      files: ["package.json", "package-lock.json", "tsconfig.json"],
+      packageScripts: { build: "tsc", test: "node --test" },
+      hasGit: true,
+      factoryIgnoredInGitignore: false,
+      agentsMdLines: 0,
+      hasReadme: true,
+      hasRoadmap: false,
+      hasSkills: false,
+      hasCatalogInfo: false,
+      hasCiWorkflow: false,
+      ciPinsActionShas: false,
+      hasDependabotOrRenovate: false,
+      hasSecurityMd: false,
+      hasCodeowners: false,
+      hasContainerOrDevbox: false,
+      hasHoldoutDir: false,
+      hasBenchmarksSuite: false,
+      hasCassettes: false,
+      hasEventsLog: false,
+    });
+    const improved = evaluateAgentReadiness({
+      repoName: "svc-alpha",
+      files: ["package.json", "package-lock.json", "tsconfig.json", "biome.json"],
+      packageScripts: { build: "tsc", test: "node --test", lint: "biome lint ." },
+      hasGit: true,
+      factoryIgnoredInGitignore: true,
+      agentsMdLines: 25,
+      hasReadme: true,
+      hasRoadmap: true,
+      hasSkills: false,
+      hasCatalogInfo: false,
+      hasCiWorkflow: true,
+      ciPinsActionShas: true,
+      hasDependabotOrRenovate: true,
+      hasSecurityMd: true,
+      hasCodeowners: false,
+      hasContainerOrDevbox: true,
+      hasHoldoutDir: false,
+      hasBenchmarksSuite: false,
+      hasCassettes: false,
+      hasEventsLog: false,
+    });
+
+    const svg = formatReadinessBadgeSvg(improved);
+    assert.match(svg, /^<svg /);
+    assert.match(svg, /Agent Readiness/);
+    assert.ok(svg.includes(`${improved.level.tag} · ${improved.overallScore}/100`));
+
+    const deltaMd = formatReadinessDeltaMarkdown(improved, base);
+    assert.ok(deltaMd.includes(READINESS_PR_COMMENT_MARKER));
+    assert.match(deltaMd, /Newly Passing Checks/);
+    assert.match(deltaMd, /AGENTS\.md \/ CLAUDE\.md instructions/);
+
+    const org = aggregateOrgReadiness([base, improved], "Acme Corp");
+    assert.equal(org.repoCount, 2);
+    assert.equal(org.orgName, "Acme Corp");
+    assert.equal(org.pillarAverages.length, 8);
+
+    const orgMd = formatOrgReadinessMarkdown(org);
+    assert.match(orgMd, /Organization Agent Readiness Heatmap — Acme Corp/);
+    const orgHtml = formatOrgReadinessHtml(org);
+    assert.match(orgHtml, /<!doctype html>/);
+    assert.match(orgHtml, /Acme Corp/);
+  });
+
+  it("slices specs into cycle-free DAG waves and rejects circular task dependencies", () => {
+    const rfc = `# Add Audit Export\n\n## 1. Add CSV exporter\nWrite packages/core/src/csv.ts\n\n## 2. Add unit tests\nVerify packages/core/src/test/csv.test.ts\n`;
+    const plan = buildDeterministicSpecPlan(rfc, 6);
+    assert.equal(plan.title, "Add Audit Export");
+    assert.equal(plan.tasks.length, 2);
+    assert.deepEqual(plan.waveOrder, [["T-1"], ["T-2"]]);
+    assert.deepEqual(plan.tasks[1].dependsOn, ["T-1"]);
+    assert.match(formatSpecPlanMarkdown(plan), /Wave \| ID \| Task/);
+
+    const parsed = parseSpecPlanJson(
+      "```json\n" +
+        JSON.stringify({
+          title: "Payments Refactor",
+          summary: "Two parallel tasks then integration test",
+          tasks: [
+            { id: "T-1", title: "Core model", description: "model", dependsOn: [], estimatedCostUsd: 0.4 },
+            { id: "T-2", title: "UI widget", description: "ui", dependsOn: [], estimatedCostUsd: 0.3 },
+            { id: "T-3", title: "E2E test", description: "e2e", dependsOn: ["T-1", "T-2"], estimatedCostUsd: 0.5 },
+          ],
+        }) +
+        "\n```"
+    );
+    assert.deepEqual(parsed.waveOrder, [["T-1", "T-2"], ["T-3"]]);
+    assert.equal(parsed.totalEstimatedCostUsd, 1.2);
+
+    assert.throws(
+      () =>
+        computeSpecWaveOrder([
+          { id: "T-1", title: "A", description: "A", priority: "medium", labels: [], dependsOn: ["T-2"], estimatedFiles: [], estimatedCostUsd: 0.1 },
+          { id: "T-2", title: "B", description: "B", priority: "medium", labels: [], dependsOn: ["T-1"], estimatedFiles: [], estimatedCostUsd: 0.1 },
+        ]),
+      /circular dependency/i
+    );
   });
 });

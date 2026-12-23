@@ -759,6 +759,66 @@ pipeline:
       const mdRes = await runCli(["readiness", tmpDir, "--format", "markdown"]);
       assert.match(mdRes.stdout, /# Agent Readiness Report — readiness-sample/);
       await assert.rejects(() => runCli(["readiness", tmpDir, "--min-score", "99"]), /below required --min-score/i);
+
+      // 4. SVG badge, PR delta (--baseline), and multi-repo org HTML heatmap (--repos)
+      const badgeRes = await runCli(["readiness", tmpDir, "--format", "badge"]);
+      assert.match(badgeRes.stdout, /^<svg /);
+      assert.match(badgeRes.stdout, /Agent Readiness/);
+
+      const basePath = path.join(tmpDir, "baseline.json");
+      await fs.writeFile(basePath, beforeRes.stdout, "utf8");
+      const deltaRes = await runCli(["readiness", tmpDir, "--format", "markdown", "--baseline", basePath]);
+      assert.match(deltaRes.stdout, /<!-- ffimpl-readiness-comment -->/);
+      assert.match(deltaRes.stdout, /Newly Passing Checks/);
+
+      const orgHtmlRes = await runCli([
+        "readiness",
+        "--repos",
+        tmpDir,
+        "--org-name",
+        "DemoOrg",
+        "--format",
+        "html",
+      ]);
+      assert.match(orgHtmlRes.stdout, /<!doctype html>/);
+      assert.match(orgHtmlRes.stdout, /DemoOrg/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("slices a Markdown RFC via `ffimpl spec --offline --dispatch` into dependency-linked backlog issues", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ffimpl-spec-cli-"));
+    try {
+      await runCli(["init", tmpDir, "--template", "local", "--worker", "coding-agent"]);
+      const specPath = path.join(tmpDir, "rfc.md");
+      await fs.writeFile(
+        specPath,
+        [
+          "# Add Health Metrics",
+          "",
+          "## 1. Implement health collector",
+          "Collect latency metrics in src/metrics.ts.",
+          "",
+          "## 2. Add unit tests for health collector",
+          "Add unit tests in src/test/metrics.test.ts.",
+        ].join("\n"),
+        "utf8"
+      );
+
+      const res = await runCli(["spec", specPath, tmpDir, "--offline", "--dispatch"]);
+      assert.match(res.stdout, /Workstream Spec Plan:.*Add Health Metrics/);
+      assert.match(res.stdout, /Dispatched 2 issue\(s\)/);
+
+      const backlogLines = (await fs.readFile(path.join(tmpDir, "backlog.jsonl"), "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { id: string; title: string; dependsOn?: string[] });
+      const created1 = backlogLines.find((i) => i.title.includes("Implement health collector"));
+      const created2 = backlogLines.find((i) => i.title.includes("Add unit tests"));
+      assert.ok(created1);
+      assert.ok(created2);
+      assert.deepEqual(created2.dependsOn, [created1.id]);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

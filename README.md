@@ -30,6 +30,9 @@ npm install -D @ffimpl/cli
 npx ffimpl init --template github   # or `npx ffimpl init` for local-only mode
 npx ffimpl doctor                   # verify git, Docker, credentials, and CLI tools
 npx ffimpl readiness --fix          # score repo Agent Readiness (8 pillars × L1–L5) & scaffold missing baseline docs
+npx ffimpl readiness --format badge --out readiness.svg             # generate shields.io-style SVG readiness badge
+npx ffimpl readiness --repos ./api,./web --format html --out heatmap.html  # multi-repo executive readiness heatmap
+npx ffimpl spec rfc.md --dispatch   # slice a Markdown RFC into a dependency-ordered task DAG & create backlog issues
 npx ffimpl plan                     # preview claimable & dependency-deferred issues
 npx ffimpl tick --record-cassette   # claim 1 issue → sandbox → gates → Draft PR (+ save replay cassette)
 npx ffimpl replay .factory/cassettes/<id>.json --re-evaluate-gates  # offline deterministic replay & $0 gate regression check
@@ -100,10 +103,10 @@ npm run ffimpl -- plan examples/cdk-example --trust-config
 
 ## Monorepo Layout
 
-- `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus, plugin interfaces, and virtual in-memory plugins.
-- `packages/plugins` — Real local `git` / `git worktree` / container-native shallow `clone`, hardened `docker` / rootless `podman` / macOS `apple-container` sandboxes, `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations + `AgentSession` / `AgentActivity` live streaming), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/`browser-verify`/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, SQLite state, and stdio JSON-RPC 2.0 plugin bridge.
-- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `readiness`, `plan`, `run`, `tick`, `watch`, `replay`, `export`, `conformance`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `serve`, `schema`).
-- `apps/ui` — React/Vite Control Plane UI (Kanban board, Approval Inbox, Git Diff + `browser-verify` Visual Gallery, Stage Waterfall Replay, Cassettes & Gate Regression Matrix, Blueprint, Benchmarks, Doctor & Config) compiled directly into `@ffimpl/cli`.
+- `packages/core` — Browser- & Node-safe engine, Zod/JSON Schema IR, implicit graph builder, tracker-agnostic issue dependency queues, `merge` / `post_merge` orchestration, CloudEvents bus with W3C `traceparent` OTel stitching, Agent Readiness scorer (badges/PR deltas/org heatmaps), Spec-to-Fleet DAG planner, plugin interfaces, and virtual in-memory plugins.
+- `packages/plugins` — Real local `git` / `git worktree` / container-native shallow `clone`, hardened `docker` / rootless `podman` / macOS `apple-container` sandboxes, `backlog.jsonl`, GitHub Issues (`Depends on #N`) & Linear (`blocks` relations + `AgentSession` / `AgentActivity` live streaming), shell & live LLM/CLI workers (`claude-code`, `codex`, `gemini-cli`, `pi`) + **ACP** (`acp`, `agy`, `opencode`, `goose`, `copilot`, `cursor`, `gemini-acp`), shell/holdout/`browser-verify`/policy/human gates, local releases & GitHub PR targets (deploy + ready/merge), health probes, File/SQLite/Postgres/HTTP state parity, and stdio JSON-RPC 2.0 plugin bridge.
+- `packages/cli` — `ffimpl` CLI (`init`, `import`, `doctor`, `readiness`, `spec`, `plan`, `run`, `tick`, `watch`, `replay`, `export`, `conformance`, `probe`, `scout`, `bench`, `merge`, `post-merge`, `approve`, `graph`, `status`, `ui`, `serve`, `schema`).
+- `apps/ui` — React/Vite Control Plane UI (Kanban board, Approval Inbox, Workstreams Spec-to-Fleet DAG Planner, Git Diff + `browser-verify` Visual Gallery, Stage Waterfall Replay, Cassettes & Gate Regression Matrix, Blueprint, Benchmarks, Doctor & Readiness) compiled directly into `@ffimpl/cli`.
 - `apps/story` — Interactive side-by-side web story powered live by `@ffimpl/core`.
 - `docker/` — Hardened `sandbox.Dockerfile` (pre-baked offline Node 26 dogfood sandbox), `agent.Dockerfile` (containerized CLI workers), and `server.Dockerfile` + `compose.server.yml` (non-root deployable `ffimpl serve` server with `/data` volume and `/healthz`).
 - `schema/factory.schema.json` — Generated JSON Schema (Draft 2020-12) for editor autocomplete.

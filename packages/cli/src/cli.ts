@@ -5,6 +5,9 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
+  aggregateOrgReadiness,
+  buildDeterministicSpecPlan,
+  buildSpecPlannerPrompt,
   CassettePlayer,
   CassetteRecorder,
   computeRollingSpendUsd,
@@ -18,7 +21,15 @@ import {
   FactoryConfig,
   FactoryEngine,
   formatBenchmarkMarkdown,
+  formatOrgReadinessHtml,
+  formatOrgReadinessMarkdown,
+  formatReadinessBadgeSvg,
+  formatReadinessDeltaMarkdown,
   formatReadinessMarkdown,
+  formatSpecPlanMarkdown,
+  parseSpecPlanJson,
+  ReadinessReport,
+  SpecPlan,
   generateFactoryJsonSchema,
   isOpenFactorySpecYaml,
   MemoryStateStore,
@@ -267,6 +278,9 @@ const BOOLEAN_FLAGS = new Set([
   "re-evaluate-gates",
   "no-schedule",
   "rpc",
+  "fix",
+  "dispatch",
+  "offline",
 ]);
 
 export function parseScoutModeFlag(
@@ -543,8 +557,11 @@ ${C.bold}Usage:${C.reset}
                                                              Deterministically replay a recorded cassette offline at $0 LLM cost
   ffimpl export     [path] --target github-actions|compose|temporal|cloudflare-workflows [--out file] [--no-schedule]
                                                              Transpile factory.yml into GitHub Actions, Compose, Temporal, or CF Workflows
-  ffimpl readiness  [path] [--config factory.yml] [--format table|markdown|json] [--fix] [--min-score N] [--out file]
-                                                             Score repository Agent Readiness across 8 pillars & 5 levels (L1-L5)
+  ffimpl readiness  [path] [--config factory.yml] [--format table|markdown|json|badge|html] [--baseline base.json]
+                           [--repos d1,d2] [--org-name Org] [--fix] [--min-score N] [--out file]
+                                                             Score L1–L5 Agent Readiness, SVG badge, PR delta, or org heatmap
+  ffimpl spec       <spec.md> [factory.yml] [--dispatch] [--offline] [--max-tasks N] [--format table|markdown|json] [--out file]
+                                                             Slice an RFC/spec into a dependency-ordered task DAG and dispatch to backlog
   ffimpl conformance <plugin|module|cmd> --kind <primitive> [--rpc] [--format table|markdown|json] [--trust-config]
                                                              Run 7-primitive contract & security conformance suite against a plugin
   ffimpl merge      <pr|issue> [path] [--method squash|merge|rebase] [--no-post-merge] [--dry-run]
@@ -1148,14 +1165,236 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "spec") {
+    const specFileArg = positional[0];
+    if (!specFileArg) {
+      throw new Error(
+        "Usage: ffimpl spec <spec.md> [factory.yml] [--dispatch] [--offline] [--max-tasks 8] [--format table|markdown|json] [--out plan.json]"
+      );
+    }
+    const specPath = path.resolve(process.cwd(), specFileArg);
+    const specMarkdown = await fs.readFile(specPath, "utf8");
+    const maxTasks =
+      typeof flags["max-tasks"] === "string" && /^\d+$/.test(flags["max-tasks"])
+        ? Math.max(1, Math.min(20, Number(flags["max-tasks"])))
+        : 8;
+    const format = typeof flags.format === "string" ? flags.format.toLowerCase() : "table";
+    const outFile = typeof flags.out === "string" ? flags.out : undefined;
+    const dispatch = Boolean(flags.dispatch);
+    const offline = Boolean(flags.offline);
+
+    const cfgArg = positional[1] ?? (typeof flags.config === "string" ? flags.config : undefined);
+    let plan: SpecPlan;
+    let loadedCfg: FactoryConfig | undefined;
+    let loadedBaseDir = process.cwd();
+    let loadedRegistry: ReturnType<typeof createDefaultPluginRegistry> | undefined;
+
+    if (cfgArg || dispatch || !offline) {
+      try {
+        const resolved = await loadFactoryConfig(cfgArg ?? ".", {
+          trustConfig: Boolean(flags["trust-config"]),
+        });
+        loadedCfg = resolved.config;
+        loadedBaseDir = resolved.baseDir;
+        loadedRegistry = createDefaultPluginRegistry();
+      } catch (err) {
+        if (dispatch) throw err;
+      }
+    }
+
+    if (!offline && loadedCfg && loadedRegistry) {
+      const workerEntry =
+        Object.entries(loadedCfg.workers).find(([, w]) => w.role === "planner") ??
+        Object.entries(loadedCfg.workers).find(([, w]) => w.plugin !== "shell");
+      if (workerEntry) {
+        const [workerId, workerCfg] = workerEntry;
+        const workerPlugin = loadedRegistry.getWorker(workerCfg.plugin);
+        const prompt = buildSpecPlannerPrompt(specMarkdown, {
+          maxTasks,
+          repoName: loadedCfg.name,
+        });
+        const isMockModel = (workerCfg.model ?? "").startsWith("mock-");
+        if (isMockModel) {
+          plan = buildDeterministicSpecPlan(specMarkdown, maxTasks);
+        } else {
+          const wres = await workerPlugin.execute(
+            {
+              workerId,
+              issue: {
+                id: "SPEC-PLAN",
+                title: `Slice specification: ${path.basename(specPath)}`,
+                description: prompt,
+                status: "in_progress",
+              },
+              workspace: {
+                id: "ws-spec",
+                branch: loadedCfg.repo.default_branch ?? "main",
+                path: loadedBaseDir,
+                isolated: false,
+                changes: [],
+              },
+              config: workerCfg,
+              attempt: 1,
+              feedback: [],
+              skills: [],
+              priorNotes: [],
+              readOnly: true,
+            },
+            {
+              baseDir: loadedBaseDir,
+              factoryName: loadedCfg.name,
+              trust: loadedCfg.trust,
+            }
+          );
+          const rawOut = wres.rawOutput ?? wres.summary;
+          plan = parseSpecPlanJson(rawOut, path.basename(specPath, path.extname(specPath)));
+        }
+      } else {
+        plan = buildDeterministicSpecPlan(specMarkdown, maxTasks);
+      }
+    } else {
+      plan = buildDeterministicSpecPlan(specMarkdown, maxTasks);
+    }
+
+    let outputText: string;
+    if (format === "json") {
+      outputText = `${JSON.stringify(plan, null, 2)}\n`;
+      if (!outFile) process.stdout.write(outputText);
+    } else if (format === "markdown" || format === "md") {
+      outputText = formatSpecPlanMarkdown(plan);
+      if (!outFile) process.stdout.write(outputText);
+    } else {
+      console.log(
+        `\n${C.bold}Workstream Spec Plan:${C.reset} ${C.cyan}${plan.title}${C.reset} (${plan.tasks.length} tasks · ${plan.waveOrder.length} waves · ~${plan.totalEstimatedFiles} files · ~$${plan.totalEstimatedCostUsd.toFixed(2)})\n`
+      );
+      const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+      plan.waveOrder.forEach((wave, waveIdx) => {
+        console.log(`  ${C.bold}Wave ${waveIdx + 1}${C.reset}`);
+        for (const id of wave) {
+          const t = byId.get(id);
+          if (!t) continue;
+          const deps = t.dependsOn.length > 0 ? ` ${C.dim}(after ${t.dependsOn.join(", ")})${C.reset}` : "";
+          console.log(
+            `    ${C.cyan}${t.id}${C.reset} [${t.priority}] ${t.title}${deps} ${C.dim}~$${t.estimatedCostUsd.toFixed(2)}${C.reset}`
+          );
+        }
+      });
+      console.log("");
+      outputText = formatSpecPlanMarkdown(plan);
+    }
+
+    if (outFile) {
+      const resolvedOut = path.resolve(process.cwd(), outFile);
+      await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
+      await fs.writeFile(resolvedOut, outputText, "utf8");
+      if (format === "table") {
+        console.log(`${C.green}✓ Wrote spec plan:${C.reset} ${resolvedOut}`);
+      }
+    }
+
+    if (dispatch && loadedCfg && loadedRegistry) {
+      const backlog = loadedRegistry.getBacklog(loadedCfg.backlog.plugin);
+      const idMap = new Map<string, string>();
+      const byId = new Map(plan.tasks.map((t) => [t.id, t]));
+      const created: Array<{ localId: string; issueId: string; title: string; dependsOn: string[] }> = [];
+      for (const wave of plan.waveOrder) {
+        for (const localId of wave) {
+          const task = byId.get(localId);
+          if (!task) continue;
+          const resolvedDeps = task.dependsOn
+            .map((d) => idMap.get(d))
+            .filter((x): x is string => Boolean(x));
+          const depLine =
+            resolvedDeps.length > 0 ? `\n\nDepends on ${resolvedDeps.join(", ")}` : "";
+          const issue = await backlog.create(
+            loadedCfg.backlog,
+            { baseDir: loadedBaseDir, factoryName: loadedCfg.name, trust: loadedCfg.trust },
+            {
+              title: task.title,
+              description: `${task.description}${depLine}`,
+              labels: [...new Set([...(loadedCfg.backlog.labels ?? []), ...task.labels])],
+              priority: task.priority,
+              dependsOn: resolvedDeps,
+            }
+          );
+          idMap.set(localId, issue.id);
+          created.push({ localId, issueId: issue.id, title: issue.title, dependsOn: resolvedDeps });
+        }
+      }
+      if (format === "table") {
+        console.log(`${C.green}✓ Dispatched ${created.length} issue(s) to ${loadedCfg.backlog.plugin}:${C.reset}`);
+        for (const c of created) {
+          const depNote = c.dependsOn.length > 0 ? ` (depends on ${c.dependsOn.join(", ")})` : "";
+          console.log(`  ${C.cyan}${c.localId} → ${c.issueId}${C.reset}: ${c.title}${depNote}`);
+        }
+        console.log("");
+      }
+    }
+    return;
+  }
+
   if (cmd === "readiness") {
     const targetPath = positional[0] ?? process.cwd();
     const format = typeof flags.format === "string" ? flags.format.toLowerCase() : "table";
     const doFix = Boolean(flags.fix);
     const outFile = typeof flags.out === "string" ? flags.out : undefined;
     const configPath = typeof flags.config === "string" ? flags.config : undefined;
+    const baselinePath = typeof flags.baseline === "string" ? flags.baseline : undefined;
+    const reposFlag = typeof flags.repos === "string" ? flags.repos : undefined;
+    const orgName = typeof flags["org-name"] === "string" ? flags["org-name"] : "Organization";
     const minScore =
       typeof flags["min-score"] === "string" ? Number(flags["min-score"]) : undefined;
+
+    if (reposFlag) {
+      const repoPaths = reposFlag
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const repoReports: ReadinessReport[] = [];
+      for (const rp of repoPaths) {
+        const { report } = await inspectRepoReadiness(path.resolve(process.cwd(), rp));
+        repoReports.push(report);
+      }
+      const orgReport = aggregateOrgReadiness(repoReports, orgName);
+      let orgOutput: string;
+      if (format === "json") {
+        orgOutput = `${JSON.stringify(orgReport, null, 2)}\n`;
+        if (!outFile) process.stdout.write(orgOutput);
+      } else if (format === "html") {
+        orgOutput = formatOrgReadinessHtml(orgReport);
+        if (!outFile) process.stdout.write(orgOutput);
+      } else if (format === "markdown" || format === "md") {
+        orgOutput = formatOrgReadinessMarkdown(orgReport);
+        if (!outFile) process.stdout.write(orgOutput);
+      } else {
+        console.log(
+          `\n${C.bold}Org Agent Readiness:${C.reset} ${C.cyan}${orgReport.orgName}${C.reset} — ${C.bold}${orgReport.averageScore}/100${C.reset} (${orgReport.averageLevel.tag} ${orgReport.averageLevel.name}, ${orgReport.repoCount} repos)\n`
+        );
+        for (const r of orgReport.repos) {
+          const scoreColor = r.overallScore >= 73 ? C.green : r.overallScore >= 55 ? C.yellow : C.red;
+          console.log(
+            `  ${r.repoName.padEnd(32)} ${scoreColor}${String(r.overallScore).padStart(3)}/100${C.reset}  ${C.bold}${r.level.tag}${C.reset} ${C.dim}(${r.passedChecks}/${r.totalChecks})${C.reset}`
+          );
+        }
+        console.log("");
+        orgOutput = formatOrgReadinessMarkdown(orgReport);
+      }
+      if (outFile) {
+        const resolvedOut = path.resolve(process.cwd(), outFile);
+        await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
+        await fs.writeFile(resolvedOut, orgOutput, "utf8");
+        if (format === "table") {
+          console.log(`${C.green}✓ Wrote org readiness report:${C.reset} ${resolvedOut}\n`);
+        }
+      }
+      if (typeof minScore === "number" && Number.isFinite(minScore) && orgReport.averageScore < minScore) {
+        console.error(
+          `Org Agent Readiness average ${orgReport.averageScore}/100 is below required --min-score ${minScore}.`
+        );
+        process.exit(1);
+      }
+      return;
+    }
 
     if (doFix) {
       const fixRes = await applyReadinessFixes(targetPath);
@@ -1173,13 +1412,26 @@ async function main(): Promise<void> {
     }
 
     const { report } = await inspectRepoReadiness(targetPath, { configPath });
+    let baselineReport: ReadinessReport | null = null;
+    if (baselinePath) {
+      const rawBase = await fs.readFile(path.resolve(process.cwd(), baselinePath), "utf8");
+      baselineReport = JSON.parse(rawBase) as ReadinessReport;
+    }
 
     let outputText: string;
     if (format === "json") {
-      outputText = JSON.stringify(report, null, 2) + "\n";
+      outputText = `${JSON.stringify(report, null, 2)}\n`;
+      if (!outFile) process.stdout.write(outputText);
+    } else if (format === "badge" || format === "svg") {
+      outputText = formatReadinessBadgeSvg(report);
+      if (!outFile) process.stdout.write(outputText);
+    } else if (format === "html") {
+      outputText = formatOrgReadinessHtml(aggregateOrgReadiness([report], report.repoName));
       if (!outFile) process.stdout.write(outputText);
     } else if (format === "markdown" || format === "md") {
-      outputText = formatReadinessMarkdown(report);
+      outputText = baselineReport
+        ? formatReadinessDeltaMarkdown(report, baselineReport)
+        : formatReadinessMarkdown(report);
       if (!outFile) process.stdout.write(outputText);
     } else {
       const scoreColor =
@@ -1204,7 +1456,9 @@ async function main(): Promise<void> {
         }
       }
       console.log("");
-      outputText = formatReadinessMarkdown(report);
+      outputText = baselineReport
+        ? formatReadinessDeltaMarkdown(report, baselineReport)
+        : formatReadinessMarkdown(report);
     }
 
     if (outFile) {
@@ -1516,8 +1770,10 @@ async function main(): Promise<void> {
       baseDir,
       commitSha: typeof flags.sha === "string" ? flags.sha : undefined,
       prNumber: typeof flags.pr === "string" ? flags.pr : undefined,
-      openIssueOnFailure: !Boolean(flags["no-open-issue"]),
+      openIssueOnFailure: !flags["no-open-issue"],
       stateStore,
+      traceparent: typeof flags.traceparent === "string" ? flags.traceparent : process.env.TRACEPARENT,
+      tracestate: typeof flags.tracestate === "string" ? flags.tracestate : process.env.TRACESTATE,
       onEvent: (ev) => {
         recorder.onEvent(ev);
         const line = formatEventLine(ev);
@@ -1651,7 +1907,9 @@ async function main(): Promise<void> {
     const report = await engine.runProbes({
       baseDir,
       probeIds,
-      openIssueOnFailure: !Boolean(flags["no-open-issue"]),
+      openIssueOnFailure: !flags["no-open-issue"],
+      traceparent: typeof flags.traceparent === "string" ? flags.traceparent : process.env.TRACEPARENT,
+      tracestate: typeof flags.tracestate === "string" ? flags.tracestate : process.env.TRACESTATE,
       onEvent: (ev) => {
         recorder.onEvent(ev);
         const line = formatEventLine(ev);
@@ -2032,6 +2290,10 @@ async function main(): Promise<void> {
       let streamingStarted = cmd !== "watch";
       const idleBuffer: FactoryCloudEvent[] = [];
 
+      const traceparent =
+        typeof flags.traceparent === "string" ? flags.traceparent : process.env.TRACEPARENT;
+      const tracestate =
+        typeof flags.tracestate === "string" ? flags.tracestate : process.env.TRACESTATE;
       const report = await cycleEngine.run({
         baseDir,
         maxIssues,
@@ -2039,6 +2301,8 @@ async function main(): Promise<void> {
         stateStore,
         ownerId: `cli-${process.pid}`,
         humanApproval: autoApprove ? async () => true : undefined,
+        traceparent,
+        tracestate,
         onEvent: (ev) => {
           if (!streamingStarted) {
             if (

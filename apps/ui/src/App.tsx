@@ -6,6 +6,7 @@ import { CassettePanel } from "./components/CassettePanel";
 import { DiffViewer } from "./components/DiffViewer";
 import { EconomicsCharts } from "./components/EconomicsCharts";
 import { IssueDrawer } from "./components/IssueDrawer";
+import { SpecPlannerPanel } from "./components/SpecPlannerPanel";
 import { VisualGallery } from "./components/VisualGallery";
 import { WaterfallView } from "./components/WaterfallView";
 import type {
@@ -21,7 +22,7 @@ import type {
   ReadinessReport,
 } from "./types";
 
-type NavView = "board" | "approvals" | "runs" | "cassettes" | "blueprint" | "benchmarks" | "config";
+type NavView = "board" | "approvals" | "workstreams" | "runs" | "cassettes" | "blueprint" | "benchmarks" | "config";
 
 function summarizeEvent(ev: FactoryEvent): { badge: string; tone: string; text: string } {
   const d = ev.data ?? {};
@@ -404,6 +405,10 @@ export function App() {
             <span>Approvals</span>
             <span className={`nav-count ${approvalQueue.length > 0 ? "alert" : ""}`}>{approvalQueue.length}</span>
           </button>
+          <button type="button" className={`nav-item ${view === "workstreams" ? "active" : ""}`} onClick={() => setView("workstreams")}>
+            <span>Workstreams</span>
+            <span className="nav-count">DAG</span>
+          </button>
           <button type="button" className={`nav-item ${view === "runs" ? "active" : ""}`} onClick={() => setView("runs")}>
             <span>Runs & Replay</span>
             <span className="nav-count">{snapshot?.savedRuns.length ?? 0}</span>
@@ -570,6 +575,19 @@ export function App() {
         )}
 
         <main className="content">
+          {/* ─── WORKSTREAMS (SPEC-TO-FLEET PLANNER) VIEW ────────────────────── */}
+          {view === "workstreams" && (
+            <SpecPlannerPanel
+              canMutate={canMutate}
+              onDispatched={(msg) => {
+                showToast("ok", msg);
+                void refreshBacklog();
+                setView("board");
+              }}
+              onError={(msg) => showToast("err", msg)}
+            />
+          )}
+
           {/* ─── BOARD (KANBAN) VIEW ─────────────────────────────────────────── */}
           {view === "board" && (
             <div className="kanban">

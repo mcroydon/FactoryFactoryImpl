@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import {
   defineFactory,
   evaluateAgentReadiness,
+  formatReadinessBadgeSvg,
   formatReadinessMarkdown,
   ReadinessSignals,
 } from "@ffimpl/core";
@@ -292,8 +293,14 @@ export function ReadinessScorer() {
   const [activePreset, setActivePreset] = useState<string>("dogfood");
   const [flags, setFlags] = useState<ReadinessFlags>(PRESETS.dogfood.flags);
   const [copiedMd, setCopiedMd] = useState(false);
+  const [copiedSvg, setCopiedSvg] = useState(false);
 
   const report = useMemo(() => evaluateAgentReadiness(flagsToSignals(flags)), [flags]);
+  const badgeSvg = useMemo(() => formatReadinessBadgeSvg(report), [report]);
+  const badgeDataUri = useMemo(
+    () => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(badgeSvg)}`,
+    [badgeSvg]
+  );
 
   const terminalBlock = useMemo(() => {
     const lines = [
@@ -329,8 +336,11 @@ export function ReadinessScorer() {
     setTimeout(() => setCopiedMd(false), 1800);
   };
 
-  const scoreTone =
-    report.overallScore >= 73 ? "ok" : report.overallScore >= 55 ? "warn" : "fail";
+  const handleCopySvg = () => {
+    void navigator.clipboard?.writeText(badgeSvg);
+    setCopiedSvg(true);
+    setTimeout(() => setCopiedSvg(false), 1800);
+  };
 
   return (
     <div className="readiness-workbench">
@@ -386,15 +396,32 @@ export function ReadinessScorer() {
               </div>
             ))}
           </div>
+          <div className="readiness-recs">
+            <div className="readiness-recs-head">
+              <strong>CI Action, Badges &amp; Org Heatmaps (`v0.6.0`)</strong>
+              <code>.github/actions/readiness/action.yml</code>
+            </div>
+            <pre className="readiness-terminal" style={{ marginTop: "8px", fontSize: "11px" }}>{`# Generate SVG badge or PR delta comment against a baseline report:
+npx @ffimpl/cli readiness . --format badge --out readiness.svg
+npx @ffimpl/cli readiness . --format markdown --baseline main-readiness.json
+
+# Scan multiple repos into an executive HTML heatmap:
+npx @ffimpl/cli readiness --repos ./api,./web,./infra --org-name "Acme" --format html --out heatmap.html`}</pre>
+          </div>
         </section>
 
         <section className="tools-card readiness-output-card">
           <div className="tools-card-head">
             <span>Live `ffimpl readiness` Output (powered by @ffimpl/core)</span>
             <div className="tools-btn-row">
-              <span className={`readiness-score-pill ${scoreTone}`}>
-                {report.level.tag} · {report.overallScore}/100
-              </span>
+              <img
+                src={badgeDataUri}
+                alt={`Agent Readiness ${report.level.tag} ${report.overallScore}/100`}
+                style={{ height: "20px", verticalAlign: "middle" }}
+              />
+              <button type="button" className="tools-mini-btn" onClick={handleCopySvg}>
+                {copiedSvg ? "✓ Copied SVG" : "Copy SVG Badge"}
+              </button>
               <button type="button" className="tools-mini-btn" onClick={handleCopyMarkdown}>
                 {copiedMd ? "✓ Copied MD" : "Copy Markdown"}
               </button>
@@ -429,6 +456,18 @@ export function ReadinessScorer() {
                 ))}
               </ul>
             )}
+          </div>
+          <div className="readiness-recs">
+            <div className="readiness-recs-head">
+              <strong>CI Action, Badges &amp; Org Heatmaps (`v0.6.0`)</strong>
+              <code>.github/actions/readiness/action.yml</code>
+            </div>
+            <pre className="readiness-terminal" style={{ marginTop: "8px", fontSize: "11px" }}>{`# Generate SVG badge or PR delta comment against a baseline report:
+npx @ffimpl/cli readiness . --format badge --out readiness.svg
+npx @ffimpl/cli readiness . --format markdown --baseline main-readiness.json
+
+# Scan multiple repos into an executive HTML heatmap:
+npx @ffimpl/cli readiness --repos ./api,./web,./infra --org-name "Acme" --format html --out heatmap.html`}</pre>
           </div>
         </section>
       </div>

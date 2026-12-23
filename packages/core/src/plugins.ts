@@ -305,6 +305,10 @@ export interface PluginContext {
   sandbox?: SandboxConfig;
   /** Optional interactive human approval hook (defaults to blocking unless auto-approved) */
   humanApproval?: (gateId: string, issue: Issue, workspace: WorkspaceHandle) => Promise<boolean>;
+  /** W3C Trace Context `traceparent` for cross-runner OpenTelemetry correlation */
+  traceparent?: string;
+  /** Optional W3C Trace Context `tracestate` */
+  tracestate?: string;
   /** Optional real-time worker progress hook (wired by FactoryEngine to emit `factory.worker.progress`) */
   onProgress?: (progress: {
     kind: string;

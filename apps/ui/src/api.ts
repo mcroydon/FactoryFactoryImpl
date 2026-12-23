@@ -12,6 +12,7 @@ import type {
   IssueVisualsResponse,
   ReadinessReport,
   SchedulerStatus,
+  SpecPlan,
 } from "./types";
 
 let activeCsrfToken: string | null = null;
@@ -165,5 +166,20 @@ export const api = {
     requestJson<{ scheduler: SchedulerStatus }>(scoped("/scheduler"), {
       method: "POST",
       body: JSON.stringify({ action, ...(issueId ? { issueId } : {}) }),
+    }),
+
+  planSpec: (payload: { specMarkdown: string; maxTasks?: number; useWorker?: boolean }) =>
+    requestJson<{ plan: SpecPlan }>(scoped("/spec/plan"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  dispatchSpec: (plan: SpecPlan) =>
+    requestJson<{
+      plan: SpecPlan;
+      created: Array<{ localId: string; issueId: string; title: string; dependsOn: string[] }>;
+    }>(scoped("/spec/dispatch"), {
+      method: "POST",
+      body: JSON.stringify({ plan }),
     }),
 };

@@ -18,7 +18,7 @@ import {
 import { FactoryConfig, PipelineStageConfig, TargetConfig } from "./schema.js";
 import { findDeniedPathViolation, redactSecrets, sanitizeInjectedEnv } from "./security.js";
 import { computeRollingSpendUsd, countRecentConsecutiveFailures, StateStore } from "./state.js";
-import { estimateCostUsd } from "./telemetry.js";
+import { createTraceContext, estimateCostUsd } from "./telemetry.js";
 
 export interface PlannedAction {
   issueId: string;
@@ -50,6 +50,8 @@ export interface PostMergeOptions {
   openIssueOnFailure?: boolean;
   onEvent?: EventSink;
   stateStore?: StateStore;
+  traceparent?: string;
+  tracestate?: string;
 }
 
 export interface PostMergeStageOutcome {
@@ -90,6 +92,8 @@ export interface MergeOptions {
   openIssueOnFailure?: boolean;
   stateStore?: StateStore;
   onEvent?: EventSink;
+  traceparent?: string;
+  tracestate?: string;
 }
 
 export interface MergeReport {
@@ -108,6 +112,8 @@ export interface ProbeRunOptions {
   /** Whether a failing probe with `on_failure.action: open-issue` may file a deduplicated backlog ticket (default true) */
   openIssueOnFailure?: boolean;
   onEvent?: EventSink;
+  traceparent?: string;
+  tracestate?: string;
 }
 
 export interface ProbeCheckOutcome {
@@ -139,6 +145,8 @@ export interface ScoutRunOptions {
   sourceContents?: Record<string, string>;
   stateStore?: StateStore;
   onEvent?: EventSink;
+  traceparent?: string;
+  tracestate?: string;
 }
 
 export interface ScoutCreatedIssue {
@@ -224,6 +232,8 @@ export interface FactoryRunReport {
   totalCostUsd: number;
   costPerDoneIssueUsd: number;
   totalStageExecutions: number;
+  /** W3C Trace Context `traceparent` correlating all spans emitted during this run */
+  traceparent?: string;
   events: readonly FactoryCloudEvent[];
 }
 
@@ -239,6 +249,10 @@ export interface RunOptions {
   humanApproval?: PluginContext["humanApproval"];
   /** Optional operator review feedback injected into the worker prompt on re-runs (e.g. from UI Request Changes) */
   initialFeedback?: FeedbackItem[];
+  /** Optional upstream W3C `traceparent` header to stitch this run into an existing distributed trace */
+  traceparent?: string;
+  /** Optional upstream W3C `tracestate` header */
+  tracestate?: string;
 }
 
 function matchesTargetIssueIds(issueId: string, targets?: readonly string[]): boolean {
@@ -354,7 +368,8 @@ export class FactoryEngine {
   }
 
   async run(options: RunOptions = {}): Promise<FactoryRunReport> {
-    const bus = new EventBus(`factory://${this.config.name}`);
+    const traceCtx = createTraceContext(options.traceparent, `${this.config.name}:run`, options.tracestate);
+    const bus = new EventBus(`factory://${this.config.name}`, traceCtx);
     if (options.onEvent) {
       bus.subscribe(options.onEvent);
     }
@@ -379,6 +394,8 @@ export class FactoryEngine {
       trust: this.config.trust,
       sandbox: this.config.sandbox,
       humanApproval: options.humanApproval,
+      traceparent: traceCtx.traceparent,
+      tracestate: traceCtx.tracestate,
     };
 
     const ownerId = options.ownerId ?? `run-${Date.now().toString(36)}`;
@@ -768,6 +785,7 @@ export class FactoryEngine {
       totalCostUsd,
       costPerDoneIssueUsd,
       totalStageExecutions: state.totalStageExecutions,
+      traceparent: traceCtx.traceparent,
       events: bus.all(),
     };
   }
@@ -1690,7 +1708,8 @@ export class FactoryEngine {
    * post-merge gate or probe fails, closing the outer self-healing loop after PR merge.
    */
   async runPostMerge(options: PostMergeOptions = {}): Promise<PostMergeReport> {
-    const bus = new EventBus(`factory://${this.config.name}`);
+    const traceCtx = createTraceContext(options.traceparent, `${this.config.name}:post-merge`, options.tracestate);
+    const bus = new EventBus(`factory://${this.config.name}`, traceCtx);
     if (options.onEvent) {
       bus.subscribe(options.onEvent);
     }
@@ -2071,12 +2090,15 @@ export class FactoryEngine {
       );
     }
 
+    const traceCtx = createTraceContext(options.traceparent, `${this.config.name}:merge`, options.tracestate);
     const ctx: PluginContext = {
       baseDir,
       factoryName: this.config.name,
       trust: this.config.trust,
+      traceparent: traceCtx.traceparent,
+      tracestate: traceCtx.tracestate,
     };
-    const bus = new EventBus(`ffimpl://${this.config.name}`);
+    const bus = new EventBus(`ffimpl://${this.config.name}`, traceCtx);
     if (options.onEvent) bus.subscribe(options.onEvent);
 
     bus.emit("factory.merge.started", {
@@ -2133,6 +2155,8 @@ export class FactoryEngine {
         openIssueOnFailure: options.openIssueOnFailure,
         stateStore: options.stateStore,
         onEvent: options.onEvent,
+        traceparent: traceCtx.traceparent,
+        tracestate: traceCtx.tracestate,
       });
     }
 
@@ -2153,7 +2177,8 @@ export class FactoryEngine {
    */
   async runProbes(options: ProbeRunOptions = {}): Promise<ProbeRunReport> {
     const baseDir = options.baseDir ?? ".";
-    const bus = new EventBus(`ffimpl://${this.config.name}`);
+    const traceCtx = createTraceContext(options.traceparent, `${this.config.name}:probe`, options.tracestate);
+    const bus = new EventBus(`ffimpl://${this.config.name}`, traceCtx);
     if (options.onEvent) bus.subscribe(options.onEvent);
 
     const allProbeIds = Object.keys(this.config.probes ?? {});
@@ -2377,7 +2402,8 @@ export class FactoryEngine {
     const baseDir = options.baseDir ?? ".";
     const mode = options.mode ?? scoutCfg.mode;
     const dryRun = Boolean(options.dryRun);
-    const bus = new EventBus(`ffimpl://${this.config.name}`);
+    const traceCtx = createTraceContext(options.traceparent, `${this.config.name}:scout`, options.tracestate);
+    const bus = new EventBus(`ffimpl://${this.config.name}`, traceCtx);
     if (options.onEvent) bus.subscribe(options.onEvent);
 
     const budgets = this.config.budgets ?? {

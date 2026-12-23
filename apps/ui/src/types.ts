@@ -341,3 +341,23 @@ export interface ReadinessReport {
     autoFixable: boolean;
   }>;
 }
+
+export interface SpecTaskNode {
+  id: string;
+  title: string;
+  description: string;
+  priority: "low" | "medium" | "high" | "critical";
+  labels: string[];
+  dependsOn: string[];
+  estimatedFiles: string[];
+  estimatedCostUsd: number;
+}
+
+export interface SpecPlan {
+  title: string;
+  summary: string;
+  tasks: SpecTaskNode[];
+  totalEstimatedCostUsd: number;
+  totalEstimatedFiles: number;
+  waveOrder: string[][];
+}

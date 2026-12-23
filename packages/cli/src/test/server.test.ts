@@ -1651,6 +1651,43 @@ describe("@ffimpl/cli (v0.3.0 Control Plane Server, Auth, Webhooks & Diff API)",
         assert.equal(rdData.readiness.pillars.length, 8);
         assert.ok(rdData.readiness.overallScore >= 0 && rdData.readiness.overallScore <= 100);
         assert.match(rdData.readiness.level.tag, /^L[1-5]$/);
+
+        // 6. POST /api/spec/plan & /api/spec/dispatch slice an RFC and dispatch dependency-linked issues
+        const planRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/spec/plan",
+            headers: { "content-type": "application/json", "x-ffimpl-csrf": csrfToken },
+            body: JSON.stringify({
+              specMarkdown: "# Add Caching\n\n## 1. Add cache store\nImplement src/cache.ts\n\n## 2. Add cache tests\nTest src/cache.test.ts\n",
+            }),
+          }),
+          planRes.res
+        );
+        assert.equal(planRes.getStatus(), 200);
+        const planData = planRes.getJson() as {
+          plan: { title: string; tasks: Array<{ id: string }>; waveOrder: string[][] };
+        };
+        assert.equal(planData.plan.title, "Add Caching");
+        assert.equal(planData.plan.tasks.length, 2);
+
+        const dispatchRes = makeMockRes();
+        await app.handleRequest(
+          makeMockReq({
+            method: "POST",
+            url: "/api/spec/dispatch",
+            headers: { "content-type": "application/json", "x-ffimpl-csrf": csrfToken },
+            body: JSON.stringify({ plan: planData.plan }),
+          }),
+          dispatchRes.res
+        );
+        assert.equal(dispatchRes.getStatus(), 201);
+        const dispatchData = dispatchRes.getJson() as {
+          created: Array<{ localId: string; issueId: string; dependsOn: string[] }>;
+        };
+        assert.equal(dispatchData.created.length, 2);
+        assert.deepEqual(dispatchData.created[1].dependsOn, [dispatchData.created[0].issueId]);
       } finally {
         await app.dispose();
       }
